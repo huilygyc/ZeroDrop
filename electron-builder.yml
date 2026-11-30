@@ -1,0 +1,75 @@
+appId: app.zerodrop.desktop
+productName: ZeroDrop
+copyright: Copyright © 2026 ZeroDrop Contributors
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!**/node_modules/**"
+
+extraResources:
+  - from: node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.js
+    to: ffmpeg/ffmpeg-core.js
+  - from: node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.wasm
+    to: ffmpeg/ffmpeg-core.wasm
+
+asar: true
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: ZeroDrop
+  artifactName: ZeroDrop-Setup-${version}.exe
+
+portable:
+  artifactName: ZeroDrop-Portable-${version}.exe
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.utilities
+  darkModeSupport: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: ZeroDrop-${version}-${arch}.${ext}
+
+dmg:
+  title: ZeroDrop ${version}
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+linux:
+  icon: build/icon.png
+  category: Utility
+  target:
+    - AppImage
+  artifactName: ZeroDrop-${version}-${arch}.${ext}

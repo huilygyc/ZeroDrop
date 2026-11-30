@@ -1,0 +1,122 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --zd-canvas: #FAFAFB;
+    --zd-surface: #FFFFFF;
+    --zd-well: #F3F4F7;
+    --zd-border: rgba(15, 23, 42, 0.08);
+    --zd-border-strong: rgba(15, 23, 42, 0.14);
+    --zd-ink: #0F1115;
+    --zd-ink-muted: #5A6072;
+    --zd-accent: #2563EB;
+    --zd-emerald: #059669;
+  }
+
+  .dark {
+    --zd-canvas: #0B0C0F;
+    --zd-surface: #13151A;
+    --zd-well: #0F1116;
+    --zd-border: rgba(255, 255, 255, 0.08);
+    --zd-border-strong: rgba(255, 255, 255, 0.15);
+    --zd-ink: #F3F4F6;
+    --zd-ink-muted: #8C93A4;
+    --zd-accent: #3B82F6;
+    --zd-emerald: #10B981;
+  }
+
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    letter-spacing: -0.025em;
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--zd-accent);
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Precision transparent checkerboard for PNG / cutout previews */
+  .checkerboard {
+    background-color: #ffffff;
+    background-image:
+      linear-gradient(45deg, #e5e7eb 25%, transparent 25%),
+      linear-gradient(-45deg, #e5e7eb 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #e5e7eb 75%),
+      linear-gradient(-45deg, transparent 75%, #e5e7eb 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }
+
+  .dark .checkerboard {
+    background-color: #16181f;
+    background-image:
+      linear-gradient(45deg, #222530 25%, transparent 25%),
+      linear-gradient(-45deg, #222530 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #222530 75%),
+      linear-gradient(-45deg, transparent 75%, #222530 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }
+
+  /* Precision optical surface panel */
+  .zd-panel {
+    @apply rounded-2xl border border-slate-900/[0.08] bg-white shadow-panel-light dark:border-white/[0.08] dark:bg-[#13151A] dark:shadow-panel-dark;
+  }
+
+  /* Subtle range slider styling */
+  .zd-range {
+    @apply h-1.5 w-full cursor-pointer appearance-none rounded-full bg-slate-200 dark:bg-slate-800;
+  }
+
+  .zd-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 9999px;
+    background: #2563EB;
+    border: 2px solid #ffffff;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+    transition: transform 0.12s ease;
+  }
+
+  .dark .zd-range::-webkit-slider-thumb {
+    background: #3B82F6;
+    border: 2px solid #13151A;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+  }
+
+  .zd-range::-webkit-slider-thumb:hover {
+    transform: scale(1.12);
+  }
+
+  .zd-range::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 9999px;
+    background: #2563EB;
+    border: 2px solid #ffffff;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

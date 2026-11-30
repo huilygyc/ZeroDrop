@@ -1,0 +1,145 @@
+<div align="center">
+  <img src="public/favicon.svg" alt="ZeroDrop Logo" width="72" height="72" />
+  <h1>ZeroDrop</h1>
+  <p><strong>文件一拖即用，绝不离开本机。</strong></p>
+  <p>
+    100% 浏览器本地运行的零上传全能文件处理箱（WebAssembly 驱动）。<br />
+    图片/视频真压缩、本地 AI 一键抠图、PDF 合并压缩与防盗水印——断网可用、永久免费、零广告、零后端。
+  </p>
+
+  <p>
+    <a href="./README.md">English</a> · <strong>简体中文</strong>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/隐私安全-100%25%20本地运行%20%C2%B7%20零上传-059669?style=flat-square" alt="100% 本地运行" />
+    <img src="https://img.shields.io/badge/离线支持-PWA%20断网可用-2563EB?style=flat-square" alt="PWA 离线支持" />
+    <img src="https://img.shields.io/badge/技术栈-Vite%20%2B%20React%20%2B%20WASM-111827?style=flat-square" alt="Vite React WASM" />
+    <img src="https://img.shields.io/badge/开源协议-MIT-6366F1?style=flat-square" alt="MIT License" />
+  </p>
+
+  <p>
+    <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fhuilygyc%2FZeroDrop">
+      <img src="https://vercel.com/button" alt="一键部署到 Vercel" height="32" />
+    </a>
+    &nbsp;
+    <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/huilygyc/ZeroDrop">
+      <img src="https://deploy.workers.cloudflare.com/button" alt="一键部署到 Cloudflare Pages" height="32" />
+    </a>
+  </p>
+</div>
+
+---
+
+## 为什么做 ZeroDrop？
+
+传统在线文件工具站广告满天飞、强制要求把身份证/合同/私人视频上传到不明服务器、动辄限次收费，断网就彻底瘫痪。
+
+**ZeroDrop 从架构上根除这些痛点：**
+- **真正零上传，零后端架构**：无服务端 API、无数据库、无需注册登录。随时断开 Wi-Fi，所有工具依然正常运行。
+- **首页「一拖即懂」智能投递区**：把任意图片、视频或 PDF 直接拖进首页（或按 `Ctrl+V` / `⌘V` 粘贴截图），自动识别格式并推荐最匹配的 3–4 个快捷操作，点击即带着文件进入对应工具，零重复上传。
+- **全部真功能、真压缩**：拒绝假压缩！PNG 采用 UPNG 真实调色板量化；视频采用单线程 FFmpeg.wasm 真实编码；AI 抠图采用本地 ONNX 推理；PDF 采用本地 `pdf-lib` + `pdfjs-dist` 渲染处理。
+- **支持 PWA 离线安装**：可一键安装到桌面或手机主屏幕，断网也能随时处理敏感文件。
+
+---
+
+## 首发 10 大高频刚需神器
+
+| 分组 | 工具名称 | 本地底层引擎 | 核心能力 |
+| :--- | :--- | :--- | :--- |
+| **图片处理** | **专业图片压缩** | `upng-js` + `browser-image-compression` + Canvas | PNG 真实调色板量化、WebP/JPEG 转换、尺寸缩放、左右分屏画质对比滑块、批量打包 ZIP |
+| **图片处理** | **本地 AI 一键抠图** | `@imgly/background-removal` (ONNX) | 浏览器本地 AI 分割去背景（模型仅下载一次缓存离线复用）、棋盘格预览、纯色/渐变背景替换 |
+| **图片处理** | **截图套壳美化** | HTML5 Canvas 2D | 精选渐变画布、圆角、真实阴影、macOS 窗口栏、自定义标题、一键复制高清 PNG |
+| **图片处理** | **隐私图片打码** | HTML5 Canvas 2D | 矩形框选与自由涂抹马赛克/高斯模糊/纯黑遮挡，支持撤销重做与无损导出 |
+| **视频与音频** | **本地视频压缩** | `@ffmpeg/ffmpeg`（单线程 WASM） | 三档预设 + 自定义 CRF（18–35）、1080p/720p/480p 缩放、可选移除音轨、实时进度与体积对比 |
+| **视频与音频** | **视频转高清 GIF** | `@ffmpeg/ffmpeg`（双通道调色板优化） | 起止时间段裁剪、8–24 FPS 与宽度调节，`palettegen/paletteuse` 色彩清晰体积小 |
+| **视频与音频** | **视频提取音频** | `@ffmpeg/ffmpeg` | 快速提取 MP3（128k/192k/320k）、无损 WAV 或 M4A，支持页面在线试听下载 |
+| **PDF 处理** | **PDF 合并与重排/拆分** | `pdf-lib` + `pdfjs-dist` | 渲染每页缩略图，拖拽重排、单页旋转、删除、合并、按页码提取与逐页拆分 ZIP |
+| **PDF 处理** | **PDF 体积压缩** | `pdf-lib` + `pdfjs-dist` | 轻度（150 DPI）/ 均衡（120 DPI）/ 极限（96 DPI）重编码压缩，智能对比自动保留更小体积 |
+| **PDF 处理** | **PDF 防盗水印 & 转图片** | `pdf-lib` + `pdfjs-dist` + Canvas | 基于高分辨率透明 Canvas 图层合成，完美支持任意中文/日韩文/Emoji 斜纹水印，并支持逐页导出高清 PNG/JPG |
+
+---
+
+## 隐私安全原理
+
+ZeroDrop 100% 在浏览器沙盒内存中运行：
+
+1. **图片处理**完全基于内存 `ImageBitmap`、Canvas 2D 与 `upng-js` 编解码器。
+2. **音视频处理**采用单线程 `@ffmpeg/core` WebAssembly（无需 `SharedArrayBuffer`，兼容 GitHub Pages / Cloudflare Pages / Vercel），每次任务结束后自动调用 `deleteFile()` 释放虚拟文件系统内存，杜绝 OOM。
+3. **本地 AI 抠图**仅首次加载缓存一次量化模型至浏览器缓存，推理过程完全在本地设备执行。
+4. **PDF 处理**使用本地打包的 `pdfjs-dist` Worker（杜绝 CDN 加载失败）与 `pdf-lib` 内存操作。
+5. **实时离线监测**：顶部常驻 `● 100% 本地运行 · 零上传` 徽章，断网瞬间自动切换为 **`离线模式 — 依然可用！`**。
+
+---
+
+## 本地运行与多端打包（Web / Windows / macOS / Android）
+
+### Web / PWA 网页版
+```bash
+# 1. 克隆项目
+git clone https://github.com/huilygyc/ZeroDrop.git
+cd ZeroDrop
+
+# 2. 安装依赖
+npm install
+
+# 3. 启动本地开发服务器
+npm run dev
+
+# 4. 生产环境构建
+npm run build
+```
+
+### 桌面客户端（Windows `.exe` & macOS `.dmg`）
+桌面安装包已内置单线程 `@ffmpeg/core`，实现**双击开箱即用、首次启动即 100% 离线**：
+
+```bash
+# 本地以独立桌面窗口启动
+npm run desktop:start
+
+# 打包 Windows 安装版 (ZeroDrop-Setup.exe) + 绿色单文件便携版 (ZeroDrop-Portable.exe)
+npm run build:win
+
+# 打包 macOS 安装包 (Apple Silicon arm64 + Intel x64 .dmg，需在 macOS 上运行)
+npm run build:mac
+```
+
+### Android 安卓安装包（`.apk`）
+```bash
+# 构建前端并同步到原生 Android 工程
+npm run build:android
+
+# 使用 Gradle 打出 APK（或运行 npm run open:android 用 Android Studio 打开）
+cd android && ./gradlew assembleDebug
+```
+
+> **一键云端三端发版**：推送版本标签（如 `git tag v1.0.0 && git push --tags`）或在 GitHub Actions 手动运行 `.github/workflows/release.yml`，即可自动编译并发布 **Windows `.exe`**、**macOS `.dmg`（Apple Silicon + Intel）** 与 **Android `.apk`** 安装包到 GitHub Releases。
+
+---
+
+## 插件化架构：5 分钟贡献一个新工具
+
+所有工具均采用独立目录（`src/tools/<tool-id>/`）+ 统一注册表（`src/tools/registry.ts`）管理：
+
+1. 在 `src/tools/<your-tool>/` 新建接收 `ToolComponentProps` 的 React 组件。
+2. 在 `src/tools/registry.ts` 中通过 `React.lazy` 注册工具元信息（ID、分类、支持的 MIME 与后缀、中英文文案与关键词）。
+3. 完成后新工具将自动接入：**首页工具卡片**、**`⌘K` 全局命令搜索**、**首页智能拖放自动路由**以及 `/tool/<your-tool>` 独立路径！
+
+欢迎阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交 PR。
+
+---
+
+## Roadmap 路线图
+
+- [ ] 图片 EXIF 隐私元数据查看与一键清除
+- [ ] 本地 SVG 极致压缩（浏览器端 SVGO）
+- [ ] 批量图片水印与社交平台比例裁剪
+- [ ] FFmpeg 音频剪辑与音量标准化
+- [ ] PDF 加密/解密与本地电子签名盖章
+- [ ] 本地 WebGPU 语音转字幕（实验性）
+
+---
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 开源。

@@ -1,0 +1,186 @@
+<div align="center">
+  <img src="public/favicon.svg" alt="ZeroDrop Logo" width="72" height="72" />
+  <h1>ZeroDrop</h1>
+  <p><strong>Drop anything. Leave zero trace.</strong></p>
+  <p>
+    100% client-side, zero-upload file toolkit powered by WebAssembly.<br />
+    Compress images &amp; videos, remove backgrounds with local AI, and edit PDFs — completely offline in your browser.
+  </p>
+
+  <p>
+    <strong>English</strong> · <a href="./README_zh.md">简体中文</a>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%20Zero%20Upload-059669?style=flat-square" alt="100% Local" />
+    <img src="https://img.shields.io/badge/Offline-PWA%20Ready-2563EB?style=flat-square" alt="PWA Offline Ready" />
+    <img src="https://img.shields.io/badge/Stack-Vite%20%2B%20React%20%2B%20WASM-111827?style=flat-square" alt="Vite React WASM" />
+    <img src="https://img.shields.io/badge/License-MIT-6366F1?style=flat-square" alt="MIT License" />
+  </p>
+
+  <p>
+    <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fhuilygyc%2FZeroDrop">
+      <img src="https://vercel.com/button" alt="Deploy with Vercel" height="32" />
+    </a>
+    &nbsp;
+    <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/huilygyc/ZeroDrop">
+      <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare Pages" height="32" />
+    </a>
+  </p>
+</div>
+
+---
+
+## Why ZeroDrop?
+
+Most online "free file tools" bombard you with pop-up ads, force uploads of private IDs, contracts, or videos to unknown servers, cap file counts behind paywalls, and stop working without Wi-Fi.
+
+**ZeroDrop flips that model:**
+- **Zero Upload, By Architecture** — There is no backend server, no database, no login, and no upload endpoint. Disconnect your Wi-Fi and watch every tool keep running.
+- **Instant Smart Universal Dropzone** — Drag any image, video, or PDF onto the homepage (or hit `Ctrl+V` / `⌘V` to paste a screenshot). ZeroDrop detects the file format and launches the right tool with your file preloaded.
+- **Real Client-Side Engines (Zero Fake Compression)** — True UPNG palette quantization for PNGs, single-threaded FFmpeg.wasm for H.264/GIF/MP3/WAV, local ONNX Runtime AI matting, and native `pdf-lib` + `pdfjs-dist` PDF manipulation.
+- **Installable Offline PWA** — Install ZeroDrop as a lightweight desktop/mobile web app and process sensitive files air-gapped.
+
+---
+
+## Built-in Tools (10 Essential Utilities)
+
+| Category | Tool | Engine | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Image** | **Image Compressor** | `upng-js` + `browser-image-compression` + Canvas | Real PNG palette quantization, WebP/JPEG conversion, resize limits, interactive Before/After split slider, batch ZIP download |
+| **Image** | **AI Background Remover** | `@imgly/background-removal` (ONNX) | 100% on-device cutout, cached once for offline use, checkerboard preview, solid/gradient background replacement |
+| **Image** | **Screenshot Beautifier** | HTML5 Canvas 2D | Studio gradients, rounded corners, realistic shadows, macOS window chrome, custom title, 1-click Copy PNG |
+| **Image** | **Privacy Blur & Mosaic** | HTML5 Canvas 2D | Box-select & freehand brush mosaic, Gaussian blur, solid redaction, Undo/Redo, lossless PNG export |
+| **Video & Audio** | **Video Compressor** | `@ffmpeg/ffmpeg` (single-thread WASM) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, real-time progress & size comparison |
+| **Video & Audio** | **Video to HD GIF** | `@ffmpeg/ffmpeg` (`palettegen`/`paletteuse`) | Start/end clip trimming, 8–24 FPS, custom output width, 2-pass Lanczos palette optimization |
+| **Video & Audio** | **Extract Audio** | `@ffmpeg/ffmpeg` | Extract MP3 (128k/192k/320k), lossless WAV, or M4A with in-page audio preview |
+| **PDF** | **PDF Merge & Organize** | `pdf-lib` + `pdfjs-dist` | Visual page thumbnails, drag-to-reorder, rotate individual pages, delete, merge, custom range extract & split-all ZIP |
+| **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
+| **PDF** | **PDF Watermark & To Images** | `pdf-lib` + `pdfjs-dist` + Canvas | Diagonal tiled watermarks supporting full CJK & Emoji via crisp transparent PNG layers + HD PNG/JPG page export to ZIP |
+
+---
+
+## How Privacy Works
+
+ZeroDrop runs strictly inside your browser's sandbox:
+
+1. **Images** are processed via in-memory `ImageBitmap`, Canvas 2D, and WebAssembly/JS codecs (`upng-js`).
+2. **Videos & Audio** run inside a single-threaded `@ffmpeg/core` WebAssembly virtual filesystem; every temporary file is wiped immediately via `deleteFile()` after completion to prevent memory bloat.
+3. **AI Background Removal** downloads the quantized ONNX model once directly to your browser's Cache Storage, then executes segmentation locally on CPU/WebGL.
+4. **PDFs** are parsed with a locally bundled `pdfjs-dist` worker and modified via `pdf-lib` in RAM.
+5. **Live Offline Indicator**: Watch the `● 100% Local · Zero Upload` pill in the navbar switch to **`Offline Ready — Still Working!`** the moment you go offline.
+
+---
+
+## Quick Start (Web, Desktop & Android)
+
+### Web / PWA
+```bash
+# 1. Clone the repository
+git clone https://github.com/huilygyc/ZeroDrop.git
+cd ZeroDrop
+
+# 2. Install dependencies
+npm install
+
+# 3. Start development server
+npm run dev
+
+# 4. Production web build
+npm run build
+```
+
+### Desktop Installers (Windows `.exe` & macOS `.dmg`)
+Desktop builds bundle `@ffmpeg/core` directly inside the installer for **100% offline execution on first launch**:
+
+```bash
+# Run desktop app locally
+npm run desktop:start
+
+# Package Windows installers (ZeroDrop-Setup.exe + ZeroDrop-Portable.exe)
+npm run build:win
+
+# Package macOS installers (Apple Silicon arm64 + Intel x64 .dmg) — run on macOS
+npm run build:mac
+```
+
+### Android App (`.apk`)
+```bash
+# Sync web assets to the native Android project
+npm run build:android
+
+# Build APK via Gradle (or open in Android Studio with `npm run open:android`)
+cd android && ./gradlew assembleDebug
+```
+
+> **Automated Multi-Platform Releases**: Push a version tag (e.g. `git tag v1.0.0 && git push --tags`) or trigger `.github/workflows/release.yml` manually in GitHub Actions to build **Windows `.exe`**, **macOS `.dmg` (arm64 + x64)**, and **Android `.apk`** automatically in the cloud.
+
+---
+
+## Plugin Architecture — Add a New Tool in 5 Minutes
+
+ZeroDrop is designed for effortless community contributions. Every tool is self-contained under `src/tools/<tool-id>/` and registered in `src/tools/registry.ts`.
+
+### Step 1: Create your tool component
+
+Create `src/tools/my-new-tool/MyNewTool.tsx` accepting `ToolComponentProps`:
+
+```tsx
+import type { ToolComponentProps } from '../../types/tool';
+
+export default function MyNewTool({ initialFiles, onConsumeInitialFiles }: ToolComponentProps) {
+  // Handle initialFiles handed off from the homepage SmartDropzone
+  return <div>Your 100% local tool UI here</div>;
+}
+```
+
+### Step 2: Register it in `src/tools/registry.ts`
+
+```ts
+const MyNewTool = lazy(() => import('./my-new-tool/MyNewTool'));
+
+// Add to TOOLS_REGISTRY:
+{
+  id: 'my-new-tool',
+  category: 'image', // 'image' | 'video' | 'pdf'
+  icon: Wand2,
+  accent: 'blue',
+  acceptedMimeTypes: ['image/png', 'image/jpeg'],
+  acceptedExtensions: ['png', 'jpg', 'jpeg'],
+  formatBadges: ['PNG', 'JPG'],
+  dropPriority: 60,
+  name: { en: 'My New Tool', zh: '我的新工具' },
+  shortAction: { en: 'Run My Tool', zh: '使用新工具' },
+  description: {
+    en: 'Does something awesome 100% locally.',
+    zh: '100% 浏览器本地完成精彩处理。',
+  },
+  keywords: { en: ['demo'], zh: ['示例'] },
+  component: MyNewTool,
+}
+```
+
+That's it! Your tool automatically appears in:
+- The homepage Bento Grid & category tabs
+- The `⌘K / Ctrl+K` Command Palette (EN & ZH search)
+- The Smart Universal Dropzone auto-routing when matching files are dropped
+- Direct URL routing at `/tool/my-new-tool`
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
+
+---
+
+## Roadmap
+
+- [ ] EXIF metadata viewer & one-click privacy scrubber
+- [ ] Local SVG optimizer (SVGO in browser)
+- [ ] Batch image watermark & social aspect cropper
+- [ ] Audio trimmer & volume normalizer via FFmpeg.wasm
+- [ ] PDF password protect / unlock & e-signature stamp
+- [ ] Local Whisper / WebGPU audio transcription (experimental)
+
+---
+
+## License
+
+MIT © [ZeroDrop Contributors](./LICENSE)
