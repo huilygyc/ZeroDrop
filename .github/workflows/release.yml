@@ -27,8 +27,8 @@ jobs:
         with:
           name: zerodrop-windows
           path: |
-            release/ZeroDrop-Setup-*.exe
-            release/ZeroDrop-Portable-*.exe
+            release/ZeroDrop-Windows-Setup-*.exe
+            release/ZeroDrop-Windows-Portable-*.exe
 
   build-macos:
     name: macOS (.dmg Apple Silicon & Intel)
@@ -47,8 +47,7 @@ jobs:
         with:
           name: zerodrop-macos
           path: |
-            release/ZeroDrop-*.dmg
-            release/ZeroDrop-*.zip
+            release/ZeroDrop-macOS-*.dmg
 
   build-android:
     name: Android (.apk)
@@ -103,4 +102,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist-release/*
+          body: |
+            ## Download / 下载对应设备安装包
+
+            | Platform / 设备平台 | File / 下载文件 | How to Use / 使用方式 |
+            | :--- | :--- | :--- |
+            | **Windows (Installer / 安装版)** | `ZeroDrop-Windows-Setup-*.exe` | Double-click to install with desktop shortcut / 双击安装，自动创建桌面快捷方式 |
+            | **Windows (Portable / 绿色免安装版)** | `ZeroDrop-Windows-Portable-*.exe` | Single file, double-click directly to run / 无需安装，直接双击运行 |
+            | **macOS (Apple Silicon M1–M4)** | `ZeroDrop-macOS-arm64-*.dmg` | Open `.dmg` and drag to Applications / 打开拖入应用程序 |
+            | **macOS (Intel)** | `ZeroDrop-macOS-x64-*.dmg` | Open `.dmg` and drag to Applications / 打开拖入应用程序 |
+            | **Android (安卓手机)** | `ZeroDrop-Android-*.apk` | Install directly on Android phone / 传到安卓手机点击安装 |
+
+            > **Note / 提示**：All installers bundle FFmpeg locally for 100% offline use. On macOS, if Gatekeeper blocks the unsigned open-source app on first launch, run `xattr -cr /Applications/ZeroDrop.app` once in Terminal.
           generate_release_notes: true

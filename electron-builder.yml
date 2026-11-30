@@ -38,10 +38,10 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: ZeroDrop
-  artifactName: ZeroDrop-Setup-${version}.exe
+  artifactName: ZeroDrop-Windows-Setup-${version}.exe
 
 portable:
-  artifactName: ZeroDrop-Portable-${version}.exe
+  artifactName: ZeroDrop-Windows-Portable-${version}.exe
 
 mac:
   icon: build/icon.png
@@ -52,11 +52,7 @@ mac:
       arch:
         - arm64
         - x64
-    - target: zip
-      arch:
-        - arm64
-        - x64
-  artifactName: ZeroDrop-${version}-${arch}.${ext}
+  artifactName: ZeroDrop-macOS-${arch}-${version}.${ext}
 
 dmg:
   title: ZeroDrop ${version}
