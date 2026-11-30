@@ -12,6 +12,7 @@ import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import {
   isFFmpegLoaded,
+  isNativeFFmpegAvailable,
   runFFmpegTask,
   VIDEO_LARGE_FILE_THRESHOLD,
 } from '../../lib/ffmpeg';
@@ -220,7 +221,8 @@ export default function VideoCompressorTool({
   }
 
   const isRunning = phase !== 'idle';
-  const isLargeFile = file.size > VIDEO_LARGE_FILE_THRESHOLD;
+  const nativeDesktopFFmpeg = isNativeFFmpegAvailable();
+  const isLargeFile = !nativeDesktopFFmpeg && file.size > VIDEO_LARGE_FILE_THRESHOLD;
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

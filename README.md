@@ -43,20 +43,26 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 
 ---
 
-## Built-in Tools (10 Essential Utilities)
+## Built-in Tools (16 Essential Local Utilities)
 
 | Category | Tool | Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Image** | **Image Compressor** | `upng-js` + `browser-image-compression` + Canvas | Real PNG palette quantization, WebP/JPEG conversion, resize limits, interactive Before/After split slider, batch ZIP download |
-| **Image** | **AI Background Remover** | `@imgly/background-removal` (ONNX) | 100% on-device cutout, cached once for offline use, checkerboard preview, solid/gradient background replacement |
+| **Image** | **AI Background Remover (Batch)** | `@imgly/background-removal` (ONNX) | Batch queue on-device cutout, 1-click offline model preloading, checkerboard preview, solid/gradient backgrounds & ZIP export |
+| **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG with independent 0-tag re-verification |
 | **Image** | **Screenshot Beautifier** | HTML5 Canvas 2D | Studio gradients, rounded corners, realistic shadows, macOS window chrome, custom title, 1-click Copy PNG |
 | **Image** | **Privacy Blur & Mosaic** | HTML5 Canvas 2D | Box-select & freehand brush mosaic, Gaussian blur, solid redaction, Undo/Redo, lossless PNG export |
-| **Video & Audio** | **Video Compressor** | `@ffmpeg/ffmpeg` (single-thread WASM) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, real-time progress & size comparison |
-| **Video & Audio** | **Video to HD GIF** | `@ffmpeg/ffmpeg` (`palettegen`/`paletteuse`) | Start/end clip trimming, 8–24 FPS, custom output width, 2-pass Lanczos palette optimization |
-| **Video & Audio** | **Extract Audio** | `@ffmpeg/ffmpeg` | Extract MP3 (128k/192k/320k), lossless WAV, or M4A with in-page audio preview |
+| **Video & Audio** | **Video Compressor** | Native Multi-Core FFmpeg (Desktop) / `FFmpeg.wasm` (Web) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, 5–10× desktop multi-core acceleration |
+| **Video & Audio** | **Video to HD GIF** | Native FFmpeg / `FFmpeg.wasm` (`palettegen`/`paletteuse`) | Start/end clip trimming, 8–24 FPS, custom output width, 2-pass Lanczos palette optimization |
+| **Video & Audio** | **Extract Audio** | Native FFmpeg / `FFmpeg.wasm` | Extract MP3 (128k/192k/320k), lossless WAV, or M4A with in-page audio preview |
+| **Video & Audio** | **Audio Trim & Converter** | Web Audio Waveform + FFmpeg | Interactive waveform trim, MP3/WAV/FLAC/M4A/OGG conversion, playback speed & auto loudness normalization (`loudnorm`) |
 | **PDF** | **PDF Merge & Organize** | `pdf-lib` + `pdfjs-dist` | Visual page thumbnails, drag-to-reorder, rotate individual pages, delete, merge, custom range extract & split-all ZIP |
+| **PDF** | **Images to PDF** | `pdf-lib` + Canvas | Turn receipts, IDs & scans into A4, Letter, or Fit-to-Image PDFs with drag reordering and rotation |
 | **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
 | **PDF** | **PDF Watermark & To Images** | `pdf-lib` + `pdfjs-dist` + Canvas | Diagonal tiled watermarks supporting full CJK & Emoji via crisp transparent PNG layers + HD PNG/JPG page export to ZIP |
+| **PDF** | **PDF Sign & Password Protect** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | Hand-drawn/typed/PNG stamp signatures dragged directly onto PDF pages + standard RC4 128-bit password encryption |
+| **OCR & Dev** | **Local OCR Text Extractor** | `tesseract.js` (WASM) + `pdfjs-dist` | Paste screenshots (`Ctrl+V`) or drop scanned PDFs to extract editable Chinese/English/Japanese text locally |
+| **OCR & Dev** | **App Icons & SVG Optimizer** | Binary ICO Encoder + `svgo/browser` | Generate multi-size `.ico`, macOS, PWA & 5-density Android icons in one ZIP + real browser-side SVGO vector optimization |
 
 ---
 

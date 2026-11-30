@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   CheckCircle2,
   Cpu,
+  FolderDown,
   Github,
   Globe,
   Moon,
@@ -9,6 +11,7 @@ import {
   ShieldCheck,
   Sun,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { useTheme } from '../context/ThemeContext';
@@ -19,17 +22,40 @@ interface HeaderProps {
   onOpenCommandPalette: () => void;
 }
 
+function compareSemver(remoteTag: string, currentVer: string): boolean {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const r = parse(remoteTag);
+  const c = parse(currentVer);
+  for (let i = 0; i < 3; i++) {
+    if ((r[i] || 0) > (c[i] || 0)) return true;
+    if ((r[i] || 0) < (c[i] || 0)) return false;
+  }
+  return false;
+}
+
 export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
   const { theme, toggleTheme } = useTheme();
-  const { t, toggleLocale } = useLanguage();
+  const { t, locale, toggleLocale } = useLanguage();
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [showPrivacyPopover, setShowPrivacyPopover] = useState(false);
+  const [quickSave, setQuickSave] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{ tag: string; url: string } | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
+  const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
+  const isDesktop = Boolean(desktopBridge?.isDesktop);
+  const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
+  const currentVersion = desktopBridge?.appVersion || '1.1.0';
+
   const isMac =
-    typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -42,6 +68,45 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
     };
   }, []);
 
+  // Load desktop quick-save preference
+  useEffect(() => {
+    if (!desktopBridge?.getSettings) return;
+    void desktopBridge
+      .getSettings()
+      .then((s) => setQuickSave(Boolean(s?.quickSave)))
+      .catch(() => {});
+  }, [desktopBridge]);
+
+  // Lightweight GitHub Release update check (only when online, once per session)
+  useEffect(() => {
+    if (!isOnline) return;
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const res = await fetch(
+          'https://api.github.com/repos/huilygyc/ZeroDrop/releases/latest',
+          { headers: { Accept: 'application/vnd.github+json' } }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { tag_name?: string; html_url?: string };
+        if (
+          !cancelled &&
+          data.tag_name &&
+          data.html_url &&
+          compareSemver(data.tag_name, currentVersion)
+        ) {
+          setUpdateInfo({ tag: data.tag_name, url: data.html_url });
+        }
+      } catch {
+        // Offline or rate-limited — stay silent
+      }
+    };
+    void check();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, currentVersion]);
+
   useEffect(() => {
     if (!showPrivacyPopover) return;
     const onOutsideClick = (e: MouseEvent) => {
@@ -53,20 +118,45 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
     return () => window.removeEventListener('mousedown', onOutsideClick);
   }, [showPrivacyPopover]);
 
+  const toggleQuickSave = async () => {
+    if (!desktopBridge?.setQuickSave) return;
+    const next = !quickSave;
+    setQuickSave(next);
+    try {
+      await desktopBridge.setQuickSave(next);
+    } catch {
+      setQuickSave(!next);
+    }
+  };
+
   return (
     <header className="sticky top-0 z-40 h-14 w-full border-b border-slate-900/[0.07] bg-canvas-light/85 backdrop-blur-xl dark:border-white/[0.07] dark:bg-canvas-dark/85">
       <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
         {/* Left: Brand */}
-        <button
-          type="button"
-          onClick={onGoHome}
-          className="group flex items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition-opacity hover:opacity-90"
-        >
-          <BrandLogo className="h-7 w-7 shrink-0 transition-transform duration-200 group-hover:scale-105" />
-          <span className="font-display text-[15px] font-bold tracking-tight text-slate-950 dark:text-white">
-            ZeroDrop
-          </span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onGoHome}
+            className="group flex items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition-opacity hover:opacity-90"
+          >
+            <BrandLogo className="h-7 w-7 shrink-0 transition-transform duration-200 group-hover:scale-105" />
+            <span className="font-display text-[15px] font-bold tracking-tight text-slate-950 dark:text-white">
+              ZeroDrop
+            </span>
+          </button>
+
+          {updateInfo && (
+            <a
+              href={updateInfo.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden items-center gap-1 rounded-full border border-blue-500/25 bg-blue-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-700 hover:bg-blue-500/20 dark:text-blue-300 sm:inline-flex"
+            >
+              <span>{locale === 'zh' ? `新版 ${updateInfo.tag}` : `New ${updateInfo.tag}`}</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </a>
+          )}
+        </div>
 
         {/* Center: ⌘K Global Command Search */}
         <button
@@ -85,7 +175,6 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
 
         {/* Right: Privacy Status Pill + Controls */}
         <div className="flex items-center gap-1.5 sm:gap-2">
-          {/* Mobile Search Button */}
           <button
             type="button"
             onClick={onOpenCommandPalette}
@@ -142,24 +231,59 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
                     <span>{t.nav.localPopoverEngines}</span>
                   </p>
                   <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                    {['UPNG.js / Canvas', 'ONNX Runtime AI', 'FFmpeg.wasm', 'pdf-lib + pdf.js'].map(
-                      (eng) => (
-                        <div
-                          key={eng}
-                          className="flex items-center gap-1 rounded-md bg-well-light px-2 py-1 dark:bg-well-dark"
-                        >
-                          <CheckCircle2 className="h-3 w-3 text-emerald-500" />
-                          <span className="truncate">{eng}</span>
-                        </div>
-                      )
-                    )}
+                    {[
+                      'UPNG.js / EXIF',
+                      'ONNX Runtime AI',
+                      hasNativeFFmpeg ? 'Native FFmpeg ⚡' : 'FFmpeg.wasm',
+                      'pdf-lib + pdf.js',
+                      'Tesseract OCR',
+                      'SVGO + ICO',
+                    ].map((eng) => (
+                      <div
+                        key={eng}
+                        className="flex items-center gap-1 rounded-md bg-well-light px-2 py-1 dark:bg-well-dark"
+                      >
+                        {eng.includes('Native') ? (
+                          <Zap className="h-3 w-3 shrink-0 text-amber-500" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+                        )}
+                        <span className="truncate">{eng}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
+
+                {/* Desktop Quick-Save Setting */}
+                {isDesktop && (
+                  <div className="mt-3.5 border-t border-slate-900/[0.07] pt-3 dark:border-white/[0.07]">
+                    <label className="flex cursor-pointer items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                        <FolderDown className="h-3.5 w-3.5 text-blue-500" />
+                        <span>
+                          {locale === 'zh'
+                            ? '免弹窗直存下载目录'
+                            : 'Quick Save to Downloads'}
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={quickSave}
+                        onChange={() => void toggleQuickSave()}
+                        className="h-4 w-4 rounded text-blue-600"
+                      />
+                    </label>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      {locale === 'zh'
+                        ? '开启后点击下载不再弹另存为框，直接保存至系统下载文件夹。'
+                        : 'Skip Save-As dialog and save files straight into your Downloads folder.'}
+                    </p>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Language Switcher (EN / 中文) */}
           <button
             type="button"
             onClick={toggleLocale}
@@ -170,7 +294,6 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             <span>{t.nav.switchLang}</span>
           </button>
 
-          {/* Theme Toggle */}
           <button
             type="button"
             onClick={toggleTheme}
@@ -181,7 +304,6 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
 
-          {/* GitHub Link */}
           <a
             href="https://github.com/huilygyc/ZeroDrop"
             target="_blank"

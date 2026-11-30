@@ -1,40 +1,49 @@
 import { lazy } from 'react';
 import {
+  AppWindow,
   AudioLines,
   EyeOff,
   FileDown,
+  FileImage,
   FileStack,
   Film,
   Frame,
   ImageDown,
+  PenTool,
+  ScanText,
   Scissors,
+  ShieldOff,
+  Sliders,
   Sparkles,
   Stamp,
 } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { getFileExtension } from '../lib/format';
 
-const ImageCompressorTool = lazy(
-  () => import('./image-compressor/ImageCompressorTool')
-);
+const ImageCompressorTool = lazy(() => import('./image-compressor/ImageCompressorTool'));
 const AiBgRemoverTool = lazy(() => import('./ai-bg-remover/AiBgRemoverTool'));
 const ScreenshotBeautifierTool = lazy(
   () => import('./screenshot-beautifier/ScreenshotBeautifierTool')
 );
 const PrivacyBlurTool = lazy(() => import('./privacy-blur/PrivacyBlurTool'));
-const VideoCompressorTool = lazy(
-  () => import('./video-compressor/VideoCompressorTool')
-);
+const ExifScrubberTool = lazy(() => import('./exif-scrubber/ExifScrubberTool'));
+
+const VideoCompressorTool = lazy(() => import('./video-compressor/VideoCompressorTool'));
 const VideoToGifTool = lazy(() => import('./video-to-gif/VideoToGifTool'));
 const ExtractAudioTool = lazy(() => import('./extract-audio/ExtractAudioTool'));
+const AudioStudioTool = lazy(() => import('./audio-studio/AudioStudioTool'));
+
 const PdfOrganizeTool = lazy(() => import('./pdf-organize/PdfOrganizeTool'));
-const PdfCompressorTool = lazy(
-  () => import('./pdf-compressor/PdfCompressorTool')
-);
+const PdfCompressorTool = lazy(() => import('./pdf-compressor/PdfCompressorTool'));
 const PdfWatermarkTool = lazy(() => import('./pdf-watermark/PdfWatermarkTool'));
+const ImagesToPdfTool = lazy(() => import('./images-to-pdf/ImagesToPdfTool'));
+const PdfSignProtectTool = lazy(() => import('./pdf-sign-protect/PdfSignProtectTool'));
+
+const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
+const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
 
 export const TOOLS_REGISTRY: ToolDefinition[] = [
-  // A. Image Processing Group
+  // A. Image Processing Group (5)
   {
     id: 'image-compressor',
     category: 'image',
@@ -44,14 +53,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp'],
     formatBadges: ['PNG', 'JPG', 'WEBP'],
     dropPriority: 100,
-    name: {
-      en: 'Image Compressor',
-      zh: '专业图片压缩',
-    },
-    shortAction: {
-      en: 'Compress Image',
-      zh: '压缩图片',
-    },
+    name: { en: 'Image Compressor', zh: '专业图片压缩' },
+    shortAction: { en: 'Compress Image', zh: '压缩图片' },
     description: {
       en: 'Real UPNG palette & WebP/JPEG compression with live split preview and batch ZIP.',
       zh: 'UPNG 真实调色板与 WebP/JPG 压缩，支持分屏画质对比与批量打包下载。',
@@ -69,25 +72,40 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'violet',
     acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
-    formatBadges: ['PNG', 'JPG', 'AI'],
-    dropPriority: 90,
-    name: {
-      en: 'AI Background Remover',
-      zh: '本地 AI 一键抠图',
-    },
-    shortAction: {
-      en: 'Remove Background (AI)',
-      zh: 'AI 一键抠图',
-    },
+    formatBadges: ['BATCH AI', 'PNG'],
+    dropPriority: 92,
+    name: { en: 'AI Background Remover', zh: '本地 AI 批量抠图' },
+    shortAction: { en: 'Remove Background (AI)', zh: 'AI 一键抠图' },
     description: {
-      en: 'On-device neural cutout with checkerboard preview, solid/gradient backgrounds & alpha PNG.',
-      zh: '浏览器本地 AI 神经网络推理去背景，支持透明导出或一键替换纯色/渐变背景。',
+      en: 'Batch on-device neural cutout with offline model preloading, solid/gradient backgrounds & ZIP.',
+      zh: '支持多图队列本地 AI 抠图与离线预缓存模型，可替换纯色/渐变背景并打包 ZIP。',
     },
     keywords: {
-      en: ['ai', 'background', 'remove', 'cutout', 'transparent', 'png', 'portrait', 'matting'],
-      zh: ['抠图', '去背景', '透明', '证件照', 'ai', '人像'],
+      en: ['ai', 'background', 'remove', 'cutout', 'transparent', 'png', 'batch', 'matting'],
+      zh: ['抠图', '去背景', '透明', '批量', '证件照', 'ai', '人像'],
     },
     component: AiBgRemoverTool,
+  },
+  {
+    id: 'exif-scrubber',
+    category: 'image',
+    icon: ShieldOff,
+    accent: 'rose',
+    acceptedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+    acceptedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
+    formatBadges: ['GPS', 'EXIF', 'LOSSLESS'],
+    dropPriority: 88,
+    name: { en: 'EXIF & GPS Privacy Scrubber', zh: '照片隐私 EXIF/GPS 抹除' },
+    shortAction: { en: 'Scrub GPS / EXIF', zh: '抹除定位与相机隐私' },
+    description: {
+      en: 'Inspect hidden GPS coordinates & camera metadata, then strip losslessly with 0-tag verification.',
+      zh: '可视化检测照片隐藏 GPS 经纬度与设备信息，二进制 100% 无损剥离并二次校验清零。',
+    },
+    keywords: {
+      en: ['exif', 'gps', 'metadata', 'privacy', 'scrub', 'remove', 'location', 'camera', 'photo'],
+      zh: ['exif', 'gps', '定位', '隐私', '清除', '元数据', '原图', '抹除', '相机'],
+    },
+    component: ExifScrubberTool,
   },
   {
     id: 'screenshot-beautifier',
@@ -96,16 +114,10 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'blue',
     acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
-    formatBadges: ['PNG', 'CLIPBOARD'],
+    formatBadges: ['PNG', 'MACOS'],
     dropPriority: 80,
-    name: {
-      en: 'Screenshot Beautifier',
-      zh: '截图套壳美化',
-    },
-    shortAction: {
-      en: 'Beautify Screenshot',
-      zh: '套壳美化截图',
-    },
+    name: { en: 'Screenshot Beautifier', zh: '截图套壳美化' },
+    shortAction: { en: 'Beautify Screenshot', zh: '套壳美化截图' },
     description: {
       en: 'Wrap screenshots in studio gradients, rounded corners, realistic shadows, and macOS chrome.',
       zh: '自动套上高质感渐变背景、圆角、阴影与 macOS 窗口栏，一键复制或导出高清 PNG。',
@@ -125,14 +137,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
     formatBadges: ['MOSAIC', 'BLUR'],
     dropPriority: 70,
-    name: {
-      en: 'Privacy Blur & Mosaic',
-      zh: '隐私图片打码',
-    },
-    shortAction: {
-      en: 'Blur / Mosaic Privacy',
-      zh: '隐私马赛克打码',
-    },
+    name: { en: 'Privacy Blur & Mosaic', zh: '隐私图片打码' },
+    shortAction: { en: 'Blur / Mosaic Privacy', zh: '隐私马赛克打码' },
     description: {
       en: 'Box-select or brush-paint mosaic and Gaussian blur for IDs, chats, and receipts.',
       zh: '画布直接框选或自由涂抹马赛克/高斯模糊，适合身份证、聊天记录与订单脱敏。',
@@ -144,7 +150,7 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: PrivacyBlurTool,
   },
 
-  // B. Video & Audio Processing Group
+  // B. Video & Audio Group (4)
   {
     id: 'video-compressor',
     category: 'video',
@@ -152,19 +158,13 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'blue',
     acceptedMimeTypes: ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska', 'video/*'],
     acceptedExtensions: ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'avi'],
-    formatBadges: ['MP4', 'MOV', 'WEBM'],
+    formatBadges: ['MP4', 'MOV', 'H.264'],
     dropPriority: 100,
-    name: {
-      en: 'Video Compressor',
-      zh: '本地视频压缩',
-    },
-    shortAction: {
-      en: 'Compress Video',
-      zh: '压缩视频',
-    },
+    name: { en: 'Video Compressor', zh: '本地视频压缩' },
+    shortAction: { en: 'Compress Video', zh: '压缩视频' },
     description: {
-      en: 'Local FFmpeg.wasm H.264 encoder with CRF control, 1080p/720p/480p scaling, and mute option.',
-      zh: '基于 FFmpeg.wasm 本地真实编码，支持三档预设、自定义 CRF、缩放与移除音轨。',
+      en: 'Native multi-core FFmpeg on desktop & WASM on web — CRF control, 1080p/720p/480p & mute.',
+      zh: '桌面版原生多核 FFmpeg 加速、网页版 WASM 编码，支持三档预设、CRF 与分辨率缩放。',
     },
     keywords: {
       en: ['video', 'compress', 'mp4', 'mov', 'webm', 'ffmpeg', 'crf', 'shrink', 'h264'],
@@ -181,14 +181,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['mp4', 'webm', 'mov', 'mkv', 'm4v'],
     formatBadges: ['MP4 → GIF'],
     dropPriority: 90,
-    name: {
-      en: 'Video to HD GIF',
-      zh: '视频转高清 GIF',
-    },
-    shortAction: {
-      en: 'Convert to GIF',
-      zh: '视频转 GIF',
-    },
+    name: { en: 'Video to HD GIF', zh: '视频转高清 GIF' },
+    shortAction: { en: 'Convert to GIF', zh: '视频转 GIF' },
     description: {
       en: 'Trim exact start/end clips and encode crisp GIFs using 2-pass FFmpeg palette optimization.',
       zh: '支持时间段裁剪、自定义 FPS 与宽度，双通道调色板优化让色彩清晰且体积小巧。',
@@ -204,18 +198,12 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     category: 'video',
     icon: AudioLines,
     accent: 'emerald',
-    acceptedMimeTypes: ['video/mp4', 'video/webm', 'video/quicktime', 'video/*', 'audio/*'],
-    acceptedExtensions: ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'm4a', 'wav', 'mp3'],
+    acceptedMimeTypes: ['video/mp4', 'video/webm', 'video/quicktime', 'video/*'],
+    acceptedExtensions: ['mp4', 'webm', 'mov', 'mkv', 'm4v'],
     formatBadges: ['MP3', 'WAV', 'M4A'],
     dropPriority: 80,
-    name: {
-      en: 'Extract Audio',
-      zh: '视频提取音频',
-    },
-    shortAction: {
-      en: 'Extract Audio (MP3/WAV)',
-      zh: '提取 MP3 / WAV 音频',
-    },
+    name: { en: 'Extract Audio', zh: '视频提取音频' },
+    shortAction: { en: 'Extract Audio (MP3/WAV)', zh: '提取 MP3 / WAV 音频' },
     description: {
       en: 'Pull crisp MP3, lossless WAV, or M4A audio tracks from any video with instant playback.',
       zh: '从视频快速提取高音质 MP3、无损 WAV 或 M4A 音频，支持页面试听与一键下载。',
@@ -226,8 +214,29 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     },
     component: ExtractAudioTool,
   },
+  {
+    id: 'audio-studio',
+    category: 'video',
+    icon: Sliders,
+    accent: 'violet',
+    acceptedMimeTypes: ['audio/*', 'video/*'],
+    acceptedExtensions: ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'wma', 'mp4', 'mov'],
+    formatBadges: ['MP3', 'FLAC', 'WAV'],
+    dropPriority: 96,
+    name: { en: 'Audio Trim & Converter', zh: '音频剪辑与格式互转' },
+    shortAction: { en: 'Trim / Convert Audio', zh: '剪辑 / 转换音频' },
+    description: {
+      en: 'Visual waveform trim, lossless FLAC/WAV/MP3/M4A/OGG conversion, speed & loudness normalize.',
+      zh: '可视化音频波形裁剪、MP3/WAV/FLAC/M4A/OGG 互转、变速与智能响度增强。',
+    },
+    keywords: {
+      en: ['audio', 'trim', 'cut', 'convert', 'flac', 'mp3', 'wav', 'ogg', 'loudnorm', 'speed'],
+      zh: ['音频', '剪辑', '裁剪', '格式转换', 'flac', 'wav', 'mp3', '音量', '变速'],
+    },
+    component: AudioStudioTool,
+  },
 
-  // C. PDF Processing Group
+  // C. PDF Processing Group (5)
   {
     id: 'pdf-organize',
     category: 'pdf',
@@ -237,14 +246,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['pdf'],
     formatBadges: ['MERGE', 'SPLIT'],
     dropPriority: 100,
-    name: {
-      en: 'PDF Merge & Organize',
-      zh: 'PDF 合并与重排/拆分',
-    },
-    shortAction: {
-      en: 'Merge / Reorder / Split',
-      zh: '合并 / 重排 / 拆分',
-    },
+    name: { en: 'PDF Merge & Organize', zh: 'PDF 合并与重排/拆分' },
+    shortAction: { en: 'Merge / Reorder / Split', zh: '合并 / 重排 / 拆分' },
     description: {
       en: 'Visual page thumbnails with drag-to-reorder, rotate, delete, merge, and range/ZIP split.',
       zh: '渲染每页缩略图，支持拖拽排序、单页旋转、删除页面，一键合并或按页拆分导出。',
@@ -256,6 +259,27 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: PdfOrganizeTool,
   },
   {
+    id: 'images-to-pdf',
+    category: 'pdf',
+    icon: FileImage,
+    accent: 'blue',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/bmp'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
+    formatBadges: ['IMG → PDF', 'A4'],
+    dropPriority: 76,
+    name: { en: 'Images to PDF', zh: '多图合订为 PDF' },
+    shortAction: { en: 'Combine Images to PDF', zh: '合订成 PDF' },
+    description: {
+      en: 'Turn receipts, IDs, and scans into a neat A4, Letter, or Fit-to-Image PDF with drag ordering.',
+      zh: '将多张发票、扫描件或证件照拖拽排序旋转，一键合成标准 A4 / 自适应尺寸 PDF。',
+    },
+    keywords: {
+      en: ['image', 'pdf', 'jpg to pdf', 'png to pdf', 'combine', 'invoice', 'scan', 'a4'],
+      zh: ['图片转pdf', '合订', '发票', '证件', '扫描', 'a4', 'pdf'],
+    },
+    component: ImagesToPdfTool,
+  },
+  {
     id: 'pdf-compressor',
     category: 'pdf',
     icon: FileDown,
@@ -264,14 +288,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['pdf'],
     formatBadges: ['PDF', 'SHRINK'],
     dropPriority: 90,
-    name: {
-      en: 'PDF Compressor',
-      zh: 'PDF 体积压缩',
-    },
-    shortAction: {
-      en: 'Compress PDF',
-      zh: '压缩 PDF 体积',
-    },
+    name: { en: 'PDF Compressor', zh: 'PDF 体积压缩' },
+    shortAction: { en: 'Compress PDF', zh: '压缩 PDF 体积' },
     description: {
       en: 'Light, Balanced, and Extreme DPI optimization with automatic lossless fallback.',
       zh: '提供轻度/均衡/极限三档 DPI 与图像重编码压缩，智能对比并保留更小体积。',
@@ -291,14 +309,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     acceptedExtensions: ['pdf'],
     formatBadges: ['WATERMARK', 'TO PNG'],
     dropPriority: 85,
-    name: {
-      en: 'PDF Watermark & To Images',
-      zh: 'PDF 防盗水印 & 转图片',
-    },
-    shortAction: {
-      en: 'Add Watermark / Export PNG',
-      zh: '加防盗水印 / 转高清图',
-    },
+    name: { en: 'PDF Watermark & To Images', zh: 'PDF 防盗水印 & 转图片' },
+    shortAction: { en: 'Watermark / Export PNG', zh: '加水印 / 转高清图' },
     description: {
       en: 'Diagonal tiled CJK & Emoji watermarks via crisp canvas overlay, plus HD PNG/JPG export.',
       zh: '高清透明 Canvas 图层支持任意中文/Emoji 斜纹平铺水印，并支持逐页导出高清图片。',
@@ -309,6 +321,71 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     },
     component: PdfWatermarkTool,
   },
+  {
+    id: 'pdf-sign-protect',
+    category: 'pdf',
+    icon: PenTool,
+    accent: 'violet',
+    acceptedMimeTypes: ['application/pdf'],
+    acceptedExtensions: ['pdf'],
+    formatBadges: ['SIGN', 'ENCRYPT'],
+    dropPriority: 82,
+    name: { en: 'PDF Sign & Password Protect', zh: 'PDF 电子签名与加密' },
+    shortAction: { en: 'Sign / Lock PDF', zh: '电子签章 / 设密码' },
+    description: {
+      en: 'Draw signatures, drag transparent stamps onto pages, or lock PDFs with 128-bit passwords.',
+      zh: '手写签名或上传透明公章拖拽定位盖章，并支持为机密 PDF 设置 128-bit 打开密码。',
+    },
+    keywords: {
+      en: ['pdf', 'sign', 'signature', 'stamp', 'seal', 'encrypt', 'password', 'lock', 'protect'],
+      zh: ['pdf', '签名', '电子签章', '盖章', '公章', '加密', '密码', '保护'],
+    },
+    component: PdfSignProtectTool,
+  },
+
+  // D. OCR & Developer Tools (2)
+  {
+    id: 'local-ocr',
+    category: 'dev',
+    icon: ScanText,
+    accent: 'cyan',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf'],
+    formatBadges: ['OCR', 'EN · 中文'],
+    dropPriority: 74,
+    name: { en: 'Local OCR Text Extractor', zh: '本地截图 OCR 识字' },
+    shortAction: { en: 'Extract Text (OCR)', zh: 'OCR 提取文字' },
+    description: {
+      en: 'Paste screenshots or drop scanned PDFs to extract editable Chinese/English/Japanese text locally.',
+      zh: '截图按 Ctrl+V 一键粘贴或拖入扫描 PDF，本地 Tesseract WASM 提取中英日文字。',
+    },
+    keywords: {
+      en: ['ocr', 'text', 'extract', 'tesseract', 'scan', 'screenshot', 'chinese', 'copy'],
+      zh: ['ocr', '识字', '文字识别', '提取文字', '截图转文字', '扫描件'],
+    },
+    component: LocalOcrTool,
+  },
+  {
+    id: 'dev-assets',
+    category: 'dev',
+    icon: AppWindow,
+    accent: 'blue',
+    acceptedMimeTypes: ['image/svg+xml', 'image/png', 'image/jpeg', 'image/webp'],
+    acceptedExtensions: ['svg', 'png', 'jpg', 'jpeg', 'webp'],
+    formatBadges: ['ICO', 'SVGO', 'ANDROID'],
+    dropPriority: 95,
+    name: { en: 'App Icons & SVG Optimizer', zh: '全平台图标生成 & SVG 压缩' },
+    shortAction: { en: 'Icons / Optimize SVG', zh: '生成图标 / 压缩 SVG' },
+    description: {
+      en: 'Generate multi-size .ico, PWA & Android launcher packs, or optimize SVGs locally with SVGO.',
+      zh: '一键生成 Windows .ico / macOS / PWA / Android 全套图标包，内置浏览器端 SVGO 压缩。',
+    },
+    keywords: {
+      en: ['icon', 'ico', 'favicon', 'pwa', 'android', 'svg', 'svgo', 'minify', 'developer'],
+      zh: ['图标', 'ico', 'favicon', 'svg', '压缩', 'svgo', '开发者', '安卓图标'],
+    },
+    component: DevAssetsTool,
+  },
 ];
 
 export function getToolById(id: string): ToolDefinition | undefined {
@@ -318,6 +395,19 @@ export function getToolById(id: string): ToolDefinition | undefined {
 function fileMatchesTool(file: File, tool: ToolDefinition): boolean {
   const mime = (file.type || '').toLowerCase();
   const ext = getFileExtension(file.name);
+
+  // Special case: .svg files prioritize Dev Asset Kit
+  if (ext === 'svg' || mime === 'image/svg+xml') {
+    return tool.id === 'dev-assets';
+  }
+
+  // Audio-only files prioritize Audio Studio
+  if (
+    (mime.startsWith('audio/') || ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) &&
+    tool.category === 'video'
+  ) {
+    return tool.id === 'audio-studio';
+  }
 
   if (mime) {
     for (const accepted of tool.acceptedMimeTypes) {
@@ -333,9 +423,6 @@ function fileMatchesTool(file: File, tool: ToolDefinition): boolean {
   return false;
 }
 
-/**
- * Smart Universal Dropzone routing: inspects dropped files and returns the top matching tools.
- */
 export function matchToolsForFiles(files: File[]): ToolDefinition[] {
   if (files.length === 0) return [];
   const primary = files[0];

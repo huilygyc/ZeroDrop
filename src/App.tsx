@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { CheckCircle2, FolderOpen, Loader2, X } from 'lucide-react';
 import { Header } from './components/Header';
 import { CommandPalette } from './components/CommandPalette';
 import { SmartDropzone } from './components/SmartDropzone';
@@ -8,6 +8,7 @@ import { ToolWorkspace } from './components/ToolWorkspace';
 import { getToolById, TOOLS_REGISTRY } from './tools/registry';
 import type { ToolCategory, ToolDefinition } from './types/tool';
 import { useLanguage } from './i18n/LanguageContext';
+import type { DesktopDownloadInfo } from './vite-env';
 
 type FilterTab = 'all' | ToolCategory;
 
@@ -21,9 +22,11 @@ function readToolIdFromPath(): string | null {
 }
 
 export default function App() {
-  const { t } = useLanguage();
+  const { t, locale } = useLanguage();
   const [activeToolId, setActiveToolId] = useState<string | null>(readToolIdFromPath);
   const [handedOffFiles, setHandedOffFiles] = useState<File[]>([]);
+  const [desktopDroppedFiles, setDesktopDroppedFiles] = useState<File[]>([]);
+  const [downloadToast, setDownloadToast] = useState<DesktopDownloadInfo | null>(null);
   const [category, setCategory] = useState<FilterTab>('all');
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -46,6 +49,40 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Electron desktop integrations: Open-With / drag onto icon + Download Complete toast
+  useEffect(() => {
+    const bridge = window.zeroDropDesktop;
+    if (!bridge) return;
+
+    const unsubOpen = bridge.onOpenFiles?.((payloads) => {
+      const files = payloads.map(
+        (p) => new File([p.data as BlobPart], p.name, { type: p.mime })
+      );
+      if (files.length > 0) {
+        setActiveToolId(null);
+        if (window.location.pathname !== '/') {
+          window.history.pushState({}, '', '/');
+        }
+        setDesktopDroppedFiles(files);
+      }
+    });
+
+    let toastTimer: number | undefined;
+    const unsubDl = bridge.onDownloadComplete?.((info) => {
+      setDownloadToast(info);
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => setDownloadToast(null), 7000);
+    });
+
+    bridge.notifyReady?.();
+
+    return () => {
+      unsubOpen?.();
+      unsubDl?.();
+      window.clearTimeout(toastTimer);
+    };
   }, []);
 
   const navigateToTool = useCallback((tool: ToolDefinition, files: File[] = []) => {
@@ -71,6 +108,10 @@ export default function App() {
     setHandedOffFiles([]);
   }, []);
 
+  const consumeDesktopFiles = useCallback(() => {
+    setDesktopDroppedFiles([]);
+  }, []);
+
   const activeTool = useMemo(
     () => (activeToolId ? getToolById(activeToolId) ?? null : null),
     [activeToolId]
@@ -87,6 +128,7 @@ export default function App() {
       image: TOOLS_REGISTRY.filter((x) => x.category === 'image').length,
       video: TOOLS_REGISTRY.filter((x) => x.category === 'video').length,
       pdf: TOOLS_REGISTRY.filter((x) => x.category === 'pdf').length,
+      dev: TOOLS_REGISTRY.filter((x) => x.category === 'dev').length,
     }),
     []
   );
@@ -132,7 +174,11 @@ export default function App() {
             </section>
 
             <section className="mt-8 sm:mt-10">
-              <SmartDropzone onLaunchTool={navigateToTool} />
+              <SmartDropzone
+                onLaunchTool={navigateToTool}
+                externalFiles={desktopDroppedFiles}
+                onConsumeExternalFiles={consumeDesktopFiles}
+              />
             </section>
 
             {/* Category Filter & Tool Bento Grid */}
@@ -148,6 +194,7 @@ export default function App() {
                       { id: 'image', label: t.home.filterImage, count: counts.image },
                       { id: 'video', label: t.home.filterVideo, count: counts.video },
                       { id: 'pdf', label: t.home.filterPdf, count: counts.pdf },
+                      { id: 'dev', label: t.home.filterDev, count: counts.dev },
                     ] as const
                   ).map((tab) => (
                     <button
@@ -205,6 +252,36 @@ export default function App() {
           </a>
         </div>
       </footer>
+
+      {/* Desktop Saved-File Toast with Open Folder CTA */}
+      {downloadToast && (
+        <div className="fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-3 rounded-2xl border border-emerald-500/30 bg-white px-4 py-3 shadow-2xl dark:bg-[#161922]">
+          <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+              {downloadToast.filename}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {locale === 'zh' ? '已保存至本地' : 'Saved locally'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void window.zeroDropDesktop?.showItemInFolder(downloadToast.savedPath)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>{locale === 'zh' ? '打开目录' : 'Show'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDownloadToast(null)}
+            className="rounded p-1 text-slate-400 hover:text-slate-600"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       <CommandPalette
         open={paletteOpen}

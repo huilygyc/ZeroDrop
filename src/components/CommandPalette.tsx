@@ -59,7 +59,8 @@ export function CommandPalette({ open, onClose, onSelectTool }: CommandPalettePr
   const categoryLabel = (cat: ToolDefinition['category']) => {
     if (cat === 'image') return t.commandPalette.categoryImage;
     if (cat === 'video') return t.commandPalette.categoryVideo;
-    return t.commandPalette.categoryPdf;
+    if (cat === 'pdf') return t.commandPalette.categoryPdf;
+    return t.commandPalette.categoryDev;
   };
 
   return (

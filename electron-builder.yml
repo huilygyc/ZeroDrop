@@ -17,6 +17,10 @@ extraResources:
     to: ffmpeg/ffmpeg-core.js
   - from: node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.wasm
     to: ffmpeg/ffmpeg-core.wasm
+  - from: node_modules/ffmpeg-static
+    to: native-ffmpeg
+    filter:
+      - "ffmpeg*"
 
 asar: true
 publish: null
@@ -69,4 +73,4 @@ linux:
   category: Utility
   target:
     - AppImage
-  artifactName: ZeroDrop-${version}-${arch}.${ext}
+  artifactName: ZeroDrop-Linux-${arch}-${version}.${ext}

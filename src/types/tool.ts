@@ -1,7 +1,7 @@
 import type { ComponentType } from 'react';
 import type { LucideIcon } from 'lucide-react';
 
-export type ToolCategory = 'image' | 'video' | 'pdf';
+export type ToolCategory = 'image' | 'video' | 'pdf' | 'dev';
 
 export interface ToolComponentProps {
   /** Files handed off seamlessly from the homepage Smart Universal Dropzone or clipboard paste */

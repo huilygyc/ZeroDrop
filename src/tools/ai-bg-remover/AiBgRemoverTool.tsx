@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
 import {
+  Archive,
   Check,
+  CloudDownload,
   Copy,
   Download,
+  Image as ImageIcon,
+  Loader2,
+  Plus,
   RefreshCw,
   Sparkles,
   SplitSquareHorizontal,
-  Image as ImageIcon,
+  Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
@@ -22,6 +28,17 @@ import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type BgMode = 'transparent' | 'solid' | 'gradient';
+
+interface CutoutItem {
+  id: string;
+  file: File;
+  sourceUrl: string;
+  cutoutBlob: Blob | null;
+  status: 'queued' | 'processing' | 'done' | 'error';
+  progress: number;
+  stageText: string;
+  error?: string;
+}
 
 const SOLID_SWATCHES = [
   '#FFFFFF',
@@ -43,201 +60,313 @@ const GRADIENT_PRESETS = [
   { id: 'pearl', label: 'Pearl', stops: ['#F8FAFC', '#CBD5E1'] },
 ] as const;
 
+async function compositeCutout(
+  cutoutBlob: Blob,
+  bgMode: BgMode,
+  solidColor: string,
+  gradientId: string
+): Promise<Blob> {
+  if (bgMode === 'transparent') return cutoutBlob;
+  const bitmap = await createImageBitmap(cutoutBlob);
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    bitmap.close();
+    return cutoutBlob;
+  }
+
+  if (bgMode === 'solid') {
+    ctx.fillStyle = solidColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  } else {
+    const preset = GRADIENT_PRESETS.find((g) => g.id === gradientId) ?? GRADIENT_PRESETS[0];
+    const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+    grad.addColorStop(0, preset.stops[0]);
+    grad.addColorStop(1, preset.stops[1]);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('Composition failed'))),
+      'image/png'
+    );
+  });
+}
+
 export default function AiBgRemoverTool({
   initialFiles,
   onConsumeInitialFiles,
 }: ToolComponentProps) {
   const { t, locale } = useLanguage();
-  const [sourceFile, setSourceFile] = useState<File | null>(null);
-  const [sourceUrl, setSourceUrl] = useState<string | null>(null);
-  const [cutoutBlob, setCutoutBlob] = useState<Blob | null>(null);
+  const [items, setItems] = useState<CutoutItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [composedUrl, setComposedUrl] = useState<string | null>(null);
   const [composedBlob, setComposedBlob] = useState<Blob | null>(null);
-
-  const [processing, setProcessing] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [stageText, setStageText] = useState('');
-  const [error, setError] = useState<string | null>(null);
 
   const [bgMode, setBgMode] = useState<BgMode>('transparent');
   const [solidColor, setSolidColor] = useState('#FFFFFF');
   const [gradientId, setGradientId] = useState<string>(GRADIENT_PRESETS[0].id);
   const [viewMode, setViewMode] = useState<'split' | 'result'>('result');
   const [copied, setCopied] = useState(false);
+  const [zipping, setZipping] = useState(false);
   const [modelVariant, setModelVariant] = useState<'isnet_quint8' | 'isnet_fp16'>('isnet_quint8');
 
-  const urlsRef = useRef<{ source: string | null; composed: string | null }>({
-    source: null,
-    composed: null,
-  });
+  // Proactive offline model preloading
+  const [preloading, setPreloading] = useState(false);
+  const [preloadPct, setPreloadPct] = useState(0);
+  const [preloadedReady, setPreloadedReady] = useState(false);
+
+  const itemsRef = useRef<CutoutItem[]>([]);
+  itemsRef.current = items;
+  const composedUrlRef = useRef<string | null>(null);
+  const processingLockRef = useRef(false);
+  const addInputRef = useRef<HTMLInputElement>(null);
 
   useUnmountCleanup(() => {
-    if (urlsRef.current.source) URL.revokeObjectURL(urlsRef.current.source);
-    if (urlsRef.current.composed) URL.revokeObjectURL(urlsRef.current.composed);
+    for (const item of itemsRef.current) {
+      URL.revokeObjectURL(item.sourceUrl);
+    }
+    if (composedUrlRef.current) URL.revokeObjectURL(composedUrlRef.current);
   });
 
-  const runRemoval = useCallback(
-    async (file: File, model: 'isnet_quint8' | 'isnet_fp16') => {
-      setProcessing(true);
-      setError(null);
-      setProgress(4);
-      setStageText(t.common.aiModelLoading);
+  const processQueue = useCallback(
+    async (model: 'isnet_quint8' | 'isnet_fp16') => {
+      if (processingLockRef.current) return;
+      processingLockRef.current = true;
 
       try {
         const { removeBackground } = await import('@imgly/background-removal');
-        const resultBlob = await removeBackground(file, {
-          model,
-          output: {
-            format: 'image/png',
-            quality: 1,
-          },
-          progress: (key: string, current: number, total: number) => {
-            if (total > 0) {
-              const pct = Math.min(99, Math.round((current / total) * 100));
-              setProgress(Math.max(5, pct));
-            }
-            if (key.includes('fetch')) {
-              setStageText(t.common.aiModelLoading);
-            } else if (key.includes('compute') || key.includes('inference')) {
-              setStageText(t.tools.aiBgRemover.rerunning);
-            }
-          },
-        });
-        setCutoutBlob(resultBlob);
-        setProgress(100);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+
+        while (true) {
+          const next = itemsRef.current.find((i) => i.status === 'queued');
+          if (!next) break;
+
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === next.id
+                ? { ...i, status: 'processing', progress: 5, stageText: t.common.aiModelLoading, error: undefined }
+                : i
+            )
+          );
+
+          try {
+            const resultBlob = await removeBackground(next.file, {
+              model,
+              output: { format: 'image/png', quality: 1 },
+              progress: (key: string, current: number, total: number) => {
+                const pct = total > 0 ? Math.max(6, Math.min(99, Math.round((current / total) * 100))) : 50;
+                const stage = key.includes('fetch')
+                  ? t.common.aiModelLoading
+                  : t.tools.aiBgRemover.rerunning;
+                setItems((prev) =>
+                  prev.map((i) => (i.id === next.id ? { ...i, progress: pct, stageText: stage } : i))
+                );
+              },
+            });
+
+            setPreloadedReady(true);
+            setItems((prev) =>
+              prev.map((i) =>
+                i.id === next.id
+                  ? { ...i, status: 'done', progress: 100, cutoutBlob: resultBlob }
+                  : i
+              )
+            );
+          } catch (err) {
+            setItems((prev) =>
+              prev.map((i) =>
+                i.id === next.id
+                  ? {
+                      ...i,
+                      status: 'error',
+                      error: err instanceof Error ? err.message : String(err),
+                    }
+                  : i
+              )
+            );
+          }
+        }
       } finally {
-        setProcessing(false);
+        processingLockRef.current = false;
       }
     },
     [t.common.aiModelLoading, t.tools.aiBgRemover.rerunning]
   );
 
-  const loadFile = useCallback(
-    (files: File[]) => {
-      const file = files[0];
-      if (!file) return;
-      if (urlsRef.current.source) URL.revokeObjectURL(urlsRef.current.source);
-      if (urlsRef.current.composed) URL.revokeObjectURL(urlsRef.current.composed);
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      const valid = incoming.filter(
+        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name)
+      );
+      if (valid.length === 0) return;
 
-      const url = URL.createObjectURL(file);
-      urlsRef.current.source = url;
-      urlsRef.current.composed = null;
+      const created: CutoutItem[] = valid.map((file) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        sourceUrl: URL.createObjectURL(file),
+        cutoutBlob: null,
+        status: 'queued',
+        progress: 0,
+        stageText: t.common.aiModelLoading,
+      }));
 
-      setSourceFile(file);
-      setSourceUrl(url);
-      setCutoutBlob(null);
-      setComposedUrl(null);
-      setComposedBlob(null);
-      setError(null);
+      setItems((prev) => {
+        const next = [...prev, ...created];
+        itemsRef.current = next;
+        return next;
+      });
+      setSelectedId((prev) => prev ?? created[0].id);
 
-      void runRemoval(file, modelVariant);
+      setTimeout(() => {
+        void processQueue(modelVariant);
+      }, 20);
     },
-    [modelVariant, runRemoval]
+    [modelVariant, processQueue, t.common.aiModelLoading]
   );
 
-  useInitialFiles(initialFiles, onConsumeInitialFiles, loadFile);
+  useInitialFiles(initialFiles, onConsumeInitialFiles, addFiles);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      const pasted: File[] = [];
       for (const item of Array.from(e.clipboardData?.items || [])) {
         if (item.kind === 'file' && item.type.startsWith('image/')) {
           const f = item.getAsFile();
-          if (f) {
-            loadFile([f]);
-            break;
-          }
+          if (f) pasted.push(f);
         }
       }
+      if (pasted.length > 0) addFiles(pasted);
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [loadFile]);
+  }, [addFiles]);
 
-  // Composite cutout with chosen background (transparent / solid / gradient)
+  const selectedItem = useMemo(
+    () => items.find((i) => i.id === selectedId) ?? items[0] ?? null,
+    [items, selectedId]
+  );
+
+  // Composite currently selected cutout with chosen background
   useEffect(() => {
-    if (!cutoutBlob) return;
+    const blob = selectedItem?.cutoutBlob;
+    if (!blob) {
+      setComposedBlob(null);
+      setComposedUrl(null);
+      return;
+    }
     let cancelled = false;
 
-    const compose = async () => {
-      if (bgMode === 'transparent') {
-        const nextUrl = URL.createObjectURL(cutoutBlob);
-        if (cancelled) {
-          URL.revokeObjectURL(nextUrl);
-          return;
-        }
-        if (urlsRef.current.composed) URL.revokeObjectURL(urlsRef.current.composed);
-        urlsRef.current.composed = nextUrl;
-        setComposedBlob(cutoutBlob);
-        setComposedUrl(nextUrl);
-        return;
-      }
-
-      const bitmap = await createImageBitmap(cutoutBlob);
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        bitmap.close();
-        return;
-      }
-
-      if (bgMode === 'solid') {
-        ctx.fillStyle = solidColor;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      } else {
-        const preset =
-          GRADIENT_PRESETS.find((g) => g.id === gradientId) ?? GRADIENT_PRESETS[0];
-        const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
-        grad.addColorStop(0, preset.stops[0]);
-        grad.addColorStop(1, preset.stops[1]);
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      }
-
-      ctx.drawImage(bitmap, 0, 0);
-      bitmap.close();
-
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob(
-          (b) => (b ? resolve(b) : reject(new Error('Composition failed'))),
-          'image/png'
-        );
-      });
-
+    const run = async () => {
+      const nextBlob = await compositeCutout(blob, bgMode, solidColor, gradientId);
       if (cancelled) return;
-      const nextUrl = URL.createObjectURL(blob);
-      if (urlsRef.current.composed) URL.revokeObjectURL(urlsRef.current.composed);
-      urlsRef.current.composed = nextUrl;
-      setComposedBlob(blob);
+      const nextUrl = URL.createObjectURL(nextBlob);
+      const old = composedUrlRef.current;
+      composedUrlRef.current = nextUrl;
+      setComposedBlob(nextBlob);
       setComposedUrl(nextUrl);
+      if (old) setTimeout(() => URL.revokeObjectURL(old), 200);
     };
 
-    void compose();
+    void run();
     return () => {
       cancelled = true;
     };
-  }, [cutoutBlob, bgMode, solidColor, gradientId]);
+  }, [selectedItem?.cutoutBlob, bgMode, solidColor, gradientId]);
 
-  const handleReset = () => {
-    if (urlsRef.current.source) URL.revokeObjectURL(urlsRef.current.source);
-    if (urlsRef.current.composed) URL.revokeObjectURL(urlsRef.current.composed);
-    urlsRef.current = { source: null, composed: null };
-    setSourceFile(null);
-    setSourceUrl(null);
-    setCutoutBlob(null);
-    setComposedUrl(null);
-    setComposedBlob(null);
-    setError(null);
-    setProgress(0);
+  const handlePreloadModel = async () => {
+    setPreloading(true);
+    setPreloadPct(5);
+    try {
+      const { preload } = await import('@imgly/background-removal');
+      await preload({
+        model: modelVariant,
+        progress: (_key: string, current: number, total: number) => {
+          if (total > 0) {
+            setPreloadPct(Math.max(5, Math.min(99, Math.round((current / total) * 100))));
+          }
+        },
+      });
+      setPreloadPct(100);
+      setPreloadedReady(true);
+    } catch {
+      // ignore error silently or let user retry
+    } finally {
+      setPreloading(false);
+    }
   };
 
-  const handleDownload = () => {
-    if (!composedBlob || !sourceFile) return;
+  const rerunAllWithModel = (nextModel: 'isnet_quint8' | 'isnet_fp16') => {
+    setModelVariant(nextModel);
+    if (itemsRef.current.length === 0) return;
+    setItems((prev) => {
+      const next = prev.map((i) => ({ ...i, status: 'queued' as const, cutoutBlob: null, progress: 0 }));
+      itemsRef.current = next;
+      return next;
+    });
+    setTimeout(() => {
+      void processQueue(nextModel);
+    }, 20);
+  };
+
+  const removeItem = (id: string) => {
+    const target = itemsRef.current.find((i) => i.id === id);
+    setItems((prev) => {
+      const next = prev.filter((i) => i.id !== id);
+      if (selectedId === id) setSelectedId(next[0]?.id ?? null);
+      return next;
+    });
+    if (target) setTimeout(() => URL.revokeObjectURL(target.sourceUrl), 200);
+  };
+
+  const handleReset = () => {
+    for (const item of itemsRef.current) URL.revokeObjectURL(item.sourceUrl);
+    if (composedUrlRef.current) {
+      URL.revokeObjectURL(composedUrlRef.current);
+      composedUrlRef.current = null;
+    }
+    setItems([]);
+    setSelectedId(null);
+    setComposedUrl(null);
+    setComposedBlob(null);
+  };
+
+  const handleDownloadSelected = () => {
+    if (!composedBlob || !selectedItem) return;
     const suffix = bgMode === 'transparent' ? 'cutout' : `bg-${bgMode}`;
-    downloadBlob(composedBlob, `${getBaseName(sourceFile.name)}-${suffix}.png`);
+    downloadBlob(composedBlob, `${getBaseName(selectedItem.file.name)}-${suffix}.png`);
+  };
+
+  const handleDownloadAllZip = async () => {
+    const doneItems = items.filter((i) => i.status === 'done' && i.cutoutBlob);
+    if (doneItems.length === 0) return;
+    if (doneItems.length === 1 && doneItems[0].cutoutBlob) {
+      const out = await compositeCutout(doneItems[0].cutoutBlob, bgMode, solidColor, gradientId);
+      const suffix = bgMode === 'transparent' ? 'cutout' : `bg-${bgMode}`;
+      downloadBlob(out, `${getBaseName(doneItems[0].file.name)}-${suffix}.png`);
+      return;
+    }
+    setZipping(true);
+    try {
+      const zip = new JSZip();
+      const suffix = bgMode === 'transparent' ? 'cutout' : `bg-${bgMode}`;
+      for (let i = 0; i < doneItems.length; i++) {
+        const it = doneItems[i];
+        if (!it.cutoutBlob) continue;
+        const out = await compositeCutout(it.cutoutBlob, bgMode, solidColor, gradientId);
+        zip.file(`${getBaseName(it.file.name)}-${suffix}-${i + 1}.png`, out);
+      }
+      const zipBlob = await zip.generateAsync({ type: 'blob' });
+      downloadBlob(zipBlob, `zerodrop-ai-cutouts-${doneItems.length}.zip`);
+    } finally {
+      setZipping(false);
+    }
   };
 
   const handleCopy = async () => {
@@ -249,120 +378,265 @@ export default function AiBgRemoverTool({
     }
   };
 
-  if (!sourceFile || !sourceUrl) {
+  const doneCount = items.filter((i) => i.status === 'done').length;
+  const anyProcessing = items.some((i) => i.status === 'processing' || i.status === 'queued');
+
+  if (items.length === 0) {
     return (
       <div className="mx-auto max-w-3xl space-y-4">
         <FileDropArea
           accept="image/png,image/jpeg,image/webp"
-          onFiles={loadFile}
+          multiple
+          onFiles={addFiles}
           title={t.common.dropOrClick}
-          subtitle={t.tools.aiBgRemover.modelNote}
+          subtitle={
+            locale === 'zh'
+              ? '支持批量拖入多张图片排队抠图并打包 ZIP · 模型仅首次下载缓存一次，之后断网可用'
+              : 'Drop single or multiple images for batch local AI cutout + ZIP export · Model caches once for offline use'
+          }
         />
+
+        {/* Proactive Offline Model Cache Banner */}
+        <div className="zd-panel flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-slate-900 dark:text-white">
+              {locale === 'zh' ? '离线预缓存本地 AI 模型' : 'Preload AI Model for Offline Use'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              {preloadedReady
+                ? locale === 'zh'
+                  ? '模型已缓存至浏览器本地，随时可彻底断网抠图！'
+                  : 'Model cached locally — ready to run 100% offline!'
+                : t.tools.aiBgRemover.modelNote}
+            </p>
+            {preloading && (
+              <div className="mt-2.5">
+                <ProgressBar percent={preloadPct} label={t.common.aiModelLoading} />
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={preloading || preloadedReady}
+            onClick={() => void handlePreloadModel()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-200/70 disabled:opacity-60 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100"
+          >
+            {preloadedReady ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                <span>{locale === 'zh' ? '已缓存' : 'Cached'}</span>
+              </>
+            ) : preloading ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
+                <span>{preloadPct}%</span>
+              </>
+            ) : (
+              <>
+                <CloudDownload className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                <span>{locale === 'zh' ? '一键缓存模型' : 'Cache Model Now'}</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      {/* Preview Area */}
+      {/* Preview + Batch Queue */}
       <div className="space-y-4 lg:col-span-8">
-        <div className="zd-panel p-4 sm:p-5">
-          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                {sourceFile.name}
-              </p>
-              <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                {formatBytes(sourceFile.size)}
-                {composedBlob ? ` → ${formatBytes(composedBlob.size)} (PNG)` : ''}
-              </p>
-            </div>
-
-            {composedUrl && (
-              <div className="inline-flex rounded-xl border border-slate-900/[0.08] bg-well-light p-0.5 dark:border-white/[0.08] dark:bg-well-dark">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('result')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                    viewMode === 'result'
-                      ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A1D24] dark:text-white'
-                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                  }`}
-                >
-                  <ImageIcon className="h-3.5 w-3.5" />
-                  <span>{t.tools.aiBgRemover.viewResult}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('split')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                    viewMode === 'split'
-                      ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A1D24] dark:text-white'
-                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                  }`}
-                >
-                  <SplitSquareHorizontal className="h-3.5 w-3.5" />
-                  <span>{t.tools.aiBgRemover.viewSplit}</span>
-                </button>
+        {selectedItem && (
+          <div className="zd-panel p-4 sm:p-5">
+            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                  {selectedItem.file.name}
+                </p>
+                <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                  {formatBytes(selectedItem.file.size)}
+                  {composedBlob ? ` → ${formatBytes(composedBlob.size)} (PNG)` : ''}
+                </p>
               </div>
-            )}
-          </div>
 
-          {processing ? (
-            <div className="checkerboard relative flex aspect-[16/10] w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] p-6 dark:border-white/[0.08]">
-              <img
-                src={sourceUrl}
-                alt=""
-                className="absolute inset-0 h-full w-full object-contain opacity-25 blur-sm"
-              />
-              <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-900/10 bg-white/95 p-5 shadow-xl backdrop-blur-md dark:border-white/10 dark:bg-[#13151A]/95">
-                <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-                  <Sparkles className="h-4 w-4 animate-pulse text-blue-600 dark:text-blue-400" />
-                  <span>
-                    {locale === 'zh' ? '正在本地运行 AI 抠图模型' : 'Running Local AI Segmentation'}
-                  </span>
+              {composedUrl && (
+                <div className="inline-flex rounded-xl border border-slate-900/[0.08] bg-well-light p-0.5 dark:border-white/[0.08] dark:bg-well-dark">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('result')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      viewMode === 'result'
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A1D24] dark:text-white'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    <span>{t.tools.aiBgRemover.viewResult}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('split')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                      viewMode === 'split'
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A1D24] dark:text-white'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    <SplitSquareHorizontal className="h-3.5 w-3.5" />
+                    <span>{t.tools.aiBgRemover.viewSplit}</span>
+                  </button>
                 </div>
-                <ProgressBar
-                  percent={progress}
-                  label={stageText}
-                  sublabel={t.tools.aiBgRemover.modelNote}
-                  accent="blue"
-                />
-              </div>
+              )}
             </div>
-          ) : error ? (
-            <div className="flex aspect-[16/10] flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/[0.06] p-6 text-center">
-              <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
-                {t.common.errorPrefix}: {error}
-              </p>
+
+            {selectedItem.status === 'processing' || selectedItem.status === 'queued' ? (
+              <div className="checkerboard relative flex aspect-[16/10] w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] p-6 dark:border-white/[0.08]">
+                <img
+                  src={selectedItem.sourceUrl}
+                  alt=""
+                  className="absolute inset-0 h-full w-full object-contain opacity-25 blur-sm"
+                />
+                <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-900/10 bg-white/95 p-5 shadow-xl backdrop-blur-md dark:border-white/10 dark:bg-[#13151A]/95">
+                  <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                    <Sparkles className="h-4 w-4 animate-pulse text-blue-600 dark:text-blue-400" />
+                    <span>
+                      {selectedItem.status === 'queued'
+                        ? locale === 'zh'
+                          ? '排队等待本地 AI 抠图...'
+                          : 'Queued for local AI segmentation...'
+                        : locale === 'zh'
+                          ? '正在本地运行 AI 抠图模型'
+                          : 'Running Local AI Segmentation'}
+                    </span>
+                  </div>
+                  <ProgressBar
+                    percent={selectedItem.progress}
+                    label={selectedItem.stageText}
+                    sublabel={t.tools.aiBgRemover.modelNote}
+                    accent="blue"
+                  />
+                </div>
+              </div>
+            ) : selectedItem.status === 'error' ? (
+              <div className="flex aspect-[16/10] flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/[0.06] p-6 text-center">
+                <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+                  {t.common.errorPrefix}: {selectedItem.error}
+                </p>
+              </div>
+            ) : composedUrl ? (
+              viewMode === 'split' ? (
+                <BeforeAfterSlider
+                  beforeSrc={selectedItem.sourceUrl}
+                  afterSrc={composedUrl}
+                  beforeLabel={t.common.original}
+                  afterLabel={locale === 'zh' ? 'AI 抠图' : 'AI Cutout'}
+                  checkerboard
+                />
+              ) : (
+                <div className="checkerboard flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08]">
+                  <img
+                    src={composedUrl}
+                    alt="AI Background Removed"
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+              )
+            ) : null}
+          </div>
+        )}
+
+        {/* Batch Queue Panel */}
+        <div className="zd-panel p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              {locale === 'zh'
+                ? `批量抠图队列 (${doneCount}/${items.length})`
+                : `Batch Cutout Queue (${doneCount}/${items.length})`}
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                ref={addInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                onChange={(e) => {
+                  const files = Array.from(e.target.files || []);
+                  if (files.length > 0) addFiles(files);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
               <button
                 type="button"
-                onClick={() => void runRemoval(sourceFile, modelVariant)}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                onClick={() => addInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.08] bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{t.tools.aiBgRemover.runCutout}</span>
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t.common.addMore}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleReset}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:bg-rose-500/10 hover:text-rose-600 dark:text-slate-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{t.common.clear}</span>
               </button>
             </div>
-          ) : composedUrl ? (
-            viewMode === 'split' ? (
-              <BeforeAfterSlider
-                beforeSrc={sourceUrl}
-                afterSrc={composedUrl}
-                beforeLabel={t.common.original}
-                afterLabel={locale === 'zh' ? 'AI 抠图' : 'AI Cutout'}
-                checkerboard
-              />
-            ) : (
-              <div className="checkerboard flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08]">
+          </div>
+
+          <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+            {items.map((item) => (
+              <div
+                key={item.id}
+                onClick={() => setSelectedId(item.id)}
+                className={`flex cursor-pointer items-center gap-3 rounded-xl border p-2 transition-all ${
+                  selectedItem?.id === item.id
+                    ? 'border-blue-500/50 bg-blue-500/[0.06] dark:border-blue-400/50'
+                    : 'border-slate-900/[0.06] bg-well-light/50 dark:border-white/[0.06] dark:bg-well-dark/60'
+                }`}
+              >
                 <img
-                  src={composedUrl}
-                  alt="AI Background Removed"
-                  className="h-full w-full object-contain"
+                  src={item.sourceUrl}
+                  alt=""
+                  className="h-10 w-10 shrink-0 rounded-lg object-cover"
                 />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                    {item.file.name}
+                  </p>
+                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {item.status === 'done'
+                      ? locale === 'zh'
+                        ? '抠图完成'
+                        : 'Cutout ready'
+                      : item.status === 'processing'
+                        ? `${item.progress}%`
+                        : item.status === 'queued'
+                          ? locale === 'zh'
+                            ? '排队中...'
+                            : 'Queued...'
+                          : item.error}
+                  </p>
+                </div>
+                {item.status === 'processing' && (
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                )}
+                {item.status === 'done' && <Check className="h-4 w-4 text-emerald-500" />}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeItem(item.id);
+                  }}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
               </div>
-            )
-          ) : null}
+            ))}
+          </div>
         </div>
       </div>
 
@@ -377,11 +651,8 @@ export default function AiBgRemoverTool({
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                disabled={processing}
-                onClick={() => {
-                  setModelVariant('isnet_quint8');
-                  if (sourceFile) void runRemoval(sourceFile, 'isnet_quint8');
-                }}
+                disabled={anyProcessing}
+                onClick={() => rerunAllWithModel('isnet_quint8')}
                 className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
                   modelVariant === 'isnet_quint8'
                     ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:bg-blue-500/20 dark:text-blue-300'
@@ -395,11 +666,8 @@ export default function AiBgRemoverTool({
               </button>
               <button
                 type="button"
-                disabled={processing}
-                onClick={() => {
-                  setModelVariant('isnet_fp16');
-                  if (sourceFile) void runRemoval(sourceFile, 'isnet_fp16');
-                }}
+                disabled={anyProcessing}
+                onClick={() => rerunAllWithModel('isnet_fp16')}
                 className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
                   modelVariant === 'isnet_fp16'
                     ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:bg-blue-500/20 dark:text-blue-300'
@@ -494,21 +762,36 @@ export default function AiBgRemoverTool({
 
           {/* Export Actions */}
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
-            <button
-              type="button"
-              disabled={!composedBlob || processing}
-              onClick={handleDownload}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-            >
-              <Download className="h-4 w-4" />
-              <span>{t.common.exportPng}</span>
-            </button>
+            {items.length > 1 ? (
+              <button
+                type="button"
+                disabled={doneCount === 0 || zipping}
+                onClick={() => void handleDownloadAllZip()}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+              >
+                {zipping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
+                <span>
+                  {t.common.downloadAllZip} ({doneCount})
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!composedBlob}
+                onClick={handleDownloadSelected}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+              >
+                <Download className="h-4 w-4" />
+                <span>{t.common.exportPng}</span>
+              </button>
+            )}
+
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                disabled={!composedBlob || processing}
+                disabled={!composedBlob}
                 onClick={() => void handleCopy()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200 dark:hover:bg-[#232732]"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
                 {copied ? (
                   <>
@@ -524,11 +807,21 @@ export default function AiBgRemoverTool({
               </button>
               <button
                 type="button"
-                onClick={handleReset}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200 dark:hover:bg-[#232732]"
+                disabled={!composedBlob}
+                onClick={items.length > 1 ? handleDownloadSelected : handleReset}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{t.common.reset}</span>
+                {items.length > 1 ? (
+                  <>
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{locale === 'zh' ? '下载当前' : 'Save Current'}</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{t.common.reset}</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

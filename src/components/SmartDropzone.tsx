@@ -15,9 +15,15 @@ import { formatBytes, getFileExtension, replaceTemplate } from '../lib/format';
 
 interface SmartDropzoneProps {
   onLaunchTool: (tool: ToolDefinition, files: File[]) => void;
+  externalFiles?: File[];
+  onConsumeExternalFiles?: () => void;
 }
 
-export function SmartDropzone({ onLaunchTool }: SmartDropzoneProps) {
+export function SmartDropzone({
+  onLaunchTool,
+  externalFiles,
+  onConsumeExternalFiles,
+}: SmartDropzoneProps) {
   const { t, locale } = useLanguage();
   const [dragging, setDragging] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
@@ -26,6 +32,14 @@ export function SmartDropzone({ onLaunchTool }: SmartDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const matchedTools = useMemo(() => matchToolsForFiles(droppedFiles), [droppedFiles]);
+
+  // Accept files opened via Electron CLI / drag onto desktop icon
+  useEffect(() => {
+    if (externalFiles && externalFiles.length > 0) {
+      setDroppedFiles(externalFiles);
+      onConsumeExternalFiles?.();
+    }
+  }, [externalFiles, onConsumeExternalFiles]);
 
   // Generate instant thumbnail if primary dropped file is an image
   useEffect(() => {
@@ -176,7 +190,7 @@ export function SmartDropzone({ onLaunchTool }: SmartDropzoneProps) {
         ref={inputRef}
         type="file"
         multiple
-        accept="image/*,video/*,audio/*,application/pdf,.pdf"
+        accept="image/*,.svg,video/*,audio/*,application/pdf,.pdf"
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
           handleFiles(files);
@@ -221,7 +235,7 @@ export function SmartDropzone({ onLaunchTool }: SmartDropzoneProps) {
           </p>
 
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-            {['PNG · JPG · WEBP', 'MP4 · MOV · WEBM', 'PDF'].map((pill) => (
+            {['PNG · JPG · WEBP · SVG', 'MP4 · MOV · MP3 · FLAC', 'PDF'].map((pill) => (
               <span
                 key={pill}
                 className="rounded-full border border-slate-900/[0.07] bg-well-light/80 px-2.5 py-1 dark:border-white/[0.07] dark:bg-well-dark"

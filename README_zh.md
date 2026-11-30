@@ -43,20 +43,26 @@
 
 ---
 
-## 首发 10 大高频刚需神器
+## 内置 16 大本地全能神器
 
 | 分组 | 工具名称 | 本地底层引擎 | 核心能力 |
 | :--- | :--- | :--- | :--- |
 | **图片处理** | **专业图片压缩** | `upng-js` + `browser-image-compression` + Canvas | PNG 真实调色板量化、WebP/JPEG 转换、尺寸缩放、左右分屏画质对比滑块、批量打包 ZIP |
-| **图片处理** | **本地 AI 一键抠图** | `@imgly/background-removal` (ONNX) | 浏览器本地 AI 分割去背景（模型仅下载一次缓存离线复用）、棋盘格预览、纯色/渐变背景替换 |
+| **图片处理** | **本地 AI 批量抠图** | `@imgly/background-removal` (ONNX) | 支持多图批量排队抠图 + 一键预缓存离线模型、棋盘格预览、纯色/渐变背景替换与 ZIP 打包 |
+| **图片处理** | **照片隐私 EXIF/GPS 抹除** | `exifr` + 纯二进制剥离引擎 | 检测隐藏的 GPS 定位坐标与相机参数，JPEG/PNG 100% 无损二进制剥离并二次校验 0 残留 |
 | **图片处理** | **截图套壳美化** | HTML5 Canvas 2D | 精选渐变画布、圆角、真实阴影、macOS 窗口栏、自定义标题、一键复制高清 PNG |
 | **图片处理** | **隐私图片打码** | HTML5 Canvas 2D | 矩形框选与自由涂抹马赛克/高斯模糊/纯黑遮挡，支持撤销重做与无损导出 |
-| **视频与音频** | **本地视频压缩** | `@ffmpeg/ffmpeg`（单线程 WASM） | 三档预设 + 自定义 CRF（18–35）、1080p/720p/480p 缩放、可选移除音轨、实时进度与体积对比 |
-| **视频与音频** | **视频转高清 GIF** | `@ffmpeg/ffmpeg`（双通道调色板优化） | 起止时间段裁剪、8–24 FPS 与宽度调节，`palettegen/paletteuse` 色彩清晰体积小 |
-| **视频与音频** | **视频提取音频** | `@ffmpeg/ffmpeg` | 快速提取 MP3（128k/192k/320k）、无损 WAV 或 M4A，支持页面在线试听下载 |
+| **视频与音频** | **本地视频压缩** | 桌面原生多核 FFmpeg / 网页 `FFmpeg.wasm` | 桌面版自动启用多核原生 FFmpeg 提速 5–10 倍并支持大视频；三档预设、CRF 与分辨率缩放 |
+| **视频与音频** | **视频转高清 GIF** | 原生 FFmpeg / `FFmpeg.wasm` | 起止时间段裁剪、8–24 FPS 与宽度调节，`palettegen/paletteuse` 色彩清晰体积小 |
+| **视频与音频** | **视频提取音频** | 原生 FFmpeg / `FFmpeg.wasm` | 快速提取 MP3（128k/192k/320k）、无损 WAV 或 M4A，支持页面在线试听下载 |
+| **视频与音频** | **音频剪辑与格式互转** | Web Audio 波形 + FFmpeg | 可视化波形裁剪、MP3/WAV/FLAC/M4A/OGG 互转、倍速调节与智能响度标准化（`loudnorm`） |
 | **PDF 处理** | **PDF 合并与重排/拆分** | `pdf-lib` + `pdfjs-dist` | 渲染每页缩略图，拖拽重排、单页旋转、删除、合并、按页码提取与逐页拆分 ZIP |
+| **PDF 处理** | **多图合订为 PDF** | `pdf-lib` + Canvas | 批量拖入发票/扫描件/证件照拖拽排序旋转，一键合成标准 A4 / Letter / 自适应 PDF |
 | **PDF 处理** | **PDF 体积压缩** | `pdf-lib` + `pdfjs-dist` | 轻度（150 DPI）/ 均衡（120 DPI）/ 极限（96 DPI）重编码压缩，智能对比自动保留更小体积 |
 | **PDF 处理** | **PDF 防盗水印 & 转图片** | `pdf-lib` + `pdfjs-dist` + Canvas | 基于高分辨率透明 Canvas 图层合成，完美支持任意中文/日韩文/Emoji 斜纹水印，并支持逐页导出高清 PNG/JPG |
+| **PDF 处理** | **PDF 电子签名与加密** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | 手写/打字/透明 PNG 公章自由拖拽盖章，支持 RC4 128-bit 密码加密与打印/复制权限控制 |
+| **OCR & 开发** | **本地截图 OCR 识字** | `tesseract.js` (WASM) + `pdfjs-dist` | `Ctrl+V` 粘贴截图或拖入扫描 PDF，本地提取中/英/日可编辑文字并一键复制/导出 TXT |
+| **OCR & 开发** | **全平台图标 & SVG 压缩** | 二进制 ICO 编码 + `svgo/browser` | 一键打包 Windows 多尺寸 `.ico` + macOS + PWA + Android 5 套图标，内置浏览器端 SVGO 压缩 |
 
 ---
 

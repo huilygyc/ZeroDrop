@@ -36,6 +36,7 @@ export const translations = {
       filterImage: 'Image',
       filterVideo: 'Video & Audio',
       filterPdf: 'PDF',
+      filterDev: 'OCR & Dev',
       openTool: 'Open',
       footerNote: '100% client-side WebAssembly · MIT Licensed · Zero telemetry, zero ads.',
       clipboardDetected: 'Image pasted from clipboard',
@@ -49,6 +50,7 @@ export const translations = {
       categoryImage: 'Image',
       categoryVideo: 'Video & Audio',
       categoryPdf: 'PDF',
+      categoryDev: 'OCR & Dev',
     },
     common: {
       dropOrClick: 'Drop files here or click to select',
@@ -265,6 +267,7 @@ export const translations = {
       filterImage: '图片处理',
       filterVideo: '视频与音频',
       filterPdf: 'PDF 处理',
+      filterDev: 'OCR 与开发',
       openTool: '进入工具',
       footerNote: '100% 纯前端 WebAssembly 处理 · MIT 开源协议 · 零广告、零追踪、零服务器。',
       clipboardDetected: '已从剪贴板读取截图',
@@ -278,6 +281,7 @@ export const translations = {
       categoryImage: '图片处理',
       categoryVideo: '视频与音频',
       categoryPdf: 'PDF 处理',
+      categoryDev: 'OCR 与开发',
     },
     common: {
       dropOrClick: '拖拽文件到此处，或点击选择',
