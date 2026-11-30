@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const hasBundledFFmpeg = process.argv.includes('--zerodrop-ffmpeg=1');
 const hasNativeFFmpeg = process.argv.includes('--zerodrop-native-ffmpeg=1');
+const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
 const appVersion = versionArg ? versionArg.split('=')[1] : '1.1.0';
 
@@ -11,6 +12,7 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
   appVersion,
   hasBundledFFmpeg,
   hasNativeFFmpeg,
+  hasBundledOcr,
   getSettings: () => ipcRenderer.invoke('zerodrop:settings:get'),
   setQuickSave: (enabled) => ipcRenderer.invoke('zerodrop:settings:set-quicksave', enabled),
   showItemInFolder: (filePath) => ipcRenderer.invoke('zerodrop:shell:show-item', filePath),

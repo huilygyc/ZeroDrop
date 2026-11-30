@@ -17,6 +17,12 @@ extraResources:
     to: ffmpeg/ffmpeg-core.js
   - from: node_modules/@ffmpeg/core/dist/esm/ffmpeg-core.wasm
     to: ffmpeg/ffmpeg-core.wasm
+  - from: node_modules/@gutenye/ocr-models/assets
+    to: ocr
+    filter:
+      - "ch_PP-OCRv4_det_infer.onnx"
+      - "ch_PP-OCRv4_rec_infer.onnx"
+      - "ppocr_keys_v1.txt"
   - from: node_modules/ffmpeg-static
     to: native-ffmpeg
     filter:

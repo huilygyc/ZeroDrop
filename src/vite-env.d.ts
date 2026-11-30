@@ -25,6 +25,7 @@ export interface ZeroDropDesktopBridge {
   appVersion: string;
   hasBundledFFmpeg: boolean;
   hasNativeFFmpeg: boolean;
+  hasBundledOcr: boolean;
   getSettings: () => Promise<{ quickSave: boolean }>;
   setQuickSave: (enabled: boolean) => Promise<{ quickSave: boolean }>;
   showItemInFolder: (filePath: string) => Promise<void>;

@@ -61,7 +61,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
 | **PDF** | **PDF Watermark & To Images** | `pdf-lib` + `pdfjs-dist` + Canvas | Diagonal tiled watermarks supporting full CJK & Emoji via crisp transparent PNG layers + HD PNG/JPG page export to ZIP |
 | **PDF** | **PDF Sign & Password Protect** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | Hand-drawn/typed/PNG stamp signatures dragged directly onto PDF pages + standard RC4 128-bit password encryption |
-| **OCR & Dev** | **Local OCR Text Extractor** | `tesseract.js` (WASM) + `pdfjs-dist` | Paste screenshots (`Ctrl+V`) or drop scanned PDFs to extract editable Chinese/English/Japanese text locally |
+| **OCR & Dev** | **Local OCR Text Extractor** | `PaddleOCR v4` (`esearch-ocr` + ONNX) + `pdfjs-dist` | Neural text detection & recognition with bounding boxes & region crop — accurately reads game UIs, dark screenshots, CN/EN text & PDFs |
 | **OCR & Dev** | **App Icons & SVG Optimizer** | Binary ICO Encoder + `svgo/browser` | Generate multi-size `.ico`, macOS, PWA & 5-density Android icons in one ZIP + real browser-side SVGO vector optimization |
 
 ---

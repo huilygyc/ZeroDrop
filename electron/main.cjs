@@ -66,6 +66,22 @@ function getDistDir() {
   return path.join(__dirname, '..', 'dist');
 }
 
+function getBundledOcrDir() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'ocr');
+  }
+  return path.join(__dirname, '..', 'node_modules', '@gutenye', 'ocr-models', 'assets');
+}
+
+function hasBundledOcr() {
+  const dir = getBundledOcrDir();
+  return (
+    fs.existsSync(path.join(dir, 'ch_PP-OCRv4_det_infer.onnx')) &&
+    fs.existsSync(path.join(dir, 'ch_PP-OCRv4_rec_infer.onnx')) &&
+    fs.existsSync(path.join(dir, 'ppocr_keys_v1.txt'))
+  );
+}
+
 function getBundledFFmpegDir() {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, 'ffmpeg');
@@ -197,11 +213,31 @@ function startLocalServer() {
   return new Promise((resolve, reject) => {
     const distDir = path.resolve(getDistDir());
     const ffmpegDir = path.resolve(getBundledFFmpegDir());
+    const ocrDir = path.resolve(getBundledOcrDir());
 
     const server = http.createServer((req, res) => {
       try {
         const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         let pathname = decodeURIComponent(reqUrl.pathname);
+
+        if (pathname.startsWith('/ocr/')) {
+          const rel = path.basename(pathname);
+          const candidate = path.join(ocrDir, rel);
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            const stat = fs.statSync(candidate);
+            const ext = path.extname(candidate).toLowerCase();
+            res.writeHead(200, {
+              'Content-Type': ext === '.txt' ? 'text/plain; charset=utf-8' : 'application/octet-stream',
+              'Content-Length': stat.size,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
+            fs.createReadStream(candidate).pipe(res);
+            return;
+          }
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
 
         if (pathname.startsWith('/ffmpeg/')) {
           const rel = path.basename(pathname);
@@ -473,6 +509,7 @@ async function createWindow() {
       additionalArguments: [
         `--zerodrop-ffmpeg=${hasBundledFFmpeg() ? '1' : '0'}`,
         `--zerodrop-native-ffmpeg=${nativeFFmpegOk ? '1' : '0'}`,
+        `--zerodrop-ocr=${hasBundledOcr() ? '1' : '0'}`,
         `--zerodrop-version=${app.getVersion()}`,
       ],
     },

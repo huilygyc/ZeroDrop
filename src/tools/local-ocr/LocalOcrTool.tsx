@@ -1,27 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  Crop,
   Download,
   FileText,
   RefreshCw,
   ScanText,
   Sparkles,
+  X,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
+import { runPaddleOcrOnCanvas, type OcrBoxLine } from '../../lib/ocr';
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
-import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { useInitialFiles } from '../../hooks/useInitialFiles';
 
-const OCR_LANGUAGES = [
-  { id: 'eng+chi_sim', label: 'EN + 简体中文' },
-  { id: 'chi_sim', label: '简体中文' },
-  { id: 'eng', label: 'English' },
-  { id: 'jpn', label: '日本語' },
-] as const;
+type OcrEngineMode = 'ppocr-v4' | 'tesseract-jpn';
+
+interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 export default function LocalOcrTool({
   initialFiles,
@@ -29,61 +34,134 @@ export default function LocalOcrTool({
 }: ToolComponentProps) {
   const { locale, t } = useLanguage();
   const [file, setFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isPdf, setIsPdf] = useState(false);
-  const [ocrLang, setOcrLang] = useState<string>(locale === 'zh' ? 'eng+chi_sim' : 'eng');
+  const [engineMode, setEngineMode] = useState<OcrEngineMode>('ppocr-v4');
+  const [minConfidence, setMinConfidence] = useState<number>(50);
+  const [cropMode, setCropMode] = useState<boolean>(false);
+  const [cropRect, setCropRect] = useState<CropRect | null>(null);
 
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusLabel, setStatusLabel] = useState('');
+  const [detectedLines, setDetectedLines] = useState<OcrBoxLine[]>([]);
   const [extractedText, setExtractedText] = useState('');
   const [copied, setCopied] = useState(false);
+  const [copiedLineIdx, setCopiedLineIdx] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const previewUrlRef = useRef<string | null>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const isDraggingCropRef = useRef(false);
+  const cropStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  useUnmountCleanup(() => {
-    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-  });
+  const paintPreview = useCallback(
+    (lines: OcrBoxLine[], activeCrop: CropRect | null) => {
+      const base = baseCanvasRef.current;
+      const out = previewCanvasRef.current;
+      if (!base || !out) return;
 
-  const loadFiles = useCallback(async (incoming: File[]) => {
-    const f = incoming[0];
-    if (!f) return;
-    setError(null);
-    setExtractedText('');
-    setProgress(0);
+      out.width = base.width;
+      out.height = base.height;
+      const ctx = out.getContext('2d');
+      if (!ctx) return;
 
-    const pdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
-    setFile(f);
-    setIsPdf(pdf);
+      ctx.clearRect(0, 0, out.width, out.height);
+      ctx.drawImage(base, 0, 0);
 
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
-    }
+      const strokeBase = Math.max(2, Math.round(Math.max(out.width, out.height) / 380));
 
-    if (pdf) {
+      // Draw detected PP-OCRv4 text bounding boxes
+      for (const line of lines) {
+        if (!line.box || line.box.length < 4) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(line.box[0][0], line.box[0][1]);
+        ctx.lineTo(line.box[1][0], line.box[1][1]);
+        ctx.lineTo(line.box[2][0], line.box[2][1]);
+        ctx.lineTo(line.box[3][0], line.box[3][1]);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
+        ctx.fill();
+        ctx.strokeStyle = '#10B981';
+        ctx.lineWidth = strokeBase;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Draw optional user region crop rectangle
+      if (activeCrop && Math.abs(activeCrop.w) > 4 && Math.abs(activeCrop.h) > 4) {
+        const rx = activeCrop.w < 0 ? activeCrop.x + activeCrop.w : activeCrop.x;
+        const ry = activeCrop.h < 0 ? activeCrop.y + activeCrop.h : activeCrop.y;
+        const rw = Math.abs(activeCrop.w);
+        const rh = Math.abs(activeCrop.h);
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+        ctx.fillRect(0, 0, out.width, ry);
+        ctx.fillRect(0, ry + rh, out.width, out.height - ry - rh);
+        ctx.fillRect(0, ry, rx, rh);
+        ctx.fillRect(rx + rw, ry, out.width - rx - rw, rh);
+
+        ctx.strokeStyle = '#3B82F6';
+        ctx.lineWidth = strokeBase * 1.25;
+        ctx.setLineDash([8, 6]);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.restore();
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    paintPreview(detectedLines, cropRect);
+  }, [detectedLines, cropRect, paintPreview]);
+
+  const loadFiles = useCallback(
+    async (incoming: File[]) => {
+      const f = incoming[0];
+      if (!f) return;
+      setError(null);
+      setExtractedText('');
+      setDetectedLines([]);
+      setCropRect(null);
+      setCropMode(false);
+      setProgress(0);
+
+      const pdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+      setFile(f);
+      setIsPdf(pdf);
+
       try {
-        const bytes = new Uint8Array(await f.arrayBuffer());
-        const doc = await openPdfForRender(bytes);
-        const { canvas } = await renderPdfPageToCanvas(doc, 1, 1.2);
-        await doc.destroy();
-        setPreviewUrl(canvas.toDataURL('image/png'));
+        let canvas: HTMLCanvasElement;
+        if (pdf) {
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          const doc = await openPdfForRender(bytes);
+          const rendered = await renderPdfPageToCanvas(doc, 1, 2);
+          await doc.destroy();
+          canvas = rendered.canvas;
+        } else {
+          const bitmap = await createImageBitmap(f);
+          canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          const ctx = canvas.getContext('2d')!;
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close();
+        }
+        baseCanvasRef.current = canvas;
+        requestAnimationFrame(() => paintPreview([], null));
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
-    } else {
-      const url = URL.createObjectURL(f);
-      previewUrlRef.current = url;
-      setPreviewUrl(url);
-    }
-  }, []);
+    },
+    [paintPreview]
+  );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
     void loadFiles(files);
   });
 
-  // Ctrl+V / ⌘V instant screenshot paste!
+  // Ctrl+V / ⌘V instant screenshot paste
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -102,81 +180,149 @@ export default function LocalOcrTool({
     return () => window.removeEventListener('paste', onPaste);
   }, [loadFiles]);
 
+  const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = previewCanvasRef.current!;
+    const rect = c.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * c.width,
+      y: ((e.clientY - rect.top) / rect.height) * c.height,
+    };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!cropMode || !previewCanvasRef.current) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pt = toCanvasCoords(e);
+    isDraggingCropRef.current = true;
+    cropStartRef.current = pt;
+    setCropRect({ x: pt.x, y: pt.y, w: 0, h: 0 });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDraggingCropRef.current || !cropStartRef.current) return;
+    const pt = toCanvasCoords(e);
+    setCropRect({
+      x: cropStartRef.current.x,
+      y: cropStartRef.current.y,
+      w: pt.x - cropStartRef.current.x,
+      h: pt.y - cropStartRef.current.y,
+    });
+  };
+
+  const handlePointerUp = () => {
+    if (!isDraggingCropRef.current) return;
+    isDraggingCropRef.current = false;
+    cropStartRef.current = null;
+    setCropRect((prev) => {
+      if (!prev || Math.abs(prev.w) < 12 || Math.abs(prev.h) < 12) return null;
+      return prev;
+    });
+  };
+
+  const getActiveImageCanvas = (): { canvas: HTMLCanvasElement; offsetX: number; offsetY: number } => {
+    const base = baseCanvasRef.current!;
+    if (!cropRect || Math.abs(cropRect.w) < 12 || Math.abs(cropRect.h) < 12) {
+      return { canvas: base, offsetX: 0, offsetY: 0 };
+    }
+    const rx = Math.max(0, Math.round(cropRect.w < 0 ? cropRect.x + cropRect.w : cropRect.x));
+    const ry = Math.max(0, Math.round(cropRect.h < 0 ? cropRect.y + cropRect.h : cropRect.y));
+    const rw = Math.min(base.width - rx, Math.round(Math.abs(cropRect.w)));
+    const rh = Math.min(base.height - ry, Math.round(Math.abs(cropRect.h)));
+
+    const sub = document.createElement('canvas');
+    sub.width = Math.max(1, rw);
+    sub.height = Math.max(1, rh);
+    const ctx = sub.getContext('2d')!;
+    ctx.drawImage(base, rx, ry, rw, rh, 0, 0, rw, rh);
+    return { canvas: sub, offsetX: rx, offsetY: ry };
+  };
+
   const runOcr = async () => {
-    if (!file) return;
+    if (!file || !baseCanvasRef.current) return;
     setRunning(true);
     setError(null);
+    setDetectedLines([]);
     setProgress(4);
-    setStatusLabel(
-      locale === 'zh'
-        ? '正在加载本地 OCR 引擎与语言包（首次缓存后断网可用）...'
-        : 'Loading local OCR engine & language data (cached once for offline use)...'
-    );
 
-    let worker: Awaited<ReturnType<typeof import('tesseract.js')['createWorker']>> | null = null;
     try {
-      const { createWorker } = await import('tesseract.js');
-
-      const sources: Array<{ label: string; input: File | HTMLCanvasElement }> = [];
-      if (isPdf) {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const doc = await openPdfForRender(bytes);
-        const maxPages = Math.min(doc.numPages, 20);
-        for (let p = 1; p <= maxPages; p++) {
-          const { canvas } = await renderPdfPageToCanvas(doc, p, 2);
-          sources.push({ label: `Page ${p}/${maxPages}`, input: canvas });
-        }
-        await doc.destroy();
-      } else {
-        sources.push({ label: file.name, input: file });
-      }
-
-      let currentIndex = 0;
-      worker = await createWorker(ocrLang, 1, {
-        logger: (m) => {
-          if (m.status === 'recognizing text') {
-            const pageBase = (currentIndex / sources.length) * 100;
-            const pageSlice = (1 / sources.length) * 100;
-            setProgress(Math.max(5, Math.min(99, Math.round(pageBase + m.progress * pageSlice))));
-            setStatusLabel(
-              locale === 'zh'
-                ? `正在本地识别文字 (${currentIndex + 1}/${sources.length})...`
-                : `Recognizing text locally (${currentIndex + 1}/${sources.length})...`
-            );
-          } else if (m.status) {
-            setStatusLabel(
-              locale === 'zh'
-                ? `加载本地语言模型：${m.status}...`
-                : `Preparing local OCR model: ${m.status}...`
-            );
+      if (engineMode === 'ppocr-v4') {
+        const stageText = (stage: string) => {
+          if (stage === 'downloading') {
+            return locale === 'zh'
+              ? '首次加载 PaddleOCR v4 神经网络模型（~15 MB，缓存后断网可用）...'
+              : 'Loading PaddleOCR v4 neural models (~15 MB, cached once for offline use)...';
           }
-        },
-      });
+          if (stage === 'initializing') {
+            return locale === 'zh' ? '正在初始化本地 ONNX 推理引擎...' : 'Initializing ONNX Runtime...';
+          }
+          if (stage === 'detecting') {
+            return locale === 'zh' ? '正在检测图片中的文字区域 (DBNet)...' : 'Detecting text regions (DBNet)...';
+          }
+          return locale === 'zh' ? '正在高精度识别中英文文字 (SVTR)...' : 'Recognizing text lines (SVTR)...';
+        };
 
-      const chunks: string[] = [];
-      for (let i = 0; i < sources.length; i++) {
-        currentIndex = i;
-        const { data } = await worker.recognize(sources[i].input);
-        const text = (data.text || '').trim();
-        if (sources.length > 1) {
-          chunks.push(`--- ${sources[i].label} ---\n${text}`);
+        if (isPdf) {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const doc = await openPdfForRender(bytes);
+          const maxPages = Math.min(doc.numPages, 15);
+          const allTextChunks: string[] = [];
+          let page1Lines: OcrBoxLine[] = [];
+
+          for (let p = 1; p <= maxPages; p++) {
+            const { canvas } = await renderPdfPageToCanvas(doc, p, 2);
+            const res = await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st) => {
+              const overall = Math.round(((p - 1 + pct / 100) / maxPages) * 100);
+              setProgress(Math.max(5, Math.min(99, overall)));
+              setStatusLabel(`${stageText(st)} (${p}/${maxPages})`);
+            });
+            if (p === 1) page1Lines = res.lines;
+            if (res.text) {
+              allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
+            }
+          }
+          await doc.destroy();
+          setDetectedLines(page1Lines);
+          setExtractedText(allTextChunks.join('\n\n'));
         } else {
-          chunks.push(text);
+          const { canvas, offsetX, offsetY } = getActiveImageCanvas();
+          const res = await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st) => {
+            setProgress(pct);
+            setStatusLabel(stageText(st));
+          });
+          // Shift detected boxes back into full-image coordinates when cropped
+          const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
+            ...line,
+            box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
+          }));
+          setDetectedLines(shiftedLines);
+          setExtractedText(res.text);
+        }
+        setProgress(100);
+      } else {
+        // Optional Japanese fallback via Tesseract.js
+        setStatusLabel(
+          locale === 'zh' ? '正在加载日语 OCR 模型...' : 'Loading Japanese OCR model...'
+        );
+        const { createWorker } = await import('tesseract.js');
+        const worker = await createWorker('jpn+eng', 1, {
+          logger: (m) => {
+            if (m.status === 'recognizing text') {
+              setProgress(Math.max(10, Math.min(99, Math.round(m.progress * 100))));
+            }
+          },
+        });
+        try {
+          const { canvas } = getActiveImageCanvas();
+          const { data } = await worker.recognize(canvas);
+          setExtractedText((data.text || '').trim());
+          setProgress(100);
+        } finally {
+          await worker.terminate();
         }
       }
-
-      setExtractedText(chunks.join('\n\n'));
-      setProgress(100);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (worker) {
-        try {
-          await worker.terminate();
-        } catch {
-          // ignore
-        }
-      }
       setRunning(false);
     }
   };
@@ -192,6 +338,16 @@ export default function LocalOcrTool({
     }
   };
 
+  const handleCopyLine = async (text: string, idx: number) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLineIdx(idx);
+      setTimeout(() => setCopiedLineIdx((cur) => (cur === idx ? null : cur)), 1400);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleDownloadTxt = () => {
     if (!extractedText || !file) return;
     downloadBlob(
@@ -201,13 +357,12 @@ export default function LocalOcrTool({
   };
 
   const handleReset = () => {
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
-    }
+    baseCanvasRef.current = null;
     setFile(null);
-    setPreviewUrl(null);
+    setDetectedLines([]);
     setExtractedText('');
+    setCropRect(null);
+    setCropMode(false);
     setError(null);
     setProgress(0);
   };
@@ -220,13 +375,13 @@ export default function LocalOcrTool({
           onFiles={(f) => void loadFiles(f)}
           title={
             locale === 'zh'
-              ? '拖入图片/扫描 PDF，或直接按 Ctrl+V / ⌘V 粘贴截图'
-              : 'Drop an image or scanned PDF, or press Ctrl+V / ⌘V to paste a screenshot'
+              ? '拖入截图/游戏界面/文档/扫描 PDF，或直接按 Ctrl+V / ⌘V 粘贴'
+              : 'Drop any screenshot, game UI, photo, or scanned PDF — or press Ctrl+V / ⌘V'
           }
           subtitle={
             locale === 'zh'
-              ? '基于本地 Tesseract WASM 引擎识别中/英/日文，首次下载语言包缓存后完全断网可用'
-              : 'Powered by local Tesseract.js WebAssembly OCR (English, Chinese, Japanese) — zero cloud upload'
+              ? '升级内置 PaddleOCR v4（DBNet 检测 + SVTR 识别）神经网络：无惧深色背景、复杂插画、艺术字与中英混排，100% 本地离线运行'
+              : 'Powered by local PaddleOCR v4 (DBNet + SVTR neural ONNX models) — accurately reads complex dark UIs, game screenshots, posters, and Chinese/English text'
           }
         />
       </div>
@@ -235,62 +390,142 @@ export default function LocalOcrTool({
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      {/* Left Source Image / PDF Preview */}
-      <div className="space-y-4 lg:col-span-5">
+      {/* Left Preview Canvas with Bounding Boxes & Region Crop */}
+      <div className="space-y-4 lg:col-span-6">
         <div className="zd-panel space-y-4 p-4 sm:p-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                 {file.name}
               </p>
               <p className="font-mono text-xs text-slate-500">
-                {formatBytes(file.size)} {isPdf ? '· PDF' : ''}
+                {formatBytes(file.size)}
+                {detectedLines.length > 0
+                  ? locale === 'zh'
+                    ? ` · 检测到 ${detectedLines.length} 处文字框`
+                    : ` · ${detectedLines.length} text regions`
+                  : ''}
               </p>
             </div>
+            <div className="flex items-center gap-1.5">
+              {!isPdf && (
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => {
+                    setCropMode((v) => !v);
+                    if (cropMode) setCropRect(null);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    cropMode
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-900/10 bg-well-light text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200'
+                  }`}
+                >
+                  <Crop className="h-3.5 w-3.5" />
+                  <span>{locale === 'zh' ? '框选区域' : 'Select Area'}</span>
+                </button>
+              )}
+              {cropRect && (
+                <button
+                  type="button"
+                  onClick={() => setCropRect(null)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2 py-1.5 text-xs text-slate-600 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+                  title={locale === 'zh' ? '取消框选' : 'Clear area'}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={running}
+                onClick={handleReset}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.08] bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t.common.reset}</span>
+              </button>
+            </div>
+          </div>
+
+          {cropMode && (
+            <p className="rounded-lg bg-blue-500/10 px-3 py-1.5 text-[11px] font-medium text-blue-700 dark:text-blue-300">
+              {locale === 'zh'
+                ? '直接在下方图片上按住左键拖出想要识别的局部区域（再点识别即可只识别框内文字）。'
+                : 'Drag directly on the image below to select a specific region to OCR.'}
+            </p>
+          )}
+
+          <div className="flex min-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.07] bg-well-light p-2 dark:border-white/[0.07] dark:bg-well-dark">
+            <canvas
+              ref={previewCanvasRef}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              className={`max-h-[460px] max-w-full rounded object-contain shadow-sm ${
+                cropMode ? 'cursor-crosshair touch-none' : ''
+              }`}
+            />
+          </div>
+
+          {/* Engine / Language Selector */}
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               disabled={running}
-              onClick={handleReset}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/[0.08] bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+              onClick={() => setEngineMode('ppocr-v4')}
+              className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+                engineMode === 'ppocr-v4'
+                  ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:bg-blue-500/20 dark:text-blue-300'
+                  : 'border-slate-900/[0.08] bg-well-light text-slate-600 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
+              }`}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t.common.reset}</span>
+              <div className="font-semibold">
+                {locale === 'zh' ? 'PaddleOCR v4（推荐）' : 'PaddleOCR v4 (Best)'}
+              </div>
+              <div className="text-[10px] opacity-75">
+                {locale === 'zh' ? '中英混排 · 复杂图/游戏图高准度' : 'CN + EN · Complex UIs & Photos'}
+              </div>
+            </button>
+            <button
+              type="button"
+              disabled={running}
+              onClick={() => setEngineMode('tesseract-jpn')}
+              className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+                engineMode === 'tesseract-jpn'
+                  ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:bg-blue-500/20 dark:text-blue-300'
+                  : 'border-slate-900/[0.08] bg-well-light text-slate-600 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
+              }`}
+            >
+              <div className="font-semibold">日本語 / EN (Tesseract)</div>
+              <div className="text-[10px] opacity-75">
+                {locale === 'zh' ? '日语文档专用模式' : 'Japanese & Latin docs'}
+              </div>
             </button>
           </div>
 
-          {previewUrl && (
-            <div className="flex max-h-[340px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.07] bg-well-light p-2 dark:border-white/[0.07] dark:bg-well-dark">
-              <img
-                src={previewUrl}
-                alt="OCR source"
-                className="max-h-[320px] max-w-full rounded object-contain"
+          {/* Confidence Filter Slider */}
+          {engineMode === 'ppocr-v4' && (
+            <div>
+              <div className="mb-1 flex justify-between text-xs">
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  {locale === 'zh' ? '过滤杂讯置信度阈值' : 'Confidence Filter'}
+                </span>
+                <span className="font-mono text-slate-500">{minConfidence}%</span>
+              </div>
+              <input
+                type="range"
+                min={20}
+                max={90}
+                step={5}
+                value={minConfidence}
+                disabled={running}
+                onChange={(e) => setMinConfidence(Number(e.target.value))}
+                className="zd-range"
               />
             </div>
           )}
-
-          {/* Language Picker */}
-          <div>
-            <p className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
-              {locale === 'zh' ? '识别语言' : 'Recognition Language'}
-            </p>
-            <div className="grid grid-cols-2 gap-1.5">
-              {OCR_LANGUAGES.map((lang) => (
-                <button
-                  key={lang.id}
-                  type="button"
-                  disabled={running}
-                  onClick={() => setOcrLang(lang.id)}
-                  className={`rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors ${
-                    ocrLang === lang.id
-                      ? 'border-blue-600 bg-blue-600 text-white'
-                      : 'border-slate-900/[0.08] bg-well-light text-slate-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
-                  }`}
-                >
-                  {lang.label}
-                </button>
-              ))}
-            </div>
-          </div>
 
           <button
             type="button"
@@ -299,7 +534,15 @@ export default function LocalOcrTool({
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
           >
             <ScanText className="h-4 w-4" />
-            <span>{locale === 'zh' ? '开始本地文字识别' : 'Extract Text Locally'}</span>
+            <span>
+              {cropRect
+                ? locale === 'zh'
+                  ? '识别框选区域文字'
+                  : 'Extract Selected Area'
+                : locale === 'zh'
+                  ? '开始本地高精度识字'
+                  : 'Extract Text Locally'}
+            </span>
           </button>
 
           {running && (
@@ -316,8 +559,8 @@ export default function LocalOcrTool({
         </div>
       </div>
 
-      {/* Right Extracted Text Editor */}
-      <div className="lg:col-span-7">
+      {/* Right Extracted Text & Confidence Lines */}
+      <div className="space-y-4 lg:col-span-6">
         <div className="zd-panel flex h-full flex-col p-4 sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -326,7 +569,7 @@ export default function LocalOcrTool({
                 {locale === 'zh' ? '识别结果（可直接编辑）' : 'Extracted Text (Editable)'}
               </span>
               {extractedText && (
-                <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   {extractedText.length} {locale === 'zh' ? '字' : 'chars'}
                 </span>
               )}
@@ -347,7 +590,7 @@ export default function LocalOcrTool({
                 ) : (
                   <>
                     <Copy className="h-3.5 w-3.5" />
-                    <span>{locale === 'zh' ? '复制全文' : 'Copy Text'}</span>
+                    <span>{locale === 'zh' ? '复制全文' : 'Copy All'}</span>
                   </>
                 )}
               </button>
@@ -364,19 +607,51 @@ export default function LocalOcrTool({
           </div>
 
           {extractedText ? (
-            <textarea
-              value={extractedText}
-              onChange={(e) => setExtractedText(e.target.value)}
-              rows={18}
-              className="min-h-[380px] w-full flex-1 resize-y rounded-xl border border-slate-900/10 bg-well-light p-4 font-sans text-sm leading-relaxed text-slate-900 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
-            />
+            <div className="flex flex-1 flex-col space-y-3">
+              <textarea
+                value={extractedText}
+                onChange={(e) => setExtractedText(e.target.value)}
+                rows={12}
+                className="min-h-[240px] w-full flex-1 resize-y rounded-xl border border-slate-900/10 bg-well-light p-4 font-sans text-sm leading-relaxed text-slate-900 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
+              />
+
+              {/* Per-line clickable confidence chips */}
+              {detectedLines.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {locale === 'zh'
+                      ? '逐行结果（点击单行一键复制）'
+                      : 'Detected Lines (click any line to copy)'}
+                  </p>
+                  <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                    {detectedLines.map((line, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => void handleCopyLine(line.text, idx)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-900/[0.06] bg-well-light/70 px-3 py-1.5 text-left text-xs hover:border-blue-500/40 dark:border-white/[0.06] dark:bg-well-dark"
+                      >
+                        <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                          {line.text}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                          {copiedLineIdx === idx
+                            ? '✓'
+                            : `${Math.round(line.confidence * 100)}%`}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
-            <div className="flex min-h-[380px] flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-slate-900/10 bg-well-light/50 p-8 text-center dark:border-white/10 dark:bg-well-dark/50">
+            <div className="flex min-h-[340px] flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-slate-900/10 bg-well-light/50 p-8 text-center dark:border-white/10 dark:bg-well-dark/50">
               <Sparkles className="mb-2.5 h-7 w-7 text-slate-400" />
               <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 {locale === 'zh'
-                  ? '点击左侧「开始本地文字识别」提取文本'
-                  : 'Click "Extract Text Locally" on the left to run OCR'}
+                  ? '点击左侧「开始本地高精度识字」，自动框出文字区域并精准提取'
+                  : 'Click "Extract Text Locally" to detect bounding boxes and extract text'}
               </p>
             </div>
           )}

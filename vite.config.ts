@@ -1,9 +1,39 @@
-import { defineConfig } from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function localOcrModelsPlugin(): Plugin {
+  const ocrDir = path.resolve('node_modules/@gutenye/ocr-models/assets');
+  const handler = (req: { url?: string }, res: { statusCode: number; setHeader: (k: string, v: string | number) => void; end: (b?: Buffer) => void }, next: () => void) => {
+    if (!req.url || !req.url.startsWith('/ocr/')) return next();
+    const file = path.basename(req.url.split('?')[0]);
+    const full = path.join(ocrDir, file);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return next();
+    const data = fs.readFileSync(full);
+    res.statusCode = 200;
+    res.setHeader(
+      'Content-Type',
+      file.endsWith('.txt') ? 'text/plain; charset=utf-8' : 'application/octet-stream'
+    );
+    res.setHeader('Content-Length', data.byteLength);
+    res.end(data);
+  };
+  return {
+    name: 'zerodrop-local-ocr-models',
+    configureServer(server) {
+      server.middlewares.use(handler);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(handler);
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
+    localOcrModelsPlugin(),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -51,6 +81,20 @@ export default defineConfig({
             },
           },
           {
+            urlPattern: /^https:\/\/(unpkg\.com|cdn\.jsdelivr\.net)\/@gutenye\/ocr-models.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'zerodrop-ppocr-models',
+              expiration: {
+                maxEntries: 10,
+                maxAgeSeconds: 60 * 60 * 24 * 60,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
             urlPattern: /^https:\/\/staticimgly\.com\/.*/i,
             handler: 'CacheFirst',
             options: {
@@ -80,7 +124,7 @@ export default defineConfig({
     }),
   ],
   optimizeDeps: {
-    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
+    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util', 'onnxruntime-web'],
   },
   build: {
     target: 'es2022',

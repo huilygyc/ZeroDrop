@@ -356,8 +356,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     name: { en: 'Local OCR Text Extractor', zh: '本地截图 OCR 识字' },
     shortAction: { en: 'Extract Text (OCR)', zh: 'OCR 提取文字' },
     description: {
-      en: 'Paste screenshots or drop scanned PDFs to extract editable Chinese/English/Japanese text locally.',
-      zh: '截图按 Ctrl+V 一键粘贴或拖入扫描 PDF，本地 Tesseract WASM 提取中英日文字。',
+      en: 'Local PaddleOCR v4 neural text detection & recognition — reads dark UIs, game screenshots & PDFs.',
+      zh: '内置 PaddleOCR v4 神经网络检测与识别，无惧游戏界面/深色背景/复杂排版，本地高精度识字。',
     },
     keywords: {
       en: ['ocr', 'text', 'extract', 'tesseract', 'scan', 'screenshot', 'chinese', 'copy'],

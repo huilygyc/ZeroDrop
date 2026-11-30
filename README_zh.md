@@ -61,7 +61,7 @@
 | **PDF 处理** | **PDF 体积压缩** | `pdf-lib` + `pdfjs-dist` | 轻度（150 DPI）/ 均衡（120 DPI）/ 极限（96 DPI）重编码压缩，智能对比自动保留更小体积 |
 | **PDF 处理** | **PDF 防盗水印 & 转图片** | `pdf-lib` + `pdfjs-dist` + Canvas | 基于高分辨率透明 Canvas 图层合成，完美支持任意中文/日韩文/Emoji 斜纹水印，并支持逐页导出高清 PNG/JPG |
 | **PDF 处理** | **PDF 电子签名与加密** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | 手写/打字/透明 PNG 公章自由拖拽盖章，支持 RC4 128-bit 密码加密与打印/复制权限控制 |
-| **OCR & 开发** | **本地截图 OCR 识字** | `tesseract.js` (WASM) + `pdfjs-dist` | `Ctrl+V` 粘贴截图或拖入扫描 PDF，本地提取中/英/日可编辑文字并一键复制/导出 TXT |
+| **OCR & 开发** | **本地截图 OCR 识字** | `PaddleOCR v4`（ONNX 神经网络）+ `pdfjs-dist` | 内置 DBNet 文本检测 + SVTR 识别与框选区域识字，无惧游戏界面/深色背景/复杂插画，中英高精度离线提取 |
 | **OCR & 开发** | **全平台图标 & SVG 压缩** | 二进制 ICO 编码 + `svgo/browser` | 一键打包 Windows 多尺寸 `.ico` + macOS + PWA + Android 5 套图标，内置浏览器端 SVGO 压缩 |
 
 ---
