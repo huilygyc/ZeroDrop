@@ -13,6 +13,8 @@ jobs:
   build-windows:
     name: Windows (.exe Setup & Portable)
     runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,6 +33,8 @@ jobs:
   build-macos:
     name: macOS (.dmg Apple Silicon & Intel)
     runs-on: macos-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
