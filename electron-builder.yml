@@ -19,6 +19,7 @@ extraResources:
     to: ffmpeg/ffmpeg-core.wasm
 
 asar: true
+publish: null
 
 win:
   icon: build/icon.ico

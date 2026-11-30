@@ -11,9 +11,9 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "desktop:start": "npm run build && electron .",
-    "build:win": "npm run build && electron-builder --win",
-    "build:mac": "npm run build && electron-builder --mac",
-    "build:linux": "npm run build && electron-builder --linux",
+    "build:win": "npm run build && electron-builder --win --publish never",
+    "build:mac": "npm run build && electron-builder --mac --publish never",
+    "build:linux": "npm run build && electron-builder --linux --publish never",
     "build:android": "npm run build && cap sync android && node scripts/sync-android-ffmpeg.mjs",
     "open:android": "cap open android"
   },

@@ -63,7 +63,14 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
+      - name: Accept preinstalled Android SDK licenses
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> $GITHUB_ENV
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          fi
       - run: npm ci
       - run: npm run build:android
       - name: Build Android APK
@@ -71,11 +78,12 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../release-ZeroDrop-Android.apk
+          VERSION=$(node -p "require('../package.json').version")
+          cp app/build/outputs/apk/debug/app-debug.apk "../ZeroDrop-Android-${VERSION}.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: zerodrop-android
-          path: release-ZeroDrop-Android.apk
+          path: ZeroDrop-Android-*.apk
 
   publish-release:
     name: Publish GitHub Release
@@ -86,8 +94,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Flatten release assets
+        run: |
+          mkdir -p dist-release
+          find artifacts -type f -exec mv {} dist-release/ \;
+          ls -lh dist-release/
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/**/*
+          files: dist-release/*
           generate_release_notes: true
