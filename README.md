@@ -43,7 +43,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 
 ---
 
-## Built-in Tools (16 Essential Local Utilities)
+## Built-in Tools (17 Essential Local Utilities)
 
 | Category | Tool | Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -56,6 +56,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **Video & Audio** | **Video to HD GIF** | Native FFmpeg / `FFmpeg.wasm` (`palettegen`/`paletteuse`) | Start/end clip trimming, 8–24 FPS, custom output width, 2-pass Lanczos palette optimization |
 | **Video & Audio** | **Extract Audio** | Native FFmpeg / `FFmpeg.wasm` | Extract MP3 (128k/192k/320k), lossless WAV, or M4A with in-page audio preview |
 | **Video & Audio** | **Audio Trim & Converter** | Web Audio Waveform + FFmpeg | Interactive waveform trim, MP3/WAV/FLAC/M4A/OGG conversion, playback speed & auto loudness normalization (`loudnorm`) |
+| **PDF** | **Document Scanner (CamScanner)** | Homography Warp + Morphological Illumination + `pdf-lib` + `PaddleOCR v4` | Direct phone rear-camera shooting & live viewfinder, auto 4-corner detection with 2.4× magnifier loupe, perspective flattening, 5 shadow-removal filters (Magic Color, Crisp B&W, etc.), multi-page watermark-free A4 PDF & inline OCR |
 | **PDF** | **PDF Merge & Organize** | `pdf-lib` + `pdfjs-dist` | Visual page thumbnails, drag-to-reorder, rotate individual pages, delete, merge, custom range extract & split-all ZIP |
 | **PDF** | **Images to PDF** | `pdf-lib` + Canvas | Turn receipts, IDs & scans into A4, Letter, or Fit-to-Image PDFs with drag reordering and rotation |
 | **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
@@ -178,11 +179,12 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
 
 ## Roadmap
 
-- [ ] EXIF metadata viewer & one-click privacy scrubber
-- [ ] Local SVG optimizer (SVGO in browser)
+- [x] EXIF metadata viewer & one-click privacy scrubber
+- [x] Local SVG optimizer (SVGO in browser) & App Icon pack generator
+- [x] Audio trimmer, format converter & volume normalizer via FFmpeg
+- [x] PDF password protect & e-signature stamp
+- [x] Neural local OCR (PaddleOCR v4 ONNX) & CamScanner-style Mobile Document Scanner
 - [ ] Batch image watermark & social aspect cropper
-- [ ] Audio trimmer & volume normalizer via FFmpeg.wasm
-- [ ] PDF password protect / unlock & e-signature stamp
 - [ ] Local Whisper / WebGPU audio transcription (experimental)
 
 ---

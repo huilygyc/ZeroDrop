@@ -51,7 +51,7 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.isDesktop);
   const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
-  const currentVersion = desktopBridge?.appVersion || '1.1.1';
+  const currentVersion = desktopBridge?.appVersion || '1.2.0';
 
   const isMac =
     typeof navigator !== 'undefined' &&

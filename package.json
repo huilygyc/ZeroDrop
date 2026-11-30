@@ -1,7 +1,7 @@
 {
   "name": "zerodrop",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "100% local, zero-upload universal file toolkit powered by WebAssembly.",
   "main": "electron/main.cjs",
   "type": "module",

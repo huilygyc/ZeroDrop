@@ -10,6 +10,7 @@ import {
   Frame,
   ImageDown,
   PenTool,
+  ScanLine,
   ScanText,
   Scissors,
   ShieldOff,
@@ -38,6 +39,7 @@ const PdfCompressorTool = lazy(() => import('./pdf-compressor/PdfCompressorTool'
 const PdfWatermarkTool = lazy(() => import('./pdf-watermark/PdfWatermarkTool'));
 const ImagesToPdfTool = lazy(() => import('./images-to-pdf/ImagesToPdfTool'));
 const PdfSignProtectTool = lazy(() => import('./pdf-sign-protect/PdfSignProtectTool'));
+const DocScannerTool = lazy(() => import('./doc-scanner/DocScannerTool'));
 
 const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
 const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
@@ -236,7 +238,28 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: AudioStudioTool,
   },
 
-  // C. PDF Processing Group (5)
+  // C. PDF Processing Group (6)
+  {
+    id: 'doc-scanner',
+    category: 'pdf',
+    icon: ScanLine,
+    accent: 'blue',
+    acceptedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+    acceptedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
+    formatBadges: ['CAMERA', 'SCAN → PDF'],
+    dropPriority: 86,
+    name: { en: 'Document Scanner', zh: '全能文档扫描王' },
+    shortAction: { en: 'Scan & Flatten Doc', zh: '扫描矫正转 PDF' },
+    description: {
+      en: 'Snap with phone camera, auto-detect 4 corners, flatten perspective, remove shadows & export clean A4 PDF.',
+      zh: '手机直接拍照或选图，自动寻边透视拉平、增亮去阴影，多页无水印合成 A4 PDF 并支持一键提字。',
+    },
+    keywords: {
+      en: ['scan', 'scanner', 'camscanner', 'camera', 'document', 'perspective', 'flatten', 'receipt', 'pdf'],
+      zh: ['扫描', '扫描全能王', '拍照', '文档扫描', '合同', '发票', '拉平', '去阴影', '矫正'],
+    },
+    component: DocScannerTool,
+  },
   {
     id: 'pdf-organize',
     category: 'pdf',
