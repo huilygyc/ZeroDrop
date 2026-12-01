@@ -97,18 +97,21 @@ npm run dev
 npm run build
 ```
 
-### 桌面客户端（Windows `.exe` & macOS `.dmg`）
-桌面安装包已内置单线程 `@ffmpeg/core`，实现**双击开箱即用、首次启动即 100% 离线**：
+### 桌面客户端（Windows `.exe`、macOS `.dmg` 与 Linux `.AppImage`/`.deb`）
+桌面安装包已内置原生多核 FFmpeg 与 PaddleOCR v4 模型，实现**双击开箱即用、首次启动即 100% 离线**：
 
 ```bash
 # 本地以独立桌面窗口启动
 npm run desktop:start
 
-# 打包 Windows 安装版 (ZeroDrop-Setup.exe) + 绿色单文件便携版 (ZeroDrop-Portable.exe)
+# 打包 Windows 安装版 (ZeroDrop-Windows-Setup.exe) + 绿色单文件便携版 (Portable.exe)
 npm run build:win
 
 # 打包 macOS 安装包 (Apple Silicon arm64 + Intel x64 .dmg，需在 macOS 上运行)
 npm run build:mac
+
+# 打包 Linux 安装包 (.AppImage 通用版 + .deb Ubuntu/Debian 版，需在 Linux 上运行)
+npm run build:linux
 ```
 
 ### Android 安卓安装包（`.apk`）

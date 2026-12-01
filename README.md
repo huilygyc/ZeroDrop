@@ -97,18 +97,21 @@ npm run dev
 npm run build
 ```
 
-### Desktop Installers (Windows `.exe` & macOS `.dmg`)
-Desktop builds bundle `@ffmpeg/core` directly inside the installer for **100% offline execution on first launch**:
+### Desktop Installers (Windows `.exe`, macOS `.dmg` & Linux `.AppImage`/`.deb`)
+Desktop builds bundle native FFmpeg & PaddleOCR v4 directly inside the installer for **100% offline execution on first launch**:
 
 ```bash
 # Run desktop app locally
 npm run desktop:start
 
-# Package Windows installers (ZeroDrop-Setup.exe + ZeroDrop-Portable.exe)
+# Package Windows installers (ZeroDrop-Windows-Setup.exe + Portable.exe)
 npm run build:win
 
 # Package macOS installers (Apple Silicon arm64 + Intel x64 .dmg) — run on macOS
 npm run build:mac
+
+# Package Linux installers (.AppImage + .deb) — run on Linux
+npm run build:linux
 ```
 
 ### Android App (`.apk`)
