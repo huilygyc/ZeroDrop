@@ -127,7 +127,8 @@ export default defineConfig({
     exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util', 'onnxruntime-web'],
   },
   build: {
-    target: 'es2022',
+    target: ['es2018', 'chrome66'],
+    cssTarget: 'chrome66',
     chunkSizeWarningLimit: 650,
     rollupOptions: {
       output: {

@@ -6,10 +6,21 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      attach_linux_to_tag:
-        description: 'Optional: existing tag (e.g. v1.2.0) to build ONLY Linux and attach to that release'
+      attach_to_tag:
+        description: 'Optional: existing release tag (e.g. v1.2.0) to attach/update built installers'
         required: false
         default: ''
+      platform:
+        description: 'Which platform(s) to build on manual dispatch'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - android
+          - linux
+          - windows
+          - macos
 
 permissions:
   contents: write
@@ -17,7 +28,7 @@ permissions:
 jobs:
   build-windows:
     name: Windows (.exe Setup & Portable)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.attach_linux_to_tag == '' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows' }}
     runs-on: windows-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: false
@@ -38,7 +49,7 @@ jobs:
 
   build-macos:
     name: macOS (.dmg Apple Silicon & Intel)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.attach_linux_to_tag == '' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
     runs-on: macos-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: false
@@ -58,6 +69,7 @@ jobs:
 
   build-linux:
     name: Linux (.AppImage & .deb)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +88,7 @@ jobs:
 
   build-android:
     name: Android (.apk)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.attach_linux_to_tag == '' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -112,7 +124,11 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: ${{ always() && needs.build-linux.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.attach_linux_to_tag != '')) }}
+    if: >-
+      ${{ always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.attach_to_tag != '')) }}
     needs: [build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
@@ -127,7 +143,7 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.attach_linux_to_tag || github.ref_name }}
+          tag_name: ${{ inputs.attach_to_tag || github.ref_name }}
           files: dist-release/*
           body: |
             ## Download / 下载对应设备安装包
@@ -140,9 +156,10 @@ jobs:
             | **macOS (Intel)** | `ZeroDrop-macOS-x64-*.dmg` | Open `.dmg` and drag to Applications / 打开拖入应用程序 |
             | **Linux (Universal / 通用免安装版)** | `ZeroDrop-Linux-*.AppImage` | `chmod +x ZeroDrop-Linux-*.AppImage` then double-click or run / 赋予执行权限后直接运行 |
             | **Linux (Ubuntu / Debian 安装包)** | `ZeroDrop-Linux-*.deb` | `sudo apt install ./ZeroDrop-Linux-*.deb` or double-click / 双击或命令行安装 |
-            | **Android (安卓手机)** | `ZeroDrop-Android-*.apk` | Install directly on Android phone (supports camera document scan) / 传到安卓手机点击安装（支持拍照文档扫描） |
+            | **Android (安卓手机，支持 Android 7–15)** | `ZeroDrop-Android-*.apk` | Install directly on Android phone (supports camera document scan) / 传到安卓手机点击安装（支持拍照文档扫描） |
 
             > **Note / 提示**：All installers bundle FFmpeg and PaddleOCR v4 locally for 100% offline use.
             > - **macOS**: If Gatekeeper blocks the unsigned open-source app on first launch, run `xattr -cr /Applications/ZeroDrop.app` once in Terminal.
             > - **Linux (Ubuntu 24.04+)**: If AppImage fails to launch due to AppArmor sandbox restrictions, run `./ZeroDrop-Linux-*.AppImage --no-sandbox` or install the `.deb` package instead.
+            > - **Android 7–9 老机型**：已针对低版本系统 WebView（Chrome 66+）做了完整语法降级与 Polyfill 兼容，无需代理即可离线秒开。
           generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/v') }}

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>ZeroDrop — 100% Local, Zero-Upload File Toolkit</title>
     <meta
       name="description"
@@ -11,21 +11,154 @@
     <meta name="theme-color" content="#0B0C0F" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/pwa-192x192.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
-      rel="stylesheet"
-    />
     <script>
+      /* ES5 Legacy Android WebView (Android 7-10 / Chrome 66-92) Compatibility Layer */
       (function () {
+        var g = typeof window !== 'undefined' ? window : self;
+        if (typeof globalThis === 'undefined') {
+          try {
+            Object.defineProperty(Object.prototype, '__zd_gt__', {
+              get: function () { return this; },
+              configurable: true
+            });
+            __zd_gt__.globalThis = __zd_gt__;
+            delete Object.prototype.__zd_gt__;
+          } catch (e) {
+            g.globalThis = g;
+          }
+        }
+        if (!Object.hasOwn) {
+          Object.hasOwn = function (obj, prop) {
+            return Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!Object.fromEntries) {
+          Object.fromEntries = function (entries) {
+            var res = {};
+            if (entries && typeof entries[Symbol.iterator] === 'function') {
+              var it = entries[Symbol.iterator]();
+              var step;
+              while (!(step = it.next()).done) {
+                if (step.value && step.value.length >= 2) res[step.value[0]] = step.value[1];
+              }
+            }
+            return res;
+          };
+        }
+        if (!Promise.allSettled) {
+          Promise.allSettled = function (promises) {
+            return Promise.all(
+              Array.prototype.slice.call(promises).map(function (p) {
+                return Promise.resolve(p).then(
+                  function (v) { return { status: 'fulfilled', value: v }; },
+                  function (r) { return { status: 'rejected', reason: r }; }
+                );
+              })
+            );
+          };
+        }
+        if (!Promise.withResolvers) {
+          Promise.withResolvers = function () {
+            var resolve, reject;
+            var promise = new Promise(function (res, rej) { resolve = res; reject = rej; });
+            return { promise: promise, resolve: resolve, reject: reject };
+          };
+        }
+        function polyAt(n) {
+          n = Math.trunc(n) || 0;
+          if (n < 0) n += this.length;
+          if (n < 0 || n >= this.length) return undefined;
+          return this[n];
+        }
+        if (!Array.prototype.at) Array.prototype.at = polyAt;
+        if (!String.prototype.at) String.prototype.at = polyAt;
+        if (typeof Uint8Array !== 'undefined' && !Uint8Array.prototype.at) {
+          Uint8Array.prototype.at = polyAt;
+        }
+        if (!Array.prototype.flat) {
+          Array.prototype.flat = function (depth) {
+            var d = depth === undefined ? 1 : Number(depth);
+            var out = [];
+            (function flatten(arr, cur) {
+              for (var i = 0; i < arr.length; i++) {
+                if (!(i in arr)) continue;
+                var el = arr[i];
+                if (Array.isArray(el) && cur > 0) flatten(el, cur - 1);
+                else out.push(el);
+              }
+            })(this, d);
+            return out;
+          };
+        }
+        if (!Array.prototype.flatMap) {
+          Array.prototype.flatMap = function (fn, thisArg) {
+            return this.map(fn, thisArg).flat(1);
+          };
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (search, replacement) {
+            if (search instanceof RegExp) return this.replace(search, replacement);
+            return this.split(String(search)).join(String(replacement));
+          };
+        }
+        if (typeof g.structuredClone !== 'function') {
+          g.structuredClone = function (val) {
+            if (val === null || typeof val !== 'object') return val;
+            if (val instanceof Uint8Array) return new Uint8Array(val);
+            if (val instanceof ArrayBuffer) return val.slice(0);
+            try { return JSON.parse(JSON.stringify(val)); } catch (e) { return val; }
+          };
+        }
+        if (g.crypto && !g.crypto.randomUUID) {
+          g.crypto.randomUUID = function () {
+            var bytes = new Uint8Array(16);
+            g.crypto.getRandomValues(bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            var hex = [];
+            for (var i = 0; i < 16; i++) hex.push((bytes[i] + 256).toString(16).slice(1));
+            return hex.slice(0, 4).join('') + '-' + hex.slice(4, 6).join('') + '-' +
+              hex.slice(6, 8).join('') + '-' + hex.slice(8, 10).join('') + '-' + hex.slice(10, 16).join('');
+          };
+        }
+
+        /* Theme init before first paint */
         try {
           var saved = localStorage.getItem('zerodrop-theme');
-          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           if (saved === 'dark' || (!saved && prefersDark)) {
             document.documentElement.classList.add('dark');
           }
         } catch (e) {}
+
+        /* Startup diagnostic guard: never leave an old WebView on a silent blank screen */
+        var bootErrors = [];
+        function showBootFallback(reason) {
+          if (window.__ZERODROP_MOUNTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childNodes.length > 0) return;
+          var ua = navigator.userAgent || '';
+          var m = ua.match(/Chrome\/(\d+)/);
+          var chromeVer = m ? 'Chrome/' + m[1] : 'Unknown WebView';
+          root.innerHTML =
+            '<div style="font-family:sans-serif;max-width:440px;margin:48px auto;padding:24px;border-radius:16px;background:#161922;color:#F3F4F6;border:1px solid rgba(255,255,255,0.12);line-height:1.6;">' +
+            '<h2 style="margin:0 0 10px;font-size:18px;color:#60A5FA;">ZeroDrop 启动兼容性提示</h2>' +
+            '<p style="margin:0 0 12px;font-size:13px;color:#CBD5E1;">检测到当前设备系统 WebView 内核较旧（<b>' + chromeVer + '</b>），导致页面未能正常启动。</p>' +
+            '<p style="margin:0 0 12px;font-size:13px;color:#94A3B8;">建议在应用商店搜索更新 <b>Android System WebView</b>（升级至 Chrome 80+）后重新打开，或将下方信息截图反馈给开发者：</p>' +
+            '<pre style="margin:0;padding:10px;border-radius:8px;background:#0B0C0F;color:#FCA5A5;font-size:11px;white-space:pre-wrap;word-break:break-all;">' +
+            String(reason || bootErrors.join('\n') || 'Mount timeout on ' + chromeVer).replace(/</g, '&lt;') +
+            '</pre></div>';
+        }
+        window.addEventListener('error', function (ev) {
+          bootErrors.push((ev && ev.message) ? ev.message : 'Script error');
+          setTimeout(function () { showBootFallback(bootErrors.join('\n')); }, 800);
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var r = ev && ev.reason;
+          bootErrors.push(r && r.message ? r.message : String(r));
+          setTimeout(function () { showBootFallback(bootErrors.join('\n')); }, 800);
+        });
+        setTimeout(function () { showBootFallback(); }, 6000);
       })();
     </script>
   </head>

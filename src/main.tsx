@@ -25,3 +25,5 @@ createRoot(document.getElementById('root')!).render(
     </ThemeProvider>
   </StrictMode>
 );
+
+(window as Window & { __ZERODROP_MOUNTED__?: boolean }).__ZERODROP_MOUNTED__ = true;
