@@ -5,6 +5,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// Prevent Chromium / Skia GPU 2D-canvas black screen & driver hangs on large image editors
+// (keeps full hardware acceleration for page compositing, video playback, and UI animations)
+app.commandLine.appendSwitch('disable-accelerated-2d-canvas');
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -515,8 +519,24 @@ async function createWindow() {
     },
   });
 
-  mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+  let shown = false;
+  const revealWindow = () => {
+    if (shown || !mainWindow || mainWindow.isDestroyed()) return;
+    shown = true;
+    mainWindow.show();
+  };
+  mainWindow.once('ready-to-show', revealWindow);
+  setTimeout(revealWindow, 3000);
+
+  // Recover gracefully if Chromium renderer ever exits unexpectedly instead of leaving a black window
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          void mainWindow.loadURL(targetUrl);
+        }
+      }, 300);
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -577,6 +597,16 @@ if (!gotLock) {
     const extraFiles = extractFilePathsFromArgv(commandLine);
     if (extraFiles.length > 0) {
       dispatchOpenFilesToRenderer(extraFiles);
+    }
+  });
+
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type === 'GPU' && mainWindow && !mainWindow.isDestroyed()) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.invalidate();
+        }
+      }, 200);
     }
   });
 

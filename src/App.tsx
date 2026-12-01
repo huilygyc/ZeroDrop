@@ -4,6 +4,7 @@ import { Header } from './components/Header';
 import { CommandPalette } from './components/CommandPalette';
 import { SmartDropzone } from './components/SmartDropzone';
 import { ToolCard } from './components/ToolCard';
+import { ToolErrorBoundary } from './components/ToolErrorBoundary';
 import { ToolWorkspace } from './components/ToolWorkspace';
 import { getToolById, TOOLS_REGISTRY } from './tools/registry';
 import type { ToolCategory, ToolDefinition } from './types/tool';
@@ -145,21 +146,23 @@ export default function App() {
       <main className="flex-1">
         {activeTool && ActiveComponent ? (
           <ToolWorkspace tool={activeTool} onBack={goHome}>
-            <Suspense
-              fallback={
-                <div className="zd-panel flex min-h-[300px] items-center justify-center">
-                  <div className="flex items-center gap-2.5 text-sm font-medium text-slate-500 dark:text-slate-400">
-                    <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
-                    <span>{t.common.loadingTool}</span>
+            <ToolErrorBoundary resetKey={activeTool.id} locale={locale} onBack={goHome}>
+              <Suspense
+                fallback={
+                  <div className="zd-panel flex min-h-[300px] items-center justify-center">
+                    <div className="flex items-center gap-2.5 text-sm font-medium text-slate-500 dark:text-slate-400">
+                      <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+                      <span>{t.common.loadingTool}</span>
+                    </div>
                   </div>
-                </div>
-              }
-            >
-              <ActiveComponent
-                initialFiles={handedOffFiles}
-                onConsumeInitialFiles={consumeInitialFiles}
-              />
-            </Suspense>
+                }
+              >
+                <ActiveComponent
+                  initialFiles={handedOffFiles}
+                  onConsumeInitialFiles={consumeInitialFiles}
+                />
+              </Suspense>
+            </ToolErrorBoundary>
           </ToolWorkspace>
         ) : (
           <div className="mx-auto w-full max-w-6xl px-4 pb-20 pt-10 sm:px-6 sm:pt-14">
