@@ -43,20 +43,24 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 
 ---
 
-## Built-in Tools (17 Essential Local Utilities)
+## Built-in Tools (21 Essential Local Utilities)
 
 | Category | Tool | Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Image** | **Image Compressor** | `upng-js` + `browser-image-compression` + Canvas | Real PNG palette quantization, WebP/JPEG conversion, resize limits, interactive Before/After split slider, batch ZIP download |
-| **Image** | **AI Background Remover (Batch)** | `@imgly/background-removal` (ONNX) | Batch queue on-device cutout, 1-click offline model preloading, checkerboard preview, solid/gradient backgrounds & ZIP export |
+| **Image** | **AI Background Remover (Batch)** | `@imgly/background-removal` (ONNX) | Batch queue on-device cutout, 1-click offline model preloading, checkerboard preview, solid/gradient backgrounds, ZIP export & 1-click handoff |
+| **Image** | **ID Photo & Print Layout** | Local AI Cutout + Canvas + Binary-Search JPG | Standard 1-inch / 2-inch / Passport / Visa presets, red/blue/gradient/white bg, target KB size cap (`≤50/100/200KB`), 4×6" 300 DPI printable sheet with cut lines |
+| **Image** | **Image Studio & Long Stitch** | HTML5 Canvas 2D + JSZip | 4-in-1 studio: batch format convert & resize (ZIP), social aspect crop & rotate/flip, long image stitch & 9-grid slice (ZIP), anti-theft ID card diagonal watermark |
 | **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG with independent 0-tag re-verification |
 | **Image** | **Screenshot Beautifier** | HTML5 Canvas 2D | Studio gradients, rounded corners, realistic shadows, macOS window chrome, custom title, 1-click Copy PNG |
-| **Image** | **Privacy Blur & Mosaic** | HTML5 Canvas 2D | Box-select & freehand brush mosaic, Gaussian blur, solid redaction, Undo/Redo, lossless PNG export |
+| **Image** | **Privacy Blur & Mosaic** | Pure-JS 3-Pass Box Blur + Canvas | Box-select & freehand brush mosaic, GPU-safe Gaussian blur, solid redaction, Undo/Redo, lossless HD PNG export |
 | **Video & Audio** | **Video Compressor** | Native Multi-Core FFmpeg (Desktop) / `FFmpeg.wasm` (Web) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, 5–10× desktop multi-core acceleration |
+| **Video & Audio** | **Video Lossless Trim & Converter** | Native FFmpeg / `FFmpeg.wasm` | Instant lossless trim (`-c copy`) & rotation, universal format conversion (MP4/MOV/MKV/WEBM/AVI remux & encode), multi-clip merge |
 | **Video & Audio** | **Video to HD GIF** | Native FFmpeg / `FFmpeg.wasm` (`palettegen`/`paletteuse`) | Start/end clip trimming, 8–24 FPS, custom output width, 2-pass Lanczos palette optimization |
 | **Video & Audio** | **Extract Audio** | Native FFmpeg / `FFmpeg.wasm` | Extract MP3 (128k/192k/320k), lossless WAV, or M4A with in-page audio preview |
 | **Video & Audio** | **Audio Trim & Converter** | Web Audio Waveform + FFmpeg | Interactive waveform trim, MP3/WAV/FLAC/M4A/OGG conversion, playback speed & auto loudness normalization (`loudnorm`) |
-| **PDF** | **Document Scanner (CamScanner)** | Homography Warp + Morphological Illumination + `pdf-lib` + `PaddleOCR v4` | Direct phone rear-camera shooting & live viewfinder, auto 4-corner detection with 2.4× magnifier loupe, perspective flattening, 5 shadow-removal filters (Magic Color, Crisp B&W, etc.), multi-page watermark-free A4 PDF & inline OCR |
+| **PDF** | **Document Scanner (CamScanner)** | Multi-Cue Hough/Morphology CV + Homography + IndexedDB Vault + `PaddleOCR v4` | Full-screen CamScanner-style live edge tracking & steady auto-capture with batch page-turn detection, in-app offline document library, ultra-crisp B&W / Exam contrast filters, 2.4× magnifier corner adjustment, watermark-free A4 PDF & inline OCR |
+| **PDF** | **Electronic Invoice PDF Imposition** | `pdf-lib` (`embedPage`) + `pdfjs-dist` | Vector-preserving A4 2-in-1 (portrait/landscape) & 4-in-1 imposition for electronic PDF/image invoices with dashed scissors cut lines & live A4 preview |
 | **PDF** | **PDF Merge & Organize** | `pdf-lib` + `pdfjs-dist` | Visual page thumbnails, drag-to-reorder, rotate individual pages, delete, merge, custom range extract & split-all ZIP |
 | **PDF** | **Images to PDF** | `pdf-lib` + Canvas | Turn receipts, IDs & scans into A4, Letter, or Fit-to-Image PDFs with drag reordering and rotation |
 | **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
@@ -187,7 +191,9 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
 - [x] Audio trimmer, format converter & volume normalizer via FFmpeg
 - [x] PDF password protect & e-signature stamp
 - [x] Neural local OCR (PaddleOCR v4 ONNX) & CamScanner-style Mobile Document Scanner
-- [ ] Batch image watermark & social aspect cropper
+- [x] Batch image watermark, social aspect cropper, long stitch & ID photo studio
+- [x] Electronic invoice A4 PDF imposition & lossless video trim/converter/merger
+- [x] CamScanner-style live auto-edge capture, in-app offline vault & customizable tool order
 - [ ] Local Whisper / WebGPU audio transcription (experimental)
 
 ---

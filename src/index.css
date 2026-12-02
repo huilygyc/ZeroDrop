@@ -48,6 +48,14 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
   /* Precision transparent checkerboard for PNG / cutout previews */
   .checkerboard {
     background-color: #ffffff;

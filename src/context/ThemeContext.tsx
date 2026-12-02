@@ -38,6 +38,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#0B0C0F' : '#FAFAFB');
     }
     try {
+      const androidBridge = (
+        window as Window & {
+          ZeroDropAndroid?: { setSystemBarTheme?: (isDark: boolean) => void };
+        }
+      ).ZeroDropAndroid;
+      androidBridge?.setSystemBarTheme?.(theme === 'dark');
+    } catch {
+      // Ignore bridge errors on web/desktop
+    }
+    try {
       localStorage.setItem(STORAGE_KEY, theme);
     } catch {
       // Ignore storage quota errors

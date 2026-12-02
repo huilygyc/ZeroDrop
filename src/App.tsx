@@ -1,5 +1,13 @@
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, FolderOpen, Loader2, X } from 'lucide-react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpDown,
+  Check,
+  CheckCircle2,
+  FolderOpen,
+  Loader2,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import { Header } from './components/Header';
 import { CommandPalette } from './components/CommandPalette';
 import { SmartDropzone } from './components/SmartDropzone';
@@ -7,6 +15,8 @@ import { ToolCard } from './components/ToolCard';
 import { ToolErrorBoundary } from './components/ToolErrorBoundary';
 import { ToolWorkspace } from './components/ToolWorkspace';
 import { getToolById, TOOLS_REGISTRY } from './tools/registry';
+import { useToolOrder } from './hooks/useToolOrder';
+import { registerBackHandler } from './lib/backHandler';
 import type { ToolCategory, ToolDefinition } from './types/tool';
 import { useLanguage } from './i18n/LanguageContext';
 import type { DesktopDownloadInfo } from './vite-env';
@@ -26,12 +36,25 @@ export default function App() {
   const { t, locale } = useLanguage();
   const [activeToolId, setActiveToolId] = useState<string | null>(readToolIdFromPath);
   const [handedOffFiles, setHandedOffFiles] = useState<File[]>([]);
+  const [stagedDropFiles, setStagedDropFiles] = useState<File[]>([]);
   const [desktopDroppedFiles, setDesktopDroppedFiles] = useState<File[]>([]);
   const [downloadToast, setDownloadToast] = useState<DesktopDownloadInfo | null>(null);
   const [category, setCategory] = useState<FilterTab>('all');
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [editOrderMode, setEditOrderMode] = useState(false);
+  const draggedToolIdRef = useRef<string | null>(null);
 
-  // Sync browser back/forward navigation
+  const {
+    orderedTools,
+    pinnedSet,
+    isCustomized,
+    togglePin,
+    moveToolInVisibleList,
+    reorderByDrag,
+    resetOrder,
+  } = useToolOrder(TOOLS_REGISTRY);
+
+  // Sync browser / Android back navigation
   useEffect(() => {
     const onPopState = () => {
       setActiveToolId(readToolIdFromPath());
@@ -87,6 +110,8 @@ export default function App() {
   }, []);
 
   const navigateToTool = useCallback((tool: ToolDefinition, files: File[] = []) => {
+    setEditOrderMode(false);
+    setStagedDropFiles([]);
     setHandedOffFiles(files);
     setActiveToolId(tool.id);
     const nextPath = `/tool/${tool.id}`;
@@ -96,6 +121,15 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
+  const handoffToTool = useCallback(
+    (toolId: string, files: File[]) => {
+      const target = getToolById(toolId);
+      if (!target) return;
+      navigateToTool(target, files);
+    },
+    [navigateToTool]
+  );
+
   const goHome = useCallback(() => {
     setActiveToolId(null);
     setHandedOffFiles([]);
@@ -104,6 +138,23 @@ export default function App() {
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
+
+  // Register Android back-button handlers: close command palette first, then return from active tool to Home
+  useEffect(() => {
+    if (!activeToolId) return;
+    return registerBackHandler(() => {
+      goHome();
+      return true;
+    });
+  }, [activeToolId, goHome]);
+
+  useEffect(() => {
+    if (!paletteOpen) return;
+    return registerBackHandler(() => {
+      setPaletteOpen(false);
+      return true;
+    });
+  }, [paletteOpen]);
 
   const consumeInitialFiles = useCallback(() => {
     setHandedOffFiles([]);
@@ -119,9 +170,11 @@ export default function App() {
   );
 
   const visibleTools = useMemo(() => {
-    if (category === 'all') return TOOLS_REGISTRY;
-    return TOOLS_REGISTRY.filter((tool) => tool.category === category);
-  }, [category]);
+    if (category === 'all') return orderedTools;
+    return orderedTools.filter((tool) => tool.category === category);
+  }, [category, orderedTools]);
+
+  const visibleToolIds = useMemo(() => visibleTools.map((tool) => tool.id), [visibleTools]);
 
   const counts = useMemo(
     () => ({
@@ -160,36 +213,39 @@ export default function App() {
                 <ActiveComponent
                   initialFiles={handedOffFiles}
                   onConsumeInitialFiles={consumeInitialFiles}
+                  onHandoffToTool={handoffToTool}
                 />
               </Suspense>
             </ToolErrorBoundary>
           </ToolWorkspace>
         ) : (
-          <div className="mx-auto w-full max-w-6xl px-4 pb-20 pt-10 sm:px-6 sm:pt-14">
+          <div className="mx-auto w-full max-w-6xl px-3.5 pb-14 pt-6 sm:px-6 sm:pb-20 sm:pt-14">
             {/* Hero Thesis + Signature Smart Universal Dropzone */}
             <section className="mx-auto max-w-3xl text-center">
-              <h1 className="font-display text-3xl font-extrabold tracking-tight text-slate-950 dark:text-white sm:text-5xl sm:leading-[1.08]">
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-950 dark:text-white sm:text-5xl sm:leading-[1.08]">
                 {t.brand.tagline}
               </h1>
-              <p className="mx-auto mt-3.5 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-400 sm:text-base">
+              <p className="mx-auto mt-2.5 max-w-2xl text-xs leading-relaxed text-slate-600 dark:text-slate-400 sm:mt-3.5 sm:text-base">
                 {t.brand.subtitle}
               </p>
             </section>
 
-            <section className="mt-8 sm:mt-10">
+            <section className="mt-5 sm:mt-10">
               <SmartDropzone
                 onLaunchTool={navigateToTool}
                 externalFiles={desktopDroppedFiles}
                 onConsumeExternalFiles={consumeDesktopFiles}
+                pinnedIds={pinnedSet}
+                onFilesChange={setStagedDropFiles}
               />
             </section>
 
-            {/* Category Filter & Tool Bento Grid */}
-            <section className="mt-12 sm:mt-14">
-              <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+            {/* Category Filter & Tool Order Editor Bar */}
+            <section className="mt-7 sm:mt-14">
+              <div className="mb-4 flex items-center justify-between gap-2.5 sm:mb-6">
                 <div
                   role="tablist"
-                  className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-900/[0.08] bg-white p-1 shadow-sm dark:border-white/[0.08] dark:bg-[#13151A]"
+                  className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl border border-slate-900/[0.08] bg-white p-1 shadow-sm dark:border-white/[0.08] dark:bg-[#13151A]"
                 >
                   {(
                     [
@@ -206,7 +262,7 @@ export default function App() {
                       type="button"
                       aria-selected={category === tab.id}
                       onClick={() => setCategory(tab.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold transition-all sm:gap-1.5 sm:px-3.5 ${
                         category === tab.id
                           ? 'bg-[#0F1115] text-white shadow-sm dark:bg-white dark:text-[#0B0C0F]'
                           : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
@@ -225,14 +281,79 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                {/* User-Customizable Display Order Toggle */}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {editOrderMode && isCustomized && (
+                    <button
+                      type="button"
+                      onClick={resetOrder}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-900/[0.08] bg-white px-2.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">
+                        {locale === 'zh' ? '恢复默认' : 'Reset'}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEditOrderMode((v) => !v)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                      editOrderMode
+                        ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
+                        : 'border-slate-900/[0.08] bg-white text-slate-700 hover:border-blue-500/40 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-200'
+                    }`}
+                  >
+                    {editOrderMode ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        <span>{locale === 'zh' ? '完成排序' : 'Done'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ArrowUpDown className="h-3.5 w-3.5 text-blue-500" />
+                        <span className="hidden sm:inline">
+                          {locale === 'zh' ? '自定义顺序' : 'Reorder'}
+                        </span>
+                        <span className="sm:hidden">{locale === 'zh' ? '排序' : 'Sort'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {visibleTools.map((tool) => (
+              {editOrderMode && (
+                <div className="mb-3.5 rounded-xl border border-blue-500/20 bg-blue-500/[0.06] px-3.5 py-2 text-xs text-blue-700 dark:text-blue-300">
+                  {locale === 'zh'
+                    ? '提示：点击星标可将高频工具置顶；电脑端可直接拖拽卡片，手机端可点上下箭头调整顺序，自动保存。'
+                    : 'Tip: Star favorites to pin them on top; drag cards on desktop or use arrow buttons on mobile. Saved automatically.'}
+                </div>
+              )}
+
+              {/* Clean 2-col native-app grid on mobile, 3-col Bento on desktop */}
+              <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-3">
+                {visibleTools.map((tool, index) => (
                   <ToolCard
                     key={tool.id}
                     tool={tool}
-                    onSelect={(selected) => navigateToTool(selected)}
+                    onSelect={(selected) => navigateToTool(selected, stagedDropFiles)}
+                    editMode={editOrderMode}
+                    isPinned={pinnedSet.has(tool.id)}
+                    canMoveUp={index > 0}
+                    canMoveDown={index < visibleTools.length - 1}
+                    onTogglePin={togglePin}
+                    onMoveUp={(id) => moveToolInVisibleList(visibleToolIds, id, -1)}
+                    onMoveDown={(id) => moveToolInVisibleList(visibleToolIds, id, 1)}
+                    onDragStart={(id) => {
+                      draggedToolIdRef.current = id;
+                    }}
+                    onDropOnCard={(targetId) => {
+                      if (draggedToolIdRef.current) {
+                        reorderByDrag(draggedToolIdRef.current, targetId);
+                        draggedToolIdRef.current = null;
+                      }
+                    }}
                   />
                 ))}
               </div>
@@ -242,7 +363,7 @@ export default function App() {
       </main>
 
       {/* Restrained Single-Line Open-Source Footer */}
-      <footer className="border-t border-slate-900/[0.06] py-6 dark:border-white/[0.06]">
+      <footer className="border-t border-slate-900/[0.06] py-5 dark:border-white/[0.06] sm:py-6">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-slate-500 dark:text-slate-400 sm:px-6">
           <span>{t.home.footerNote}</span>
           <a

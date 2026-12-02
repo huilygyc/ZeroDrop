@@ -2,6 +2,7 @@ import { lazy } from 'react';
 import {
   AppWindow,
   AudioLines,
+  Clapperboard,
   EyeOff,
   FileDown,
   FileImage,
@@ -9,7 +10,9 @@ import {
   Film,
   Frame,
   ImageDown,
+  LayoutGrid,
   PenTool,
+  Receipt,
   ScanLine,
   ScanText,
   Scissors,
@@ -17,12 +20,15 @@ import {
   Sliders,
   Sparkles,
   Stamp,
+  UserSquare2,
 } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { getFileExtension } from '../lib/format';
 
 const ImageCompressorTool = lazy(() => import('./image-compressor/ImageCompressorTool'));
 const AiBgRemoverTool = lazy(() => import('./ai-bg-remover/AiBgRemoverTool'));
+const IdPhotoTool = lazy(() => import('./id-photo/IdPhotoTool'));
+const ImageStudioTool = lazy(() => import('./image-studio/ImageStudioTool'));
 const ScreenshotBeautifierTool = lazy(
   () => import('./screenshot-beautifier/ScreenshotBeautifierTool')
 );
@@ -30,6 +36,7 @@ const PrivacyBlurTool = lazy(() => import('./privacy-blur/PrivacyBlurTool'));
 const ExifScrubberTool = lazy(() => import('./exif-scrubber/ExifScrubberTool'));
 
 const VideoCompressorTool = lazy(() => import('./video-compressor/VideoCompressorTool'));
+const VideoToolkitTool = lazy(() => import('./video-toolkit/VideoToolkitTool'));
 const VideoToGifTool = lazy(() => import('./video-to-gif/VideoToGifTool'));
 const ExtractAudioTool = lazy(() => import('./extract-audio/ExtractAudioTool'));
 const AudioStudioTool = lazy(() => import('./audio-studio/AudioStudioTool'));
@@ -40,6 +47,7 @@ const PdfWatermarkTool = lazy(() => import('./pdf-watermark/PdfWatermarkTool'));
 const ImagesToPdfTool = lazy(() => import('./images-to-pdf/ImagesToPdfTool'));
 const PdfSignProtectTool = lazy(() => import('./pdf-sign-protect/PdfSignProtectTool'));
 const DocScannerTool = lazy(() => import('./doc-scanner/DocScannerTool'));
+const InvoiceLayoutTool = lazy(() => import('./invoice-layout/InvoiceLayoutTool'));
 
 const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
 const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
@@ -87,6 +95,48 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
       zh: ['抠图', '去背景', '透明', '批量', '证件照', 'ai', '人像'],
     },
     component: AiBgRemoverTool,
+  },
+  {
+    id: 'id-photo',
+    category: 'image',
+    icon: UserSquare2,
+    accent: 'blue',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
+    formatBadges: ['1寸/2寸', '6寸排版'],
+    dropPriority: 91,
+    name: { en: 'ID Photo & Print Layout', zh: '证件照制作 & 6寸排版' },
+    shortAction: { en: 'Make ID Photo', zh: '制作证件照' },
+    description: {
+      en: 'Local AI cutout, red/blue/white backgrounds, 300 DPI standard sizes, KB cap & 4×6" print sheet.',
+      zh: '本地 AI 抠图换红/蓝/白底，一寸/二寸/考公/护照精准裁剪，支持限体积导出与 6 寸冲印排版。',
+    },
+    keywords: {
+      en: ['id photo', 'passport', 'visa', '1 inch', '2 inch', 'portrait', 'print', 'background', 'resume'],
+      zh: ['证件照', '一寸', '二寸', '护照', '考公', '换底色', '红底', '蓝底', '白底', '6寸', '排版', '冲印'],
+    },
+    component: IdPhotoTool,
+  },
+  {
+    id: 'image-studio',
+    category: 'image',
+    icon: LayoutGrid,
+    accent: 'cyan',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/avif', 'image/bmp'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'gif'],
+    formatBadges: ['CONVERT', 'STITCH', '9-GRID'],
+    dropPriority: 94,
+    name: { en: 'Image Studio & Long Stitch', zh: '图片万能处理 & 拼长图' },
+    shortAction: { en: 'Convert / Crop / Stitch', zh: '转格式 / 裁剪 / 拼长图' },
+    description: {
+      en: 'Batch format convert & resize, aspect crop/rotate, long screenshot stitch, 9-grid slice & ID watermark.',
+      zh: '批量格式互转缩放、比例裁剪旋转、多图无缝拼长图、九宫格切图与身份证防盗斜纹水印。',
+    },
+    keywords: {
+      en: ['convert', 'resize', 'crop', 'rotate', 'stitch', 'long image', 'grid', '9 grid', 'watermark', 'webp', 'jpg'],
+      zh: ['格式转换', '改尺寸', '裁剪', '旋转', '拼长图', '长图', '九宫格', '切图', '证件水印', '防盗水印', 'webp转jpg'],
+    },
+    component: ImageStudioTool,
   },
   {
     id: 'exif-scrubber',
@@ -175,6 +225,27 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: VideoCompressorTool,
   },
   {
+    id: 'video-toolkit',
+    category: 'video',
+    icon: Clapperboard,
+    accent: 'violet',
+    acceptedMimeTypes: ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska', 'video/*'],
+    acceptedExtensions: ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'avi', 'flv', 'ts'],
+    formatBadges: ['LOSSLESS CUT', 'CONVERT', 'MERGE'],
+    dropPriority: 98,
+    name: { en: 'Video Lossless Trim & Convert', zh: '视频无损秒剪 & 格式转换' },
+    shortAction: { en: 'Trim / Convert / Merge', zh: '秒剪 / 转格式 / 合并' },
+    description: {
+      en: 'Instant stream-copy trimming, 90° rotate/flip, MKV/MOV/WebM to MP4 convert & multi-clip merge.',
+      zh: '支持无损极速秒剪、旋转镜像去原声、MKV/MOV/FLV/WebM 万能转 MP4 与多段视频拼接合并。',
+    },
+    keywords: {
+      en: ['video', 'trim', 'cut', 'lossless', 'convert', 'mkv', 'mov', 'mp4', 'merge', 'concat', 'rotate'],
+      zh: ['视频', '裁剪', '无损', '秒剪', '格式转换', '转mp4', 'mkv', 'mov', '合并', '拼接', '旋转'],
+    },
+    component: VideoToolkitTool,
+  },
+  {
     id: 'video-to-gif',
     category: 'video',
     icon: Sparkles,
@@ -246,19 +317,40 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'blue',
     acceptedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
     acceptedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
-    formatBadges: ['CAMERA', 'SCAN → PDF'],
+    formatBadges: ['VAULT', 'B&W SCAN', 'PDF'],
     dropPriority: 86,
-    name: { en: 'Document Scanner', zh: '全能文档扫描王' },
-    shortAction: { en: 'Scan & Flatten Doc', zh: '扫描矫正转 PDF' },
+    name: { en: 'Document Scanner & Vault', zh: '全能文档扫描王' },
+    shortAction: { en: 'Scan & High-Contrast B&W', zh: '文档扫描 / 白底黑字' },
     description: {
-      en: 'Snap with phone camera, auto-detect 4 corners, flatten perspective, remove shadows & export clean A4 PDF.',
-      zh: '手机直接拍照或选图，自动寻边透视拉平、增亮去阴影，多页无水印合成 A4 PDF 并支持一键提字。',
+      en: 'Auto edge detection, crisp white-bg/black-ink scan, in-app local scan library & clean A4 PDF.',
+      zh: '双管线自动寻边矫正、超清白底黑字/试卷强对比增强，内置本地文档库随时查阅与导无水印 PDF。',
     },
     keywords: {
-      en: ['scan', 'scanner', 'camscanner', 'camera', 'document', 'perspective', 'flatten', 'receipt', 'pdf'],
-      zh: ['扫描', '扫描全能王', '拍照', '文档扫描', '合同', '发票', '拉平', '去阴影', '矫正'],
+      en: ['scan', 'scanner', 'camscanner', 'camera', 'document', 'bw', 'black and white', 'contrast', 'vault', 'pdf'],
+      zh: ['扫描', '扫描全能王', '拍照', '文档扫描', '白底黑字', '黑白扫描', '高对比度', '试卷', '文档库', '去阴影'],
     },
     component: DocScannerTool,
+  },
+  {
+    id: 'invoice-layout',
+    category: 'pdf',
+    icon: Receipt,
+    accent: 'emerald',
+    acceptedMimeTypes: ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'],
+    acceptedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp'],
+    formatBadges: ['2合1', '4合1', 'A4 打印'],
+    dropPriority: 94,
+    name: { en: 'Invoice PDF A4 Print Layout', zh: '电子发票 PDF 拼版打印' },
+    shortAction: { en: 'Arrange Invoices on A4', zh: '发票 2合1 / 4合1 拼版' },
+    description: {
+      en: 'Impose multiple electronic invoice PDFs or receipts 2-in-1 / 4-in-1 onto A4 with dashed cut lines.',
+      zh: '将多张电子发票 PDF 或报销小票一键 2合1 / 4合1 矢量拼版到 A4 纸，自动加裁剪虚线省一半纸。',
+    },
+    keywords: {
+      en: ['invoice', 'receipt', 'pdf', '2 in 1', '4 in 1', 'imposition', 'print', 'a4', 'merge', 'cut line'],
+      zh: ['发票', '电子发票', '拼版', '打印', '2合1', '4合1', '报销', 'a4', '裁剪线', 'pdf'],
+    },
+    component: InvoiceLayoutTool,
   },
   {
     id: 'pdf-organize',
@@ -446,12 +538,44 @@ function fileMatchesTool(file: File, tool: ToolDefinition): boolean {
   return false;
 }
 
-export function matchToolsForFiles(files: File[]): ToolDefinition[] {
+function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: Set<string>): number {
+  const mime = (file.type || '').toLowerCase();
+  const ext = getFileExtension(file.name);
+  const isPdf = mime === 'application/pdf' || ext === 'pdf';
+  const isSvg = mime === 'image/svg+xml' || ext === 'svg';
+
+  let score = tool.dropPriority;
+  if (!isPdf && !isSvg) {
+    // Normal photos & screenshots: prioritize everyday image tools before specialized PDF/icon tools
+    if (tool.id === 'ai-bg-remover') score = 96;
+    else if (tool.id === 'image-studio') score = 95;
+    else if (tool.id === 'privacy-blur') score = 93;
+    else if (tool.id === 'id-photo') score = 90;
+    else if (tool.id === 'doc-scanner') score = 88;
+    else if (tool.id === 'local-ocr') score = 86;
+    else if (tool.id === 'screenshot-beautifier') score = 84;
+    else if (tool.id === 'exif-scrubber') score = 80;
+    else if (tool.id === 'images-to-pdf') score = 76;
+    else if (tool.id === 'invoice-layout') score = 68;
+    else if (tool.id === 'dev-assets') score = 62;
+  } else if (isPdf && tool.id === 'invoice-layout') {
+    score = 96;
+  }
+
+  if (pinnedIds?.has(tool.id)) {
+    score += 1000;
+  }
+  return score;
+}
+
+export function matchToolsForFiles(files: File[], pinnedIds?: Set<string>): ToolDefinition[] {
   if (files.length === 0) return [];
   const primary = files[0];
-  return TOOLS_REGISTRY.filter((tool) => fileMatchesTool(primary, tool))
-    .sort((a, b) => b.dropPriority - a.dropPriority)
-    .slice(0, 4);
+  return TOOLS_REGISTRY.filter((tool) => fileMatchesTool(primary, tool)).sort(
+    (a, b) =>
+      getEffectiveDropPriority(primary, b, pinnedIds) -
+      getEffectiveDropPriority(primary, a, pinnedIds)
+  );
 }
 
 export function searchTools(query: string): ToolDefinition[] {

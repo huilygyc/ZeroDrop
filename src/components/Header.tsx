@@ -51,7 +51,7 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.isDesktop);
   const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
-  const currentVersion = desktopBridge?.appVersion || '1.2.0';
+  const currentVersion = desktopBridge?.appVersion || '1.3.0';
 
   const isMac =
     typeof navigator !== 'undefined' &&
@@ -130,8 +130,11 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
   };
 
   return (
-    <header className="sticky top-0 z-40 h-14 w-full border-b border-slate-900/[0.07] bg-canvas-light/85 backdrop-blur-xl dark:border-white/[0.07] dark:bg-canvas-dark/85">
-      <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+    <header
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+      className="sticky top-0 z-40 w-full border-b border-slate-900/[0.07] bg-canvas-light/85 backdrop-blur-xl dark:border-white/[0.07] dark:bg-canvas-dark/85"
+    >
+      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2.5 px-3.5 sm:gap-3 sm:px-6">
         {/* Left: Brand */}
         <div className="flex items-center gap-2">
           <button
@@ -288,9 +291,9 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             type="button"
             onClick={toggleLocale}
             title="Switch Language / 切换语言"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-900/[0.08] bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-200 dark:hover:bg-[#1B1F28]"
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-900/[0.08] bg-white px-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-200 dark:hover:bg-[#1B1F28] sm:px-2.5"
           >
-            <Globe className="h-3.5 w-3.5 opacity-70" />
+            <Globe className="h-3.5 w-3.5 shrink-0 opacity-70" />
             <span>{t.nav.switchLang}</span>
           </button>
 
@@ -299,7 +302,7 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             onClick={toggleTheme}
             aria-label={t.nav.switchTheme}
             title={t.nav.switchTheme}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-white"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-white"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
@@ -310,7 +313,7 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             rel="noopener noreferrer"
             aria-label={t.nav.github}
             title={t.nav.github}
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-white"
+            className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-white sm:flex"
           >
             <Github className="h-4 w-4" />
           </a>

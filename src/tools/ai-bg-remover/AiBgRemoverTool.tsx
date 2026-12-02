@@ -25,6 +25,7 @@ import {
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
+import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type BgMode = 'transparent' | 'solid' | 'gradient';
@@ -103,6 +104,7 @@ async function compositeCutout(
 export default function AiBgRemoverTool({
   initialFiles,
   onConsumeInitialFiles,
+  onHandoffToTool,
 }: ToolComponentProps) {
   const { t, locale } = useLanguage();
   const [items, setItems] = useState<CutoutItem[]>([]);
@@ -824,6 +826,20 @@ export default function AiBgRemoverTool({
                 )}
               </button>
             </div>
+
+            {composedBlob && selectedItem && (
+              <div className="pt-2">
+                <NextToolHandoff
+                  targetToolIds={['id-photo', 'image-compressor', 'image-studio', 'privacy-blur']}
+                  getFiles={async () => [
+                    new File([composedBlob], `${getBaseName(selectedItem.file.name)}-cutout.png`, {
+                      type: 'image/png',
+                    }),
+                  ]}
+                  onHandoffToTool={onHandoffToTool}
+                />
+              </div>
+            )}
           </div>
         </div>
       </div>

@@ -21,6 +21,7 @@ import {
   replaceTemplate,
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type DrawMode = 'rect' | 'brush';
@@ -512,6 +513,7 @@ function drawSingleAction(
 export default function PrivacyBlurTool({
   initialFiles,
   onConsumeInitialFiles,
+  onHandoffToTool,
 }: ToolComponentProps) {
   const { t, locale } = useLanguage();
   const [loaded, setLoaded] = useState<LoadedImageState | null>(null);
@@ -1296,6 +1298,23 @@ export default function PrivacyBlurTool({
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>{t.common.reset}</span>
               </button>
+            </div>
+
+            <div className="pt-2">
+              <NextToolHandoff
+                targetToolIds={['screenshot-beautifier', 'image-compressor', 'image-studio']}
+                disabled={exporting}
+                getFiles={async () => {
+                  const blob = await exportBlob();
+                  if (!blob) return [];
+                  return [
+                    new File([blob], `${getBaseName(loaded.file.name)}-redacted.png`, {
+                      type: 'image/png',
+                    }),
+                  ];
+                }}
+                onHandoffToTool={onHandoffToTool}
+              />
             </div>
           </div>
         </div>

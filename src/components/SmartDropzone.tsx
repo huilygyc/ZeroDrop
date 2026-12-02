@@ -17,12 +17,16 @@ interface SmartDropzoneProps {
   onLaunchTool: (tool: ToolDefinition, files: File[]) => void;
   externalFiles?: File[];
   onConsumeExternalFiles?: () => void;
+  pinnedIds?: Set<string>;
+  onFilesChange?: (files: File[]) => void;
 }
 
 export function SmartDropzone({
   onLaunchTool,
   externalFiles,
   onConsumeExternalFiles,
+  pinnedIds,
+  onFilesChange,
 }: SmartDropzoneProps) {
   const { t, locale } = useLanguage();
   const [dragging, setDragging] = useState(false);
@@ -31,7 +35,14 @@ export function SmartDropzone({
   const [pastedNotice, setPastedNotice] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const matchedTools = useMemo(() => matchToolsForFiles(droppedFiles), [droppedFiles]);
+  const matchedTools = useMemo(
+    () => matchToolsForFiles(droppedFiles, pinnedIds),
+    [droppedFiles, pinnedIds]
+  );
+
+  useEffect(() => {
+    onFilesChange?.(droppedFiles);
+  }, [droppedFiles, onFilesChange]);
 
   // Accept files opened via Electron CLI / drag onto desktop icon
   useEffect(() => {
@@ -211,10 +222,10 @@ export function SmartDropzone({
               inputRef.current?.click();
             }
           }}
-          className="group flex cursor-pointer flex-col items-center justify-center px-6 py-10 text-center sm:px-10 sm:py-12"
+          className="group flex cursor-pointer flex-col items-center justify-center px-5 py-7 text-center sm:px-10 sm:py-12"
         >
           <div
-            className={`mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border transition-all duration-200 ${
+            className={`mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border transition-all duration-200 sm:mb-4 sm:h-12 sm:w-12 ${
               dragging
                 ? 'scale-110 border-blue-500/40 bg-blue-600 text-white shadow-lg shadow-blue-600/25'
                 : 'border-slate-900/[0.08] bg-well-light text-slate-700 group-hover:-translate-y-0.5 group-hover:border-blue-500/30 group-hover:text-blue-600 dark:border-white/10 dark:bg-well-dark dark:text-slate-200 dark:group-hover:text-blue-400'
@@ -223,18 +234,21 @@ export function SmartDropzone({
             <Upload className="h-5 w-5" />
           </div>
 
-          <p className="font-display text-base font-bold text-slate-900 dark:text-white sm:text-lg">
+          <p className="font-display text-sm font-bold text-slate-900 dark:text-white sm:text-lg">
             {dragging ? t.home.dropActive : t.home.dropTitle}
           </p>
 
-          <p className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-            <span>{t.home.dropSubtitle}</span>
-            <kbd className="rounded border border-slate-300/80 bg-well-light px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700 dark:border-white/15 dark:bg-well-dark dark:text-slate-300">
+          <p className="mt-1 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 sm:mt-1.5 sm:text-xs">
+            <span className="sm:hidden">
+              {locale === 'zh' ? '点击选择手机相册或本地文件' : 'Tap to pick photos or files'}
+            </span>
+            <span className="hidden sm:inline">{t.home.dropSubtitle}</span>
+            <kbd className="hidden rounded border border-slate-300/80 bg-well-light px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700 dark:border-white/15 dark:bg-well-dark dark:text-slate-300 sm:inline">
               Ctrl+V / ⌘V
             </kbd>
           </p>
 
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="mt-5 hidden flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 sm:flex">
             {['PNG · JPG · WEBP · SVG', 'MP4 · MOV · MP3 · FLAC', 'PDF'].map((pill) => (
               <span
                 key={pill}
@@ -296,53 +310,83 @@ export function SmartDropzone({
                 {t.home.smartNoMatch}
               </p>
             ) : (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {matchedTools.map((tool, index) => {
-                  const Icon = tool.icon;
-                  return (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      onClick={() => onLaunchTool(tool, droppedFiles)}
-                      className={`group flex items-center justify-between gap-3 rounded-2xl border p-3.5 text-left transition-all ${
-                        index === 0
-                          ? 'border-blue-600 bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-700 dark:border-blue-500 dark:bg-blue-500 dark:hover:bg-blue-600'
-                          : 'border-slate-900/[0.09] bg-well-light/70 text-slate-900 hover:border-blue-500/50 hover:bg-blue-500/[0.06] dark:border-white/[0.09] dark:bg-well-dark dark:text-white dark:hover:border-blue-400/50 dark:hover:bg-blue-500/[0.1]'
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <div
-                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                            index === 0
-                              ? 'bg-white/20 text-white'
-                              : 'bg-white text-blue-600 shadow-sm dark:bg-[#1A1D24] dark:text-blue-400'
-                          }`}
-                        >
-                          <Icon className="h-4 w-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-semibold">
-                            {tool.shortAction[locale]}
-                          </div>
+              <div className="space-y-3">
+                {/* Top 4 Primary Quick-Launch Actions */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {matchedTools.slice(0, 4).map((tool, index) => {
+                    const Icon = tool.icon;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={() => onLaunchTool(tool, droppedFiles)}
+                        className={`group flex items-center justify-between gap-3 rounded-2xl border p-3.5 text-left transition-all ${
+                          index === 0
+                            ? 'border-blue-600 bg-blue-600 text-white shadow-md shadow-blue-600/20 hover:bg-blue-700 dark:border-blue-500 dark:bg-blue-500 dark:hover:bg-blue-600'
+                            : 'border-slate-900/[0.09] bg-well-light/70 text-slate-900 hover:border-blue-500/50 hover:bg-blue-500/[0.06] dark:border-white/[0.09] dark:bg-well-dark dark:text-white dark:hover:border-blue-400/50 dark:hover:bg-blue-500/[0.1]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
                           <div
-                            className={`truncate text-[11px] ${
+                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                               index === 0
-                                ? 'text-blue-100'
-                                : 'text-slate-500 dark:text-slate-400'
+                                ? 'bg-white/20 text-white'
+                                : 'bg-white text-blue-600 shadow-sm dark:bg-[#1A1D24] dark:text-blue-400'
                             }`}
                           >
-                            {tool.name[locale]}
+                            <Icon className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-semibold">
+                              {tool.shortAction[locale]}
+                            </div>
+                            <div
+                              className={`truncate text-[11px] ${
+                                index === 0
+                                  ? 'text-blue-100'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {tool.name[locale]}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <ArrowRight
-                        className={`h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5 ${
-                          index === 0 ? 'text-white' : 'text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400'
-                        }`}
-                      />
-                    </button>
-                  );
-                })}
+                        <ArrowRight
+                          className={`h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5 ${
+                            index === 0 ? 'text-white' : 'text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400'
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* All Remaining Compatible Tools (Zero Hidden Tools!) */}
+                {matchedTools.length > 4 && (
+                  <div className="border-t border-slate-900/[0.06] pt-3 dark:border-white/[0.06]">
+                    <p className="mb-2 text-left text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {locale === 'zh'
+                        ? `更多可用工具（共 ${matchedTools.length - 4} 个，点选即带入文件，或直接点击下方任意卡片）`
+                        : `More compatible tools (${matchedTools.length - 4}) — click any to open with this file`}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {matchedTools.slice(4).map((tool) => {
+                        const Icon = tool.icon;
+                        return (
+                          <button
+                            key={tool.id}
+                            type="button"
+                            onClick={() => onLaunchTool(tool, droppedFiles)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light/80 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-blue-500/45 hover:bg-blue-500/[0.07] hover:text-blue-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-200 dark:hover:border-blue-400/45 dark:hover:text-blue-300"
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                            <span>{tool.shortAction[locale]}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

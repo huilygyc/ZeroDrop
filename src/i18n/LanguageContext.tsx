@@ -20,8 +20,13 @@ function getInitialLocale(): Locale {
   } catch {
     // ignore
   }
-  // Default to English for global GitHub audience as specified
-  return 'en';
+  // Auto-detect Chinese device/browser language; default to English for global audience
+  const navLang = (
+    navigator.language ||
+    (Array.isArray(navigator.languages) ? navigator.languages[0] : '') ||
+    ''
+  ).toLowerCase();
+  return navLang.startsWith('zh') ? 'zh' : 'en';
 }
 
 export function LanguageProvider({ children }: { children: React.ReactNode }) {

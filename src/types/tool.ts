@@ -4,10 +4,12 @@ import type { LucideIcon } from 'lucide-react';
 export type ToolCategory = 'image' | 'video' | 'pdf' | 'dev';
 
 export interface ToolComponentProps {
-  /** Files handed off seamlessly from the homepage Smart Universal Dropzone or clipboard paste */
+  /** Files handed off seamlessly from the homepage Smart Universal Dropzone, clipboard, or another tool */
   initialFiles?: File[];
   /** Callback to clear handed-off files once consumed */
   onConsumeInitialFiles?: () => void;
+  /** Seamlessly hand off generated output files directly into another tool */
+  onHandoffToTool?: (toolId: string, files: File[]) => void;
 }
 
 export interface LocalizedText {
