@@ -43,13 +43,25 @@ public class MainActivity extends BridgeActivity {
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                 );
                 Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime());
+                int bottomInset = imeVisible ? Math.max(bars.bottom, ime.bottom) : bars.bottom;
                 view.setPadding(
                     bars.left,
                     bars.top,
                     bars.right,
-                    Math.max(bars.bottom, ime.bottom)
+                    bottomInset
                 );
-                return WindowInsetsCompat.CONSUMED;
+                // Zero out already-applied insets instead of returning CONSUMED so:
+                // 1) WebView >= 139 does not double-shrink its visual viewport for IME, and
+                // 2) Inset recalculation still fires reliably when keyboard opens/closes.
+                return new WindowInsetsCompat.Builder(windowInsets)
+                    .setInsets(
+                        WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout(),
+                        Insets.NONE
+                    )
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                    .setVisible(WindowInsetsCompat.Type.ime(), false)
+                    .build();
             });
             ViewCompat.requestApplyInsets(content);
         }

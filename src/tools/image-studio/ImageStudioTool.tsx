@@ -31,6 +31,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type StudioTab = 'convert' | 'crop' | 'stitch' | 'watermark';
@@ -1009,6 +1010,22 @@ export default function ImageStudioTool({
                       : `Convert & Download`}
                 </span>
               </button>
+              <MobileSaveToVaultButton
+                sourceToolId="image-studio"
+                disabled={busy}
+                labelZh={items.length > 1 ? `转换并保存本地 (${items.length})` : '转换并保存本地'}
+                labelEn={items.length > 1 ? `Save All Local (${items.length})` : 'Save Local'}
+                className="w-full"
+                getFiles={async () => {
+                  const ext = getExtFromMime(targetFmt);
+                  const out: Array<{ blob: Blob; filename: string }> = [];
+                  for (let i = 0; i < items.length; i++) {
+                    const blob = await convertOne(items[i]);
+                    if (blob) out.push({ blob, filename: `${getBaseName(items[i].file.name)}.${ext}` });
+                  }
+                  return out;
+                }}
+              />
             </div>
           </div>
         )
@@ -1119,6 +1136,14 @@ export default function ImageStudioTool({
                   <Download className="h-4 w-4" />
                   <span>{locale === 'zh' ? '导出裁剪高清 PNG' : 'Export Cropped PNG'}</span>
                 </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="image-studio"
+                  className="w-full"
+                  getFiles={async () => {
+                    const blob = await exportCroppedBlob();
+                    return blob ? [{ blob, filename: `${getBaseName(singleFile.name)}-cropped.png` }] : [];
+                  }}
+                />
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -1359,6 +1384,19 @@ export default function ImageStudioTool({
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                     <span>{locale === 'zh' ? '导出高清长图 (.png)' : 'Export Stitched PNG'}</span>
                   </button>
+                  <MobileSaveToVaultButton
+                    sourceToolId="image-studio"
+                    disabled={busy}
+                    className="w-full"
+                    getFiles={async () => {
+                      const full = await buildStitchedCanvas(2400);
+                      if (!full) return [];
+                      const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
+                      full.width = 0;
+                      full.height = 0;
+                      return blob ? [{ blob, filename: `ZeroDrop-LongStitch-${items.length}imgs.png` }] : [];
+                    }}
+                  />
 
                   <NextToolHandoff
                     targetToolIds={['privacy-blur', 'image-compressor', 'images-to-pdf']}
@@ -1424,6 +1462,44 @@ export default function ImageStudioTool({
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
                   <span>{locale === 'zh' ? '一键切图并打包下载 (.zip)' : 'Slice & Download ZIP'}</span>
                 </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="image-studio"
+                  disabled={busy}
+                  labelZh="切图并保存本地"
+                  labelEn="Slice & Save Local"
+                  className="w-full"
+                  getFiles={async () => {
+                    if (!singleImg || !singleFile) return [];
+                    const { cols, rows } = getGridDims(gridPreset);
+                    const iw = singleImg.naturalWidth || singleImg.width;
+                    const ih = singleImg.naturalHeight || singleImg.height;
+                    const tileW = Math.floor(iw / cols);
+                    const tileH = Math.floor(ih / rows);
+                    const out: Array<{ blob: Blob; filename: string }> = [];
+                    let idx = 1;
+                    for (let r = 0; r < rows; r++) {
+                      for (let c = 0; c < cols; c++) {
+                        const tc = document.createElement('canvas');
+                        tc.width = tileW;
+                        tc.height = tileH;
+                        const tCtx = tc.getContext('2d', { willReadFrequently: true });
+                        if (tCtx) {
+                          tCtx.drawImage(singleImg, c * tileW, r * tileH, tileW, tileH, 0, 0, tileW, tileH);
+                        }
+                        const blob = await new Promise<Blob | null>((res) => tc.toBlob((b) => res(b), 'image/png'));
+                        tc.width = 0;
+                        tc.height = 0;
+                        if (blob) {
+                          out.push({
+                            blob,
+                            filename: `${getBaseName(singleFile.name)}-grid-${String(idx++).padStart(2, '0')}.png`,
+                          });
+                        }
+                      }
+                    }
+                    return out;
+                  }}
+                />
                 <button
                   type="button"
                   onClick={() => {
@@ -1576,6 +1652,14 @@ export default function ImageStudioTool({
                   <Download className="h-4 w-4" />
                   <span>{locale === 'zh' ? '导出防盗水印图 (.png)' : 'Export Watermarked PNG'}</span>
                 </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="image-studio"
+                  className="w-full"
+                  getFiles={async () => {
+                    const blob = await exportWatermarkedBlob();
+                    return blob ? [{ blob, filename: `${getBaseName(singleFile.name)}-watermarked.png` }] : [];
+                  }}
+                />
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"

@@ -18,6 +18,7 @@ import { downloadBlob, getFileExtension } from '../../lib/format';
 import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
 import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type LayoutMode = 'a4-2v' | 'a4-2h' | 'a4-4';
@@ -599,6 +600,15 @@ export default function InvoiceLayoutTool({
                       : `Export Print-Ready PDF (${sheets.length}p)`}
                   </span>
                 </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="invoice-layout"
+                  disabled={exporting}
+                  className="w-full"
+                  getFiles={async () => {
+                    const pdf = await buildImposedPdfFile();
+                    return [{ blob: pdf, filename: pdf.name }];
+                  }}
+                />
 
                 <NextToolHandoff
                   targetToolIds={['pdf-watermark', 'pdf-sign-protect', 'pdf-compressor']}

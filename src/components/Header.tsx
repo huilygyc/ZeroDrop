@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   FolderDown,
+  FolderOpen,
   Github,
   Globe,
   Moon,
@@ -16,10 +17,14 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../i18n/LanguageContext';
+import { useIsMobilePlatform } from '../lib/mobilePlatform';
 
 interface HeaderProps {
   onGoHome: () => void;
   onOpenCommandPalette: () => void;
+  onOpenMobileVault?: () => void;
+  mobileVaultCount?: number;
+  mobileVaultActive?: boolean;
 }
 
 function compareSemver(remoteTag: string, currentVer: string): boolean {
@@ -37,9 +42,16 @@ function compareSemver(remoteTag: string, currentVer: string): boolean {
   return false;
 }
 
-export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
+export function Header({
+  onGoHome,
+  onOpenCommandPalette,
+  onOpenMobileVault,
+  mobileVaultCount = 0,
+  mobileVaultActive = false,
+}: HeaderProps) {
   const { theme, toggleTheme } = useTheme();
   const { t, locale, toggleLocale } = useLanguage();
+  const isMobile = useIsMobilePlatform();
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -134,13 +146,13 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
       style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
       className="sticky top-0 z-40 w-full border-b border-slate-900/[0.07] bg-canvas-light/85 backdrop-blur-xl dark:border-white/[0.07] dark:bg-canvas-dark/85"
     >
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2.5 px-3.5 sm:gap-3 sm:px-6">
+      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
         {/* Left: Brand */}
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={onGoHome}
-            className="group flex items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition-opacity hover:opacity-90"
+            className="group flex items-center gap-2 rounded-xl py-1 pr-1 text-left transition-opacity hover:opacity-90 sm:gap-2.5 sm:pr-2"
           >
             <BrandLogo className="h-7 w-7 shrink-0 transition-transform duration-200 group-hover:scale-105" />
             <span className="font-display text-[15px] font-bold tracking-tight text-slate-950 dark:text-white">
@@ -178,6 +190,24 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
 
         {/* Right: Privacy Status Pill + Controls */}
         <div className="flex items-center gap-1.5 sm:gap-2">
+          {isMobile && onOpenMobileVault && (
+            <button
+              type="button"
+              onClick={onOpenMobileVault}
+              aria-label={locale === 'zh' ? '本地文件库' : 'Local File Vault'}
+              className={`relative flex h-8 items-center justify-center gap-1 rounded-lg border px-2 text-xs font-semibold transition-colors ${
+                mobileVaultActive
+                  ? 'border-indigo-500 bg-indigo-600 text-white'
+                  : 'border-indigo-500/25 bg-indigo-500/[0.08] text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-500/15 dark:text-indigo-200'
+              }`}
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              {mobileVaultCount > 0 && (
+                <span className="font-mono text-[10px] font-bold">{mobileVaultCount}</span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenCommandPalette}
@@ -187,8 +217,8 @@ export function Header({ onGoHome, onOpenCommandPalette }: HeaderProps) {
             <Search className="h-4 w-4" />
           </button>
 
-          {/* Permanent Live Privacy / Offline Status Badge */}
-          <div ref={popoverRef} className="relative">
+          {/* Permanent Live Privacy / Offline Status Badge (hidden on narrow mobile when online to prevent header crowding) */}
+          <div ref={popoverRef} className={`relative ${isOnline ? 'hidden sm:block' : 'block'}`}>
             <button
               type="button"
               onClick={() => setShowPrivacyPopover((v) => !v)}

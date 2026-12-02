@@ -22,6 +22,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type DrawMode = 'rect' | 'brush';
@@ -1271,6 +1272,16 @@ export default function PrivacyBlurTool({
               )}
               <span>{t.common.exportPng}</span>
             </button>
+            <MobileSaveToVaultButton
+              sourceToolId="privacy-blur"
+              disabled={exporting}
+              className="w-full"
+              getFiles={async () => {
+                const blob = await exportBlob();
+                if (!blob || !loaded) return [];
+                return [{ blob, filename: `${getBaseName(loaded.file.name)}-redacted.png` }];
+              }}
+            />
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"

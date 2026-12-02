@@ -14,6 +14,12 @@ const config: CapacitorConfig = {
     backgroundColor: '#0B0C0F',
     webContentsDebuggingEnabled: false,
   },
+  plugins: {
+    SystemBars: {
+      // MainActivity owns unified edge-to-edge + IME padding so DecorView and content never double-pad the keyboard
+      insetsHandling: 'disable',
+    },
+  },
 };
 
 export default config;

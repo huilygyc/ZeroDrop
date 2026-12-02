@@ -28,6 +28,7 @@ import {
   getFileExtension,
 } from '../../lib/format';
 import { isNativeFFmpegAvailable, runFFmpegTask } from '../../lib/ffmpeg';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
@@ -992,14 +993,21 @@ export default function VideoToolkitTool({
                 {resultName} · {formatBytes(resultBlob.size)}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => downloadBlob(resultBlob, resultName)}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
-            >
-              <Download className="h-4 w-4" />
-              <span>{locale === 'zh' ? '保存视频到本地' : 'Download Video'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => downloadBlob(resultBlob, resultName)}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
+              >
+                <Download className="h-4 w-4" />
+                <span>{locale === 'zh' ? '导出视频' : 'Download Video'}</span>
+              </button>
+              <MobileSaveToVaultButton
+                sourceToolId="video-toolkit"
+                blob={resultBlob}
+                filename={resultName}
+              />
+            </div>
           </div>
 
           <video src={resultUrl} controls className="mx-auto max-h-[340px] w-full rounded-xl bg-black" />

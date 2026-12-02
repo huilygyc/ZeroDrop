@@ -1,14 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
 import {
   Archive,
-  ArrowLeft,
+  ArrowDown,
+  ArrowUp,
   Camera,
   Check,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Contrast,
   Copy,
   Crop,
@@ -16,16 +18,21 @@ import {
   Edit3,
   FileDown,
   Flashlight,
-  FolderOpen,
-  HardDrive,
+  Grid2x2,
+  GripVertical,
   Layers,
+  LayoutGrid,
   Loader2,
   Maximize2,
   Plus,
+  RefreshCw,
   RotateCw,
+  Rows2,
   ScanLine,
   ScanText,
+  Scissors,
   Sparkles,
+  SwitchCamera,
   Trash2,
   Upload,
   X,
@@ -39,24 +46,20 @@ import {
   detectDocumentCorners,
   detectDocumentCornersDetailed,
   FULL_FRAME_CORNERS,
+  refineQuadOnImageData,
   rotateCanvas90,
   rotateCorners90CW,
   warpPerspectiveDocument,
   type QuadCorners,
   type ScanFilterId,
 } from '../../lib/documentScanner';
-import {
-  deleteVaultDocument,
-  listVaultDocuments,
-  saveVaultDocument,
-  type VaultDocument,
-  type VaultPageRecord,
-} from '../../lib/docVault';
 import { registerBackHandler } from '../../lib/backHandler';
 import { runPaddleOcrOnCanvas } from '../../lib/ocr';
 import { downloadBlob } from '../../lib/format';
 import { ProgressBar } from '../../components/ProgressBar';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
+import { useIsMobilePlatform } from '../../lib/mobilePlatform';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 interface ScannedPage {
@@ -64,14 +67,280 @@ interface ScannedPage {
   name: string;
   rawCanvas: HTMLCanvasElement;
   corners: QuadCorners;
-  flatCanvas: HTMLCanvasElement;
   filter: ScanFilterId;
   strength: number;
   enhancedCanvas: HTMLCanvasElement;
   previewUrl: string;
 }
 
+function ScanPagePreview({ page, locale }: { page: ScannedPage; locale: string }) {
+  const [zoomed, setZoomed] = useState(false);
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const canvas = page.enhancedCanvas;
+    const host = surface.current;
+    if (!host) return;
+    canvas.style.width = zoomed ? `${canvas.width / (window.devicePixelRatio || 1)}px` : '100%';
+    canvas.className = zoomed ? 'block max-w-none' : 'block max-h-[70vh] object-contain';
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', page.name);
+    host.appendChild(canvas);
+    return () => { canvas.remove(); };
+  }, [page.enhancedCanvas, page.name, zoomed]);
+  return (
+    <div>
+      <div ref={surface} className={zoomed ? 'max-h-[70vh] overflow-auto rounded-lg bg-white' : 'rounded-lg bg-white'} />
+      <button type="button" aria-pressed={zoomed} onClick={() => setZoomed(v => !v)}
+        className="mt-2 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-blue-600 dark:text-blue-300">
+        <Maximize2 className="h-3.5 w-3.5" />
+        {zoomed ? (locale === 'zh' ? '适合页面' : 'Fit page') : (locale === 'zh' ? '查看原始像素' : 'Actual pixels')}
+      </button>
+    </div>
+  );
+}
+
 type CameraStatus = 'searching' | 'tracking' | 'locking' | 'wait-turn';
+type StitchLayout = 'vertical' | 'horizontal' | 'grid-2' | 'a4-2v' | 'a4-2h' | 'a4-4';
+type StitchGapStyle = 'gray' | 'dashed' | 'white';
+
+interface StitchRenderOptions {
+  layout: StitchLayout;
+  gapPx: number;
+  outerMargin: number;
+  gapStyle: StitchGapStyle;
+  showPageNumbers: boolean;
+}
+
+function renderStitchedScanCanvas(
+  sourcePages: ScannedPage[],
+  opts: StitchRenderOptions
+): HTMLCanvasElement {
+  const out = document.createElement('canvas');
+  if (sourcePages.length === 0) {
+    out.width = 1;
+    out.height = 1;
+    return out;
+  }
+
+  const { layout, gapPx, outerMargin, gapStyle, showPageNumbers } = opts;
+  const gap = Math.max(0, Math.round(gapPx));
+  const pad = Math.max(0, Math.round(outerMargin));
+  const labelH = showPageNumbers ? 44 : 0;
+  const bgFill = gapStyle === 'gray' ? '#ECEFF3' : '#FFFFFF';
+
+  const ctxSetup = (w: number, h: number) => {
+    out.width = Math.max(1, Math.round(w));
+    out.height = Math.max(1, Math.round(h));
+    const c = out.getContext('2d', { willReadFrequently: true });
+    if (c) {
+      c.fillStyle = bgFill;
+      c.fillRect(0, 0, out.width, out.height);
+      c.imageSmoothingEnabled = true;
+      c.imageSmoothingQuality = 'high';
+    }
+    return c;
+  };
+
+  const drawPageCard = (
+    ctx: CanvasRenderingContext2D,
+    src: HTMLCanvasElement,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    pageNum: number
+  ) => {
+    ctx.save();
+    if (gapStyle === 'gray') {
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.11)';
+      ctx.shadowBlur = 14;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 4;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y, w, h);
+      ctx.shadowColor = 'transparent';
+    }
+    ctx.drawImage(src, x, y, w, h);
+    if (gapStyle === 'gray') {
+      ctx.strokeStyle = '#D5DCE4';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x + 0.75, y + 0.75, w - 1.5, h - 1.5);
+    }
+    if (showPageNumbers) {
+      ctx.fillStyle = '#475569';
+      ctx.font = '600 22px system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(pageNum).padStart(2, '0'), x + w * 0.5, y + h + labelH * 0.52);
+    }
+    ctx.restore();
+  };
+
+  const drawDashedLine = (
+    ctx: CanvasRenderingContext2D,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number
+  ) => {
+    if (gapStyle !== 'dashed' || gap < 6) return;
+    ctx.save();
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([10, 8]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  if (layout === 'vertical') {
+    const targetW = Math.min(1400, Math.max(600, ...sourcePages.map((p) => p.enhancedCanvas.width)));
+    const heights = sourcePages.map((p) =>
+      Math.max(1, Math.round((p.enhancedCanvas.height / Math.max(1, p.enhancedCanvas.width)) * targetW))
+    );
+    const totalH =
+      pad * 2 +
+      heights.reduce((a, b) => a + b + labelH, 0) +
+      gap * Math.max(0, sourcePages.length - 1);
+    const ctx = ctxSetup(targetW + pad * 2, totalH);
+    if (!ctx) return out;
+
+    let curY = pad;
+    sourcePages.forEach((p, idx) => {
+      drawPageCard(ctx, p.enhancedCanvas, pad, curY, targetW, heights[idx], idx + 1);
+      if (idx < sourcePages.length - 1) {
+        const lineY = curY + heights[idx] + labelH + gap * 0.5;
+        drawDashedLine(ctx, pad, lineY, pad + targetW, lineY);
+      }
+      curY += heights[idx] + labelH + gap;
+    });
+    return out;
+  }
+
+  if (layout === 'horizontal') {
+    const targetH = Math.min(1200, Math.max(500, ...sourcePages.map((p) => p.enhancedCanvas.height)));
+    const widths = sourcePages.map((p) =>
+      Math.max(1, Math.round((p.enhancedCanvas.width / Math.max(1, p.enhancedCanvas.height)) * targetH))
+    );
+    const totalW =
+      pad * 2 + widths.reduce((a, b) => a + b, 0) + gap * Math.max(0, sourcePages.length - 1);
+    const ctx = ctxSetup(totalW, targetH + pad * 2 + labelH);
+    if (!ctx) return out;
+
+    let curX = pad;
+    sourcePages.forEach((p, idx) => {
+      drawPageCard(ctx, p.enhancedCanvas, curX, pad, widths[idx], targetH, idx + 1);
+      if (idx < sourcePages.length - 1) {
+        const lineX = curX + widths[idx] + gap * 0.5;
+        drawDashedLine(ctx, lineX, pad, lineX, pad + targetH);
+      }
+      curX += widths[idx] + gap;
+    });
+    return out;
+  }
+
+  if (layout === 'grid-2') {
+    const cols = 2;
+    const rows = Math.ceil(sourcePages.length / cols);
+    const cellW = 640;
+    const rowHeights: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      let maxH = 420;
+      for (let c = 0; c < cols; c++) {
+        const p = sourcePages[r * cols + c];
+        if (!p) continue;
+        const h = Math.round((p.enhancedCanvas.height / Math.max(1, p.enhancedCanvas.width)) * cellW);
+        if (h > maxH) maxH = Math.min(1080, h);
+      }
+      rowHeights.push(maxH);
+    }
+    const totalW = pad * 2 + cols * cellW + gap * (cols - 1);
+    const totalH =
+      pad * 2 +
+      rowHeights.reduce((a, b) => a + b + labelH, 0) +
+      gap * Math.max(0, rows - 1);
+    const ctx = ctxSetup(totalW, totalH);
+    if (!ctx) return out;
+
+    let curY = pad;
+    for (let r = 0; r < rows; r++) {
+      const rh = rowHeights[r];
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const p = sourcePages[idx];
+        if (!p) continue;
+        const cellX = pad + c * (cellW + gap);
+        const src = p.enhancedCanvas;
+        const sc = Math.min(cellW / Math.max(1, src.width), rh / Math.max(1, src.height));
+        const dw = Math.round(src.width * sc);
+        const dh = Math.round(src.height * sc);
+        drawPageCard(ctx, src, cellX + Math.round((cellW - dw) * 0.5), curY + Math.round((rh - dh) * 0.5), dw, dh, idx + 1);
+      }
+      if (r < rows - 1) {
+        const lineY = curY + rh + labelH + gap * 0.5;
+        drawDashedLine(ctx, pad, lineY, totalW - pad, lineY);
+      }
+      curY += rh + labelH + gap;
+    }
+    if (sourcePages.length > 1) {
+      const lineX = pad + cellW + gap * 0.5;
+      drawDashedLine(ctx, lineX, pad, lineX, totalH - pad);
+    }
+    return out;
+  }
+
+  // Standard print-ready A4 sheet imposition (2-up vertical, 2-up horizontal, or 4-up 2x2)
+  const isLand = layout === 'a4-2h';
+  const a4W = isLand ? 1754 : 1240;
+  const a4H = isLand ? 1240 : 1754;
+  const cols = layout === 'a4-2v' ? 1 : 2;
+  const rows = layout === 'a4-2h' ? 1 : 2;
+  const outerPad = Math.max(16, pad);
+  const innerGap = Math.max(0, gap);
+  const cellW = (a4W - outerPad * 2 - innerGap * (cols - 1)) / cols;
+  const cellH = (a4H - outerPad * 2 - innerGap * (rows - 1) - labelH * rows) / rows;
+  const ctx = ctxSetup(a4W, a4H);
+  if (!ctx) return out;
+
+  const slice = sourcePages.slice(0, cols * rows);
+  slice.forEach((p, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const cellX = outerPad + col * (cellW + innerGap);
+    const cellY = outerPad + row * (cellH + labelH + innerGap);
+    const src = p.enhancedCanvas;
+    const scale = Math.min(cellW / Math.max(1, src.width), cellH / Math.max(1, src.height));
+    const dw = Math.round(src.width * scale);
+    const dh = Math.round(src.height * scale);
+    drawPageCard(
+      ctx,
+      src,
+      cellX + Math.round((cellW - dw) * 0.5),
+      cellY + Math.round((cellH - dh) * 0.5),
+      dw,
+      dh,
+      idx + 1
+    );
+  });
+  if (rows > 1) {
+    const lineY = outerPad + cellH + labelH + innerGap * 0.5;
+    drawDashedLine(ctx, outerPad, lineY, a4W - outerPad, lineY);
+  }
+  if (cols > 1) {
+    const lineX = outerPad + cellW + innerGap * 0.5;
+    drawDashedLine(ctx, lineX, outerPad, lineX, a4H - outerPad);
+  }
+
+  return out;
+}
+
+interface ExtendedTrackCapabilities extends MediaTrackCapabilities {
+  torch?: boolean;
+  zoom?: { min: number; max: number; step: number };
+  focusMode?: string[];
+}
 
 const FILTER_LIST: Array<{ id: ScanFilterId; en: string; zh: string; badge?: string }> = [
   { id: 'magic', en: 'Magic Color', zh: '增亮锐化' },
@@ -82,7 +351,7 @@ const FILTER_LIST: Array<{ id: ScanFilterId; en: string; zh: string; badge?: str
   { id: 'original', en: 'Original', zh: '原图矫正' },
 ];
 
-async function blobOrFileToCanvas(source: Blob, maxDim = 2200): Promise<HTMLCanvasElement> {
+async function blobOrFileToCanvas(source: Blob, maxDim = 3200): Promise<HTMLCanvasElement> {
   if (typeof createImageBitmap === 'function') {
     try {
       const bitmap = await createImageBitmap(source);
@@ -95,6 +364,8 @@ async function blobOrFileToCanvas(source: Blob, maxDim = 2200): Promise<HTMLCanv
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         }
         return canvas;
@@ -121,6 +392,8 @@ async function blobOrFileToCanvas(source: Blob, maxDim = 2200): Promise<HTMLCanv
         if (ctx) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         }
         resolve(canvas);
@@ -136,7 +409,7 @@ async function blobOrFileToCanvas(source: Blob, maxDim = 2200): Promise<HTMLCanv
   });
 }
 
-function canvasToJpegBlob(canvas: HTMLCanvasElement, quality = 0.88): Promise<Blob> {
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality = 0.94): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (b) => (b ? resolve(b) : reject(new Error('Canvas encode failed'))),
@@ -146,14 +419,27 @@ function canvasToJpegBlob(canvas: HTMLCanvasElement, quality = 0.88): Promise<Bl
   });
 }
 
-function canvasToJpegUrl(canvas: HTMLCanvasElement, quality = 0.88): string {
-  return canvas.toDataURL('image/jpeg', quality);
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error('Canvas encode failed'))),
+      'image/png'
+    );
+  });
 }
 
-function formatDocDate(ts: number): string {
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function scanThumbnail(canvas: HTMLCanvasElement): string {
+  const preview = document.createElement('canvas');
+  const scale = Math.min(1, 900 / Math.max(canvas.width, canvas.height));
+  preview.width = Math.max(1, Math.round(canvas.width * scale));
+  preview.height = Math.max(1, Math.round(canvas.height * scale));
+  const ctx = preview.getContext('2d');
+  if (!ctx) return '';
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(canvas, 0, 0, preview.width, preview.height);
+  const url = preview.toDataURL('image/png');
+  preview.width = preview.height = 0;
+  return url;
 }
 
 function defaultDocTitle(locale: 'en' | 'zh'): string {
@@ -237,43 +523,71 @@ export default function DocScannerTool({
   onHandoffToTool,
 }: ToolComponentProps) {
   const { locale, t } = useLanguage();
-
-  // Persistent local Document Vault state
-  const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>([]);
-  const [vaultThumbMap, setVaultThumbMap] = useState<Record<string, string>>({});
-  const [loadingVault, setLoadingVault] = useState(true);
+  const isMobile = useIsMobilePlatform();
 
   // Active document session
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [activeDocTitle, setActiveDocTitle] = useState('');
+  const [activeDocTitle, setActiveDocTitle] = useState(() => defaultDocTitle(locale));
   const [editingTitle, setEditingTitle] = useState(false);
-  const [activeCreatedAt, setActiveCreatedAt] = useState<number>(Date.now());
-  const [savedNotes, setSavedNotes] = useState<Record<string, string>>({});
-  const [vaultSaveStatus, setVaultSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
-  const [openingDoc, setOpeningDoc] = useState(false);
 
   // Active pages in current document
   const [pages, setPages] = useState<ScannedPage[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [mode, setMode] = useState<'view' | 'crop'>('view');
+  const [mode, setMode] = useState<'view' | 'crop' | 'stitch'>('view');
   const [preferredPreset, setPreferredPreset] = useState<ScanFilterId>('magic');
+
+  // CamScanner-style Multi-Page Gap Stitch & Touch Drag-to-Reorder state
+  const [stitchLayout, setStitchLayout] = useState<StitchLayout>('vertical');
+  const [stitchGap, setStitchGap] = useState<number>(32);
+  const [stitchOuterMargin, setStitchOuterMargin] = useState<number>(20);
+  const [stitchGapStyle, setStitchGapStyle] = useState<StitchGapStyle>('gray');
+  const [stitchShowPageNumbers, setStitchShowPageNumbers] = useState<boolean>(false);
+  const [stitchPreviewTab, setStitchPreviewTab] = useState<'board' | 'final'>('board');
+  const [stitchExcludedIds, setStitchExcludedIds] = useState<Set<string>>(new Set());
+  const [stitchPreviewUrl, setStitchPreviewUrl] = useState<string | null>(null);
+  // Original separate pages backed up when merged into 1 combined page (enables 1-tap Split back to separate images!)
+  const [preMergePages, setPreMergePages] = useState<ScannedPage[] | null>(null);
+  const mergedPageIdRef = useRef<string | null>(null);
+  const [focusReticle, setFocusReticle] = useState<{ x: number; y: number } | null>(null);
+
+  // Unified touch & mouse drag-to-reorder state (works smoothly on Android WebView touchscreens + desktop!)
+  const [draggingPageId, setDraggingPageId] = useState<string | null>(null);
+  const [dragPointer, setDragPointer] = useState<{ x: number; y: number } | null>(null);
+  const [pagesGridView, setPagesGridView] = useState<boolean>(false);
+  const [capturingStill, setCapturingStill] = useState<boolean>(false);
+  const [launcherDragOver, setLauncherDragOver] = useState<boolean>(false);
+  const dragSessionRef = useRef<{
+    pageId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+    longPressTimer: number | null;
+  } | null>(null);
+  const stitchCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastSwapAtRef = useRef<number>(0);
 
   // 4-corner manual crop state
   const [draftCorners, setDraftCorners] = useState<QuadCorners>(FULL_FRAME_CORNERS);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
 
-  // CamScanner-style Live Auto-Capture Camera state
+  // CamScanner-style Wide-FOV Live Camera state (default: manual shutter + single page; user toggles batch/auto on demand!)
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [autoCapture, setAutoCapture] = useState(true);
-  const [batchMode, setBatchMode] = useState(true);
+  const [autoCapture, setAutoCapture] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
   const [cameraStatus, setCameraStatus] = useState<CameraStatus>('searching');
-  const [lockProgress, setLockProgress] = useState(0); // 0..100
+  const [lockProgress, setLockProgress] = useState(0);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [sessionShots, setSessionShots] = useState(0);
   const [lastShotThumb, setLastShotThumb] = useState<string | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+
+  // Hardware wide-angle zoom & multi-lens rear camera controls
+  const [zoomRange, setZoomRange] = useState<{ min: number; max: number } | null>(null);
+  const [currentZoom, setCurrentZoom] = useState<number>(1);
+  const [rearCameras, setRearCameras] = useState<MediaDeviceInfo[]>([]);
+  const [activeRearIndex, setActiveRearIndex] = useState(0);
 
   // Export & OCR states
   const [exportingPdf, setExportingPdf] = useState(false);
@@ -282,6 +596,7 @@ export default function DocScannerTool({
   const [ocrProgress, setOcrProgress] = useState(0);
   const [ocrText, setOcrText] = useState<string | null>(null);
   const [copiedOcr, setCopiedOcr] = useState(false);
+  const [savedNotes, setSavedNotes] = useState<Record<string, string>>({});
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const albumInputRef = useRef<HTMLInputElement>(null);
@@ -290,10 +605,8 @@ export default function DocScannerTool({
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const thumbUrlsRef = useRef<string[]>([]);
-  const saveTimerRef = useRef<number | null>(null);
 
-  // Mutable tracking refs for 10fps live auto-capture loop
+  // Mutable tracking refs for live auto-capture loop
   const autoCaptureRef = useRef(autoCapture);
   autoCaptureRef.current = autoCapture;
   const batchModeRef = useRef(batchMode);
@@ -309,34 +622,21 @@ export default function DocScannerTool({
   const capturedThumbRef = useRef<Uint8Array | null>(null);
   const stableStartMsRef = useRef<number | null>(null);
   const waitTurnRef = useRef(false);
+  const capturingLockRef = useRef(false);
   const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const refreshVaultList = useCallback(async () => {
-    const docs = await listVaultDocuments();
-    for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
-    thumbUrlsRef.current = [];
-    const nextThumbs: Record<string, string> = {};
-    for (const doc of docs) {
-      if (doc.pages[0]?.enhancedBlob) {
-        const u = URL.createObjectURL(doc.pages[0].enhancedBlob);
-        nextThumbs[doc.id] = u;
-        thumbUrlsRef.current.push(u);
-      }
-    }
-    setVaultThumbMap(nextThumbs);
-    setVaultDocs(docs);
-    setLoadingVault(false);
-  }, []);
-
-  useEffect(() => {
-    void refreshVaultList();
-  }, [refreshVaultList]);
-
-  const stopLiveCamera = useCallback(() => {
+  const stopCameraTracksOnly = useCallback(() => {
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) track.stop();
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const stopLiveCamera = useCallback(() => {
+    stopCameraTracksOnly();
     if (probeCanvasRef.current) {
       probeCanvasRef.current.width = 0;
       probeCanvasRef.current.height = 0;
@@ -348,89 +648,34 @@ export default function DocScannerTool({
     capturedThumbRef.current = null;
     stableStartMsRef.current = null;
     waitTurnRef.current = false;
+    capturingLockRef.current = false;
     setTorchOn(false);
     setTorchSupported(false);
+    setZoomRange(null);
     setCameraStatus('searching');
     setLockProgress(0);
     setCameraOpen(false);
-  }, []);
+    setCapturingStill(false);
+  }, [stopCameraTracksOnly]);
 
   useUnmountCleanup(() => {
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) track.stop();
-      streamRef.current = null;
-    }
+    stopCameraTracksOnly();
     if (probeCanvasRef.current) {
       probeCanvasRef.current.width = 0;
       probeCanvasRef.current.height = 0;
     }
-    for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
-    thumbUrlsRef.current = [];
   });
 
-  // Auto-persist active document to local IndexedDB Vault
-  const persistCurrentDocument = useCallback(
-    async (
-      docId: string,
-      title: string,
-      createdAt: number,
-      currentPages: ScannedPage[],
-      notes: Record<string, string>
-    ) => {
-      if (currentPages.length === 0) return;
-      setVaultSaveStatus('saving');
-      try {
-        const records: VaultPageRecord[] = await Promise.all(
-          currentPages.map(async (p) => ({
-            id: p.id,
-            name: p.name,
-            rawBlob: await canvasToJpegBlob(p.rawCanvas, 0.9),
-            enhancedBlob: await canvasToJpegBlob(p.enhancedCanvas, 0.9),
-            corners: p.corners,
-            filter: p.filter,
-            strength: p.strength,
-          }))
-        );
-        const ok = await saveVaultDocument({
-          id: docId,
-          title: title.trim() || defaultDocTitle(locale),
-          createdAt,
-          updatedAt: Date.now(),
-          pages: records,
-          ocrNotes: notes,
-        });
-        if (ok) {
-          setVaultSaveStatus('saved');
-          void refreshVaultList();
-        }
-      } catch {
-        setVaultSaveStatus('idle');
-      }
-    },
-    [locale, refreshVaultList]
-  );
-
-  useEffect(() => {
-    if (!activeDocId || pages.length === 0) return;
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      void persistCurrentDocument(activeDocId, activeDocTitle, activeCreatedAt, pages, savedNotes);
-    }, 450);
-    return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    };
-  }, [activeDocId, activeDocTitle, activeCreatedAt, pages, savedNotes, persistCurrentDocument]);
-
-  const ensureActiveDocument = useCallback(() => {
-    if (activeDocId) return activeDocId;
-    const newId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setActiveDocId(newId);
-    setActiveDocTitle(defaultDocTitle(locale));
-    setActiveCreatedAt(Date.now());
-    setSavedNotes({});
-    return newId;
-  }, [activeDocId, locale]);
+  // Only the page being edited needs a cached, unfiltered warp. Other pages
+  // keep their raw capture for recropping and the enhanced canvas for export.
+  const flatCache = useRef<{ raw: HTMLCanvasElement; corners: QuadCorners; flat: HTMLCanvasElement } | null>(null);
+  const getFlat = useCallback((raw: HTMLCanvasElement, corners: QuadCorners) => {
+    const cached = flatCache.current;
+    if (cached?.raw === raw && cached.corners === corners) return cached.flat;
+    const flat = warpPerspectiveDocument(raw, corners);
+    flatCache.current = { raw, corners, flat };
+    return flat;
+  }, []);
 
   const ingestCanvas = useCallback(
     (
@@ -440,20 +685,21 @@ export default function DocScannerTool({
       filterOverride?: ScanFilterId,
       explicitCorners?: QuadCorners
     ): ScannedPage => {
-      ensureActiveDocument();
+      if (pagesLenRef.current === 0) {
+        setActiveDocTitle(defaultDocTitle(locale));
+      }
       const detected = explicitCorners ?? detectDocumentCorners(rawCanvas);
-      const flatCanvas = warpPerspectiveDocument(rawCanvas, detected);
+      const flatCanvas = getFlat(rawCanvas, detected);
       const chosenFilter: ScanFilterId = filterOverride || preferredPresetRef.current;
-      const defaultStrength = chosenFilter === 'bw' || chosenFilter === 'photocopy' ? 65 : 60;
+      const defaultStrength = chosenFilter === 'bw' || chosenFilter === 'photocopy' ? 68 : 65;
       const enhancedCanvas = applyScanFilter(flatCanvas, chosenFilter, defaultStrength);
-      const previewUrl = canvasToJpegUrl(enhancedCanvas);
+      const previewUrl = scanThumbnail(enhancedCanvas);
 
       const newPage: ScannedPage = {
         id: `scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name,
         rawCanvas,
         corners: detected,
-        flatCanvas,
         filter: chosenFilter,
         strength: defaultStrength,
         enhancedCanvas,
@@ -471,7 +717,7 @@ export default function DocScannerTool({
       }
       return newPage;
     },
-    [ensureActiveDocument]
+    [locale, getFlat]
   );
 
   const addFiles = useCallback(
@@ -488,8 +734,7 @@ export default function DocScannerTool({
           rawCanvas,
           f.name,
           !skipCrop && valid.length === 1,
-          filterOverride,
-          skipCrop ? FULL_FRAME_CORNERS : undefined
+          filterOverride
         );
       }
     },
@@ -516,19 +761,20 @@ export default function DocScannerTool({
     return () => window.removeEventListener('paste', onPaste);
   }, [addFiles]);
 
-  const closeActiveDocument = useCallback(() => {
-    setActiveDocId(null);
+  const clearCurrentSession = useCallback(() => {
+    flatCache.current = null;
+    mergedPageIdRef.current = null;
+    setPreMergePages(null);
     setPages([]);
     setSelectedId(null);
     setMode('view');
     setOcrText(null);
+    setSavedNotes({});
     setEditingTitle(false);
-    setVaultSaveStatus('idle');
-    void refreshVaultList();
-  }, [refreshVaultList]);
+  }, []);
 
-  // Register single deterministic hierarchical Android Back-button interceptor:
-  // Live Camera -> Crop Mode -> Document Editor -> Vault Library -> (falls through to App Home!)
+  // Deterministic hierarchical Android Back-button interceptor:
+  // Live Camera -> Crop/Stitch Mode -> Document Workbench (back to launcher) -> App Home!
   useEffect(() => {
     if (!cameraOpen && pages.length === 0) return;
     return registerBackHandler(() => {
@@ -536,57 +782,255 @@ export default function DocScannerTool({
         stopLiveCamera();
         return true;
       }
-      if (mode === 'crop') {
+      if (mode === 'crop' || mode === 'stitch') {
         setMode('view');
         return true;
       }
-      closeActiveDocument();
+      clearCurrentSession();
       return true;
     });
-  }, [cameraOpen, pages.length, mode, stopLiveCamera, closeActiveDocument]);
+  }, [cameraOpen, pages.length, mode, stopLiveCamera, clearCurrentSession]);
 
-  const openVaultDocument = async (doc: VaultDocument) => {
-    setOpeningDoc(true);
-    try {
-      const restored: ScannedPage[] = [];
-      for (const rec of doc.pages) {
-        const rawCanvas = await blobOrFileToCanvas(rec.rawBlob);
-        const flatCanvas = warpPerspectiveDocument(rawCanvas, rec.corners);
-        const enhancedCanvas = await blobOrFileToCanvas(rec.enhancedBlob);
-        restored.push({
-          id: rec.id,
-          name: rec.name,
-          rawCanvas,
-          corners: rec.corners,
-          flatCanvas,
-          filter: rec.filter,
-          strength: rec.strength,
-          enhancedCanvas,
-          previewUrl: canvasToJpegUrl(enhancedCanvas),
-        });
+  const stitchActivePages = useMemo(
+    () => pages.filter((p) => !stitchExcludedIds.has(p.id)),
+    [pages, stitchExcludedIds]
+  );
+
+  const stitchRenderOpts = useMemo<StitchRenderOptions>(
+    () => ({
+      layout: stitchLayout,
+      gapPx: stitchGap,
+      outerMargin: stitchOuterMargin,
+      gapStyle: stitchGapStyle,
+      showPageNumbers: stitchShowPageNumbers,
+    }),
+    [stitchLayout, stitchGap, stitchOuterMargin, stitchGapStyle, stitchShowPageNumbers]
+  );
+
+  const stitchResetKey = `${stitchLayout}-${stitchGap}-${stitchOuterMargin}-${stitchGapStyle}-${stitchShowPageNumbers}-${stitchActivePages.map((p) => p.id).join(',')}`;
+
+  const buildStitchedPdfBlob = useCallback(async (): Promise<Blob> => {
+    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+    const pdfDoc = await PDFDocument.create();
+    const blob = await canvasToPngBlob(c);
+    const img = await pdfDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
+    const isLand = c.width > c.height;
+    const pw = isLand ? 841.89 : 595.28;
+    const ph = isLand ? 595.28 : 841.89;
+    const m = 14;
+    const sc = Math.min((pw - m * 2) / c.width, (ph - m * 2) / c.height);
+    const dw = c.width * sc;
+    const dh = c.height * sc;
+    const p = pdfDoc.addPage([pw, ph]);
+    p.drawImage(img, { x: (pw - dw) / 2, y: (ph - dh) / 2, width: dw, height: dh });
+    c.width = 0;
+    c.height = 0;
+    const bytes = await pdfDoc.save({ useObjectStreams: true });
+    return new Blob([bytes as BlobPart], { type: 'application/pdf' });
+  }, [stitchActivePages, stitchRenderOpts]);
+
+  /**
+   * Merges the active pages into ONE combined page (replacing the current page list instead of appending a 3rd page!),
+   * while keeping the original separate pages safely backed up so the user can tap「拆分还原」anytime!
+   */
+  const handleConfirmMerge = useCallback(() => {
+    if (stitchActivePages.length === 0) return;
+    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+    const mergedPage: ScannedPage = {
+      id: `scan-merged-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+      rawCanvas: c,
+      corners: FULL_FRAME_CORNERS,
+      filter: 'original',
+      strength: 65,
+      enhancedCanvas: c,
+      previewUrl: scanThumbnail(c),
+    };
+    setPreMergePages((prev) => prev ?? pages);
+    mergedPageIdRef.current = mergedPage.id;
+    flatCache.current = null;
+    setPages([mergedPage]);
+    setSelectedId(mergedPage.id);
+    setStitchExcludedIds(new Set());
+    setOcrText(null);
+    setMode('view');
+  }, [stitchActivePages, stitchRenderOpts, activeDocTitle, stitchLayout, pages]);
+
+  /**
+   * Splits a merged page right back into the original separate pages so each image can be edited or saved separately!
+   */
+  const handleSplitMergedPages = useCallback(() => {
+    if (!preMergePages || preMergePages.length === 0) return;
+    const mId = mergedPageIdRef.current;
+    const extraNewPages = mId ? pages.filter((p) => p.id !== mId) : [];
+    const restored = [...preMergePages, ...extraNewPages];
+    mergedPageIdRef.current = null;
+    flatCache.current = null;
+    setPreMergePages(null);
+    setPages(restored);
+    setSelectedId(restored[0]?.id ?? null);
+    setOcrText(null);
+    setMode('view');
+  }, [preMergePages, pages]);
+
+  // Reorder pages cleanly by dragging pageId onto targetId's slot (live swap!)
+  const reorderPagesById = useCallback((dragId: string, targetId: string) => {
+    if (dragId === targetId) return;
+    setPages((prev) => {
+      const fromIdx = prev.findIndex((p) => p.id === dragId);
+      const toIdx = prev.findIndex((p) => p.id === targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const startCardDrag = useCallback(
+    (pageId: string, e: React.PointerEvent, immediate: boolean) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (dragSessionRef.current?.longPressTimer) {
+        window.clearTimeout(dragSessionRef.current.longPressTimer);
       }
-      setActiveDocId(doc.id);
-      setActiveDocTitle(doc.title);
-      setActiveCreatedAt(doc.createdAt);
-      setSavedNotes(doc.ocrNotes || {});
-      setPages(restored);
-      setSelectedId(restored[0]?.id ?? null);
-      setMode('view');
-      setOcrText(restored[0] && doc.ocrNotes?.[restored[0].id] ? doc.ocrNotes[restored[0].id] : null);
-      setVaultSaveStatus('saved');
-    } finally {
-      setOpeningDoc(false);
-    }
-  };
 
-  const handleDeleteVaultDoc = async (id: string) => {
-    await deleteVaultDocument(id);
-    if (activeDocId === id) {
-      closeActiveDocument();
-    } else {
-      void refreshVaultList();
+      if (immediate) {
+        e.preventDefault();
+        e.stopPropagation();
+        dragSessionRef.current = {
+          pageId,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          active: true,
+          longPressTimer: null,
+        };
+        setDraggingPageId(pageId);
+        setDragPointer({ x: e.clientX, y: e.clientY });
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const pointerId = e.pointerId;
+      const timer = window.setTimeout(() => {
+        const s = dragSessionRef.current;
+        if (!s || s.pageId !== pageId || s.pointerId !== pointerId) return;
+        s.active = true;
+        s.longPressTimer = null;
+        setDraggingPageId(pageId);
+        setDragPointer({ x: s.startX, y: s.startY });
+        try {
+          navigator.vibrate?.(25);
+        } catch {
+          // ignore
+        }
+      }, 220);
+
+      dragSessionRef.current = {
+        pageId,
+        pointerId,
+        startX,
+        startY,
+        active: false,
+        longPressTimer: timer,
+      };
+    },
+    []
+  );
+
+  // Global touch + mouse drag tracking:
+  // - Cancels long-press if user swipes to scroll
+  // - Locks native touch scroll ONLY while a drag is actively in progress
+  // - Live-reorders cards smoothly in vertical, horizontal, and 2D grid layouts
+  useEffect(() => {
+    const clearSession = () => {
+      const s = dragSessionRef.current;
+      if (s?.longPressTimer) window.clearTimeout(s.longPressTimer);
+      dragSessionRef.current = null;
+      setDraggingPageId(null);
+      setDragPointer(null);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const s = dragSessionRef.current;
+      if (!s || e.pointerId !== s.pointerId) return;
+
+      if (!s.active) {
+        if (Math.hypot(e.clientX - s.startX, e.clientY - s.startY) > 9) {
+          clearSession();
+        }
+        return;
+      }
+
+      setDragPointer({ x: e.clientX, y: e.clientY });
+
+      const now = performance.now();
+      if (now - lastSwapAtRef.current < 120) return;
+
+      let hitId: string | null = null;
+      for (const [id, el] of stitchCardRefs.current.entries()) {
+        if (id === s.pageId || !el.isConnected) continue;
+        const r = el.getBoundingClientRect();
+        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+          hitId = id;
+          break;
+        }
+      }
+
+      if (hitId) {
+        lastSwapAtRef.current = now;
+        reorderPagesById(s.pageId, hitId);
+        try {
+          navigator.vibrate?.(10);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragSessionRef.current?.active) {
+        e.preventDefault();
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      const s = dragSessionRef.current;
+      if (s && e.pointerId === s.pointerId) {
+        clearSession();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [reorderPagesById]);
+
+  // Live final-export PNG preview when user switches to 'final' preview tab
+  useEffect(() => {
+    if (mode !== 'stitch' || stitchPreviewTab !== 'final' || stitchActivePages.length === 0) {
+      setStitchPreviewUrl(null);
+      return;
     }
-  };
+    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+    const url = c.toDataURL('image/png');
+    c.width = 0;
+    c.height = 0;
+    setStitchPreviewUrl(url);
+  }, [mode, stitchPreviewTab, stitchActivePages, stitchRenderOpts]);
 
   const selectedPage = useMemo(
     () => pages.find((p) => p.id === selectedId) ?? pages[0] ?? null,
@@ -598,49 +1042,200 @@ export default function DocScannerTool({
     setOcrText(savedNotes[selectedPage.id] ?? null);
   }, [selectedPage, savedNotes]);
 
-  // Capture a full-resolution photo directly from the live camera stream into the document!
   const captureFrameFromLiveCamera = useCallback(
-    (lockedCorners?: QuadCorners, isAuto = false) => {
+    async (lockedCorners?: QuadCorners, isAuto = false) => {
+      if (capturingLockRef.current) return;
       const vid = videoRef.current;
-      if (!vid || vid.videoWidth === 0 || vid.videoHeight === 0) return;
+      const stream = streamRef.current;
+      if (!stream || !vid || !vid.videoWidth || !vid.videoHeight) return;
 
-      const c = document.createElement('canvas');
-      c.width = vid.videoWidth;
-      c.height = vid.videoHeight;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(vid, 0, 0, c.width, c.height);
+      capturingLockRef.current = true;
+      setCapturingStill(true);
+      let timer: number | undefined;
+      try {
+        playShutterFeedback();
+        setShutterFlash(true);
+        setTimeout(() => setShutterFlash(false), 180);
 
-      // Trigger shutter flash + haptic + audio click
-      playShutterFeedback();
-      setShutterFlash(true);
-      setTimeout(() => setShutterFlash(false), 180);
+        // Freeze the fallback at the shutter press. The user may move the
+        // phone while the camera processes a still or a device times out.
+        const frame = document.createElement('canvas');
+        const scale = Math.min(1, 3200 / Math.max(vid.videoWidth, vid.videoHeight));
+        frame.width = Math.max(1, Math.round(vid.videoWidth * scale));
+        frame.height = Math.max(1, Math.round(vid.videoHeight * scale));
+        const ctx = frame.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(vid, 0, 0, frame.width, frame.height);
+        const thumb = extractTinyGrayThumb(frame);
+        let fullCanvas = frame;
+        const track = stream.getVideoTracks()[0];
+        const ImageCaptureCtor = (window as unknown as {
+          ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
+        }).ImageCapture;
+        if (track?.readyState === 'live' && ImageCaptureCtor) {
+          try {
+            const photo = await Promise.race([
+              new ImageCaptureCtor(track).takePhoto(),
+              new Promise<never>((_, reject) => {
+                timer = window.setTimeout(() => reject(new Error('Photo timeout')), 3500);
+              }),
+            ]);
+            if (streamRef.current !== stream) return;
+            const still = await blobOrFileToCanvas(photo);
+            if (Math.max(still.width, still.height) >= Math.max(frame.width, frame.height) * 0.9) {
+              fullCanvas = still;
+            } else {
+              still.width = still.height = 0;
+            }
+          } catch {
+            // The frozen preview also supports WebViews without still capture.
+          }
+        }
+        if (streamRef.current !== stream) return;
+        // Still capture can change the field of view or EXIF orientation.
+        // Preview coordinates are valid only for the frozen video fallback.
+        const fallback = fullCanvas === frame ? lockedCorners : undefined;
+        const cornersToUse = detectDocumentCorners(fullCanvas, fallback);
+        if (fullCanvas !== frame) frame.width = frame.height = 0;
+        capturedThumbRef.current = thumb;
+        stableStartMsRef.current = null;
+        setLockProgress(0);
 
-      // Save thumbnail for page-turn motion detection so batch mode never double-shoots the same page
-      capturedThumbRef.current = extractTinyGrayThumb(c);
-      stableStartMsRef.current = null;
-      setLockProgress(0);
+        const useBatch = batchModeRef.current;
+        const page = ingestCanvas(
+          fullCanvas,
+          `scan-${pagesLenRef.current + 1}.jpg`,
+          !useBatch && !isAuto,
+          preferredPresetRef.current,
+          cornersToUse
+        );
+        setLastShotThumb(page.previewUrl);
+        setSessionShots((n) => n + 1);
 
-      // If auto-captured with locked corners OR batch mode, flatten directly into document without interrupting flow!
-      const useBatch = batchModeRef.current;
-      const page = ingestCanvas(
-        c,
-        `scan-${pagesLenRef.current + 1}.jpg`,
-        !useBatch && !isAuto,
-        preferredPresetRef.current,
-        lockedCorners
-      );
-      setLastShotThumb(page.previewUrl);
-      setSessionShots((n) => n + 1);
-
-      if (!useBatch) {
-        stopLiveCamera();
-      } else {
-        waitTurnRef.current = true;
-        setCameraStatus('wait-turn');
+        if (!useBatch) {
+          stopLiveCamera();
+        } else {
+          waitTurnRef.current = true;
+          setCameraStatus('wait-turn');
+        }
+      } finally {
+        window.clearTimeout(timer);
+        if (!streamRef.current || streamRef.current === stream) {
+          capturingLockRef.current = false;
+          setCapturingStill(false);
+        }
       }
     },
     [ingestCanvas, stopLiveCamera]
+  );
+
+  // Start or switch camera stream using TRUE 4:3 full-sensor FOV (eliminates Android 16:9 EIS zoom crop!)
+  const startCameraStream = useCallback(
+    async (explicitDeviceId?: string) => {
+      stopCameraTracksOnly();
+      setCameraError(null);
+      setTorchOn(false);
+
+      const isPortrait = typeof window !== 'undefined' && window.innerHeight >= window.innerWidth;
+      // Native 4:3 full photo sensor at highest crisp 8MP resolution (avoids Android 16:9 EIS zoom crop!)
+      const videoConstraints: MediaTrackConstraints = explicitDeviceId
+        ? {
+            deviceId: { exact: explicitDeviceId },
+            width: { ideal: isPortrait ? 2448 : 3264 },
+            height: { ideal: isPortrait ? 3264 : 2448 },
+            aspectRatio: { ideal: isPortrait ? 3 / 4 : 4 / 3 },
+          }
+        : {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: isPortrait ? 2448 : 3264 },
+            height: { ideal: isPortrait ? 3264 : 2448 },
+            aspectRatio: { ideal: isPortrait ? 3 / 4 : 4 / 3 },
+          };
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false,
+        });
+      } catch {
+        // Safe fallback if a device rejects aspectRatio constraint
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: explicitDeviceId
+            ? { deviceId: { exact: explicitDeviceId } }
+            : { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+      }
+
+      streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+
+      // Inspect hardware capabilities: pull zoom out to WIDEST available FOV + enable continuous AF!
+      if (track && typeof track.getCapabilities === 'function') {
+        const caps = track.getCapabilities() as ExtendedTrackCapabilities;
+        setTorchSupported(Boolean(caps?.torch));
+
+        const advanced: Record<string, unknown>[] = [];
+        if (caps?.focusMode && caps.focusMode.includes('continuous')) {
+          advanced.push({ focusMode: 'continuous' });
+        }
+        if (caps?.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
+          const zMin = caps.zoom.min;
+          const zMax = caps.zoom.max;
+          if (zMax > zMin + 0.05) {
+            setZoomRange({ min: zMin, max: zMax });
+            const nativeZoom = Math.max(zMin, Math.min(1, zMax));
+            setCurrentZoom(nativeZoom);
+            advanced.push({ zoom: nativeZoom });
+          } else {
+            setZoomRange(null);
+          }
+        } else {
+          setZoomRange(null);
+        }
+
+        if (advanced.length > 0) {
+          await track
+            .applyConstraints({ advanced: advanced as MediaTrackConstraintSet[] })
+            .catch(() => {});
+        }
+      }
+
+      // Discover all rear-facing lenses (e.g., Main + 0.6x Ultra-Wide on Android!)
+      if (navigator.mediaDevices?.enumerateDevices) {
+        try {
+          const allDevs = await navigator.mediaDevices.enumerateDevices();
+          const backs = allDevs.filter((d) => {
+            if (d.kind !== 'videoinput') return false;
+            const lbl = (d.label || '').toLowerCase();
+            if (/front|user|selfie|前置/.test(lbl)) return false;
+            return true;
+          });
+          if (backs.length > 1) {
+            setRearCameras(backs);
+            const activeId = track?.getSettings?.().deviceId;
+            const idx = backs.findIndex((b) => b.deviceId === activeId);
+            if (idx >= 0) setActiveRearIndex(idx);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      } else {
+        requestAnimationFrame(() => {
+          if (videoRef.current && streamRef.current === stream) {
+            videoRef.current.srcObject = stream;
+            void videoRef.current.play().catch(() => {});
+          }
+        });
+      }
+    },
+    [stopCameraTracksOnly]
   );
 
   // Open Full-Screen CamScanner Live Camera
@@ -651,6 +1246,7 @@ export default function DocScannerTool({
     setCameraStatus('searching');
     setLockProgress(0);
     waitTurnRef.current = false;
+    capturingLockRef.current = false;
     smoothedCornersRef.current = null;
     lastRawCornersRef.current = null;
     prevThumbRef.current = null;
@@ -659,42 +1255,43 @@ export default function DocScannerTool({
     setCameraOpen(true);
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-
-      const track = stream.getVideoTracks()[0];
-      if (track && typeof track.getCapabilities === 'function') {
-        const caps = track.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
-        setTorchSupported(Boolean(caps?.torch));
-      }
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
-      } else {
-        // If getUserMedia resolved before <video> committed, bind on next animation frame
-        requestAnimationFrame(() => {
-          if (videoRef.current && streamRef.current === stream) {
-            videoRef.current.srcObject = stream;
-            void videoRef.current.play().catch(() => {});
-          }
-        });
-      }
+      await startCameraStream();
     } catch (err) {
       setCameraError(
         err instanceof Error
           ? err.message
           : locale === 'zh'
-            ? '无法访问实时摄像头，可改用「系统相机」按钮拍照'
+            ? '无法访问实时摄像头，可改用「系统相机拍照」按钮'
             : 'Live camera unavailable — use System Camera button instead.'
       );
+    }
+  };
+
+  const applyZoomLevel = async (targetZoom: number) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || !zoomRange) return;
+    const clamped = Math.max(zoomRange.min, Math.min(zoomRange.max, targetZoom));
+    try {
+      await track.applyConstraints({
+        advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+      });
+      setCurrentZoom(clamped);
+    } catch {
+      // ignore unsupported zoom value
+    }
+  };
+
+  const switchRearLens = async () => {
+    if (rearCameras.length <= 1) return;
+    const nextIdx = (activeRearIndex + 1) % rearCameras.length;
+    setActiveRearIndex(nextIdx);
+    smoothedCornersRef.current = null;
+    lastRawCornersRef.current = null;
+    stableStartMsRef.current = null;
+    try {
+      await startCameraStream(rearCameras[nextIdx].deviceId);
+    } catch {
+      // ignore
     }
   };
 
@@ -712,22 +1309,52 @@ export default function DocScannerTool({
     }
   };
 
-  // Real-time ~8 FPS Document Edge Tracking + Steady Auto-Capture + Page-Turn Detection Loop!
+  const handleCameraTapFocus = async (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const relY = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setFocusReticle({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+    window.setTimeout(() => setFocusReticle(null), 950);
+
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      await track.applyConstraints({
+        advanced: [
+          {
+            focusMode: 'single-shot',
+            pointsOfInterest: [{ x: relX, y: relY }],
+          } as unknown as MediaTrackConstraintSet,
+        ],
+      });
+      window.setTimeout(() => {
+        void track
+          .applyConstraints({
+            advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+          })
+          .catch(() => {});
+      }, 1100);
+    } catch {
+      // ignore if device HAL only supports continuous AF
+    }
+  };
+
+  // Real-time ~8 FPS Document Edge Tracking + Steady Auto-Capture + Page-Turn Detection Loop
   useEffect(() => {
     if (!cameraOpen || cameraError) return;
     let alive = true;
     let timerId: number | null = null;
+    let missedFrames = 0;
 
     const tick = () => {
       if (!alive) return;
       const vid = videoRef.current;
       const overlay = overlayCanvasRef.current;
-      if (!vid || !overlay || vid.readyState < 2 || vid.videoWidth === 0) {
+      if (!vid || !overlay || vid.readyState < 2 || vid.videoWidth === 0 || capturingLockRef.current) {
         timerId = window.setTimeout(tick, 140);
         return;
       }
 
-      // 1. Grab compact 200px probe frame for fast CV (~12ms)
       let probe = probeCanvasRef.current;
       if (!probe) {
         probe = document.createElement('canvas');
@@ -742,7 +1369,7 @@ export default function DocScannerTool({
       }
       const pCtx = probe.getContext('2d', { willReadFrequently: true });
       if (!pCtx) {
-        timerId = window.setTimeout(tick, 140);
+        timerId = window.setTimeout(tick, 90);
         return;
       }
       pCtx.drawImage(vid, 0, 0, pw, ph);
@@ -752,13 +1379,14 @@ export default function DocScannerTool({
       prevThumbRef.current = currThumb;
 
       const det = detectDocumentCornersDetailed(probe, 200);
+      const refinedCorners = det.found
+        ? refineQuadOnImageData(det.corners, pCtx.getImageData(0, 0, pw, ph).data, pw, ph, 0.0032)
+        : det.corners;
       const now = performance.now();
 
-      // 2. Auto-Capture & Page-Turn State Machine
       let progressPct = 0;
 
       if (waitTurnRef.current) {
-        // Wait until user flips page / moves paper away before arming next auto-shot
         const diffFromCaptured = computeThumbMotion(capturedThumbRef.current, currThumb);
         if (diffFromCaptured > 16 || !det.found) {
           waitTurnRef.current = false;
@@ -768,28 +1396,29 @@ export default function DocScannerTool({
           setCameraStatus('wait-turn');
         }
       } else if (det.found) {
+        missedFrames = 0;
         const smoothed = smoothedCornersRef.current
-          ? lerpCorners(smoothedCornersRef.current, det.corners, 0.36)
-          : det.corners;
+          ? lerpCorners(smoothedCornersRef.current, refinedCorners, 0.4)
+          : refinedCorners;
         smoothedCornersRef.current = smoothed;
 
         const cornerDelta = lastRawCornersRef.current
-          ? maxCornerShift(lastRawCornersRef.current, det.corners)
+          ? maxCornerShift(lastRawCornersRef.current, refinedCorners)
           : 1;
-        lastRawCornersRef.current = det.corners;
+        lastRawCornersRef.current = refinedCorners;
 
-        if (autoCaptureRef.current && cornerDelta < 0.032 && frameMotion < 14) {
+        if (autoCaptureRef.current && cornerDelta < 0.028 && frameMotion < 13) {
           if (stableStartMsRef.current === null) {
             stableStartMsRef.current = now;
           }
           const elapsed = now - stableStartMsRef.current;
-          const holdMs = 800;
+          const holdMs = 780;
           progressPct = Math.min(100, Math.round((elapsed / holdMs) * 100));
           setLockProgress(progressPct);
           setCameraStatus('locking');
 
           if (elapsed >= holdMs) {
-            captureFrameFromLiveCamera(smoothed, true);
+            void captureFrameFromLiveCamera(smoothed, true);
             timerId = window.setTimeout(tick, 320);
             return;
           }
@@ -799,14 +1428,20 @@ export default function DocScannerTool({
           setCameraStatus('tracking');
         }
       } else {
-        smoothedCornersRef.current = null;
-        lastRawCornersRef.current = null;
-        stableStartMsRef.current = null;
-        setLockProgress(0);
-        setCameraStatus('searching');
+        missedFrames++;
+        if (missedFrames >= 4 || frameMotion > 18) {
+          smoothedCornersRef.current = null;
+          lastRawCornersRef.current = null;
+          stableStartMsRef.current = null;
+          setLockProgress(0);
+          setCameraStatus('searching');
+        } else {
+          stableStartMsRef.current = null;
+          setLockProgress(0);
+        }
       }
 
-      // 3. Paint crisp real-time quad overlay aligned accurately with video `object-cover`
+      // Paint real-time quad overlay aligned accurately with video `object-contain`
       const rect = overlay.getBoundingClientRect();
       const cw = Math.max(1, Math.round(rect.width));
       const ch = Math.max(1, Math.round(rect.height));
@@ -819,8 +1454,7 @@ export default function DocScannerTool({
         oCtx.clearRect(0, 0, cw, ch);
 
         const drawQuad = smoothedCornersRef.current;
-        if (drawQuad && det.found) {
-          // Exact object-contain projection from normalized video coords (0..1) -> overlay canvas pixels
+        if (drawQuad && (det.found || missedFrames < 4)) {
           const containScale = Math.min(cw / vid.videoWidth, ch / vid.videoHeight);
           const dispW = vid.videoWidth * containScale;
           const dispH = vid.videoHeight * containScale;
@@ -854,7 +1488,6 @@ export default function DocScannerTool({
           oCtx.strokeStyle = strokeCol;
           oCtx.stroke();
 
-          // Glowing corner dots
           for (const pt of pts) {
             oCtx.beginPath();
             oCtx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
@@ -865,7 +1498,6 @@ export default function DocScannerTool({
             oCtx.stroke();
           }
 
-          // Center auto-capture circular countdown ring while locking
           if (isLocking && progressPct > 5) {
             const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
             const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
@@ -890,10 +1522,10 @@ export default function DocScannerTool({
         }
       }
 
-      timerId = window.setTimeout(tick, 115);
+      timerId = window.setTimeout(tick, 70);
     };
 
-    timerId = window.setTimeout(tick, 200);
+    timerId = window.setTimeout(tick, 120);
     return () => {
       alive = false;
       if (timerId !== null) window.clearTimeout(timerId);
@@ -1040,14 +1672,14 @@ export default function DocScannerTool({
 
   const applyDraftCrop = () => {
     if (!selectedPage) return;
-    const flatCanvas = warpPerspectiveDocument(selectedPage.rawCanvas, draftCorners);
+    const flatCanvas = getFlat(selectedPage.rawCanvas, draftCorners);
     const enhancedCanvas = applyScanFilter(flatCanvas, selectedPage.filter, selectedPage.strength);
-    const previewUrl = canvasToJpegUrl(enhancedCanvas);
+    const previewUrl = scanThumbnail(enhancedCanvas);
 
     setPages((prev) =>
       prev.map((p) =>
         p.id === selectedPage.id
-          ? { ...p, corners: draftCorners, flatCanvas, enhancedCanvas, previewUrl }
+          ? { ...p, corners: draftCorners, enhancedCanvas, previewUrl }
           : p
       )
     );
@@ -1059,9 +1691,9 @@ export default function DocScannerTool({
     const rotatedRaw = rotateCanvas90(selectedPage.rawCanvas, true);
     const activeCorners = mode === 'crop' ? draftCorners : selectedPage.corners;
     const rotatedCorners = rotateCorners90CW(activeCorners);
-    const flatCanvas = warpPerspectiveDocument(rotatedRaw, rotatedCorners);
+    const flatCanvas = getFlat(rotatedRaw, rotatedCorners);
     const enhancedCanvas = applyScanFilter(flatCanvas, selectedPage.filter, selectedPage.strength);
-    const previewUrl = canvasToJpegUrl(enhancedCanvas);
+    const previewUrl = scanThumbnail(enhancedCanvas);
 
     setPages((prev) =>
       prev.map((p) =>
@@ -1070,7 +1702,6 @@ export default function DocScannerTool({
               ...p,
               rawCanvas: rotatedRaw,
               corners: rotatedCorners,
-              flatCanvas,
               enhancedCanvas,
               previewUrl,
             }
@@ -1087,11 +1718,9 @@ export default function DocScannerTool({
   ) => {
     if (!selectedPage) return;
     const activeCorners = commitCrop ? draftCorners : selectedPage.corners;
-    const flatCanvas = commitCrop
-      ? warpPerspectiveDocument(selectedPage.rawCanvas, activeCorners)
-      : selectedPage.flatCanvas;
+    const flatCanvas = getFlat(selectedPage.rawCanvas, activeCorners);
     const enhancedCanvas = applyScanFilter(flatCanvas, nextFilter, nextStrength);
-    const previewUrl = canvasToJpegUrl(enhancedCanvas);
+    const previewUrl = scanThumbnail(enhancedCanvas);
     setPreferredPreset(nextFilter);
     setPages((prev) =>
       prev.map((p) =>
@@ -1099,7 +1728,6 @@ export default function DocScannerTool({
           ? {
               ...p,
               corners: activeCorners,
-              flatCanvas,
               filter: nextFilter,
               strength: nextStrength,
               enhancedCanvas,
@@ -1125,14 +1753,11 @@ export default function DocScannerTool({
   };
 
   const removePage = (id: string) => {
+    flatCache.current = null;
     setPages((prev) => {
       const next = prev.filter((p) => p.id !== id);
       if (selectedId === id) setSelectedId(next[0]?.id ?? null);
-      if (next.length === 0 && activeDocId) {
-        void deleteVaultDocument(activeDocId).then(() => refreshVaultList());
-        setActiveDocId(null);
-        setMode('view');
-      }
+      if (next.length === 0) setMode('view');
       return next;
     });
   };
@@ -1143,9 +1768,10 @@ export default function DocScannerTool({
     const A4_H = 841.89;
 
     for (const page of sourcePages) {
-      const blob = await canvasToJpegBlob(page.enhancedCanvas, 0.9);
-      const jpgBytes = new Uint8Array(await blob.arrayBuffer());
-      const img = await pdfDoc.embedJpg(jpgBytes);
+      const textScan = page.filter !== 'original' && page.filter !== 'lighten';
+      const blob = textScan ? await canvasToPngBlob(page.enhancedCanvas) : await canvasToJpegBlob(page.enhancedCanvas);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const img = textScan ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
       const isLandscape = page.enhancedCanvas.width > page.enhancedCanvas.height;
       const pw = isLandscape ? A4_H : A4_W;
       const ph = isLandscape ? A4_W : A4_H;
@@ -1182,52 +1808,19 @@ export default function DocScannerTool({
     }
   };
 
-  const handleQuickExportVaultDocPdf = async (doc: VaultDocument) => {
-    const pdfDoc = await PDFDocument.create();
-    const A4_W = 595.28;
-    const A4_H = 841.89;
-    for (const p of doc.pages) {
-      const jpgBytes = new Uint8Array(await p.enhancedBlob.arrayBuffer());
-      const img = await pdfDoc.embedJpg(jpgBytes);
-      const isLandscape = img.width > img.height;
-      const pw = isLandscape ? A4_H : A4_W;
-      const ph = isLandscape ? A4_W : A4_H;
-      const margin = 16;
-      const scale = Math.min((pw - margin * 2) / img.width, (ph - margin * 2) / img.height);
-      const dw = img.width * scale;
-      const dh = img.height * scale;
-      const outPage = pdfDoc.addPage([pw, ph]);
-      outPage.drawImage(img, {
-        x: (pw - dw) / 2,
-        y: (ph - dh) / 2,
-        width: dw,
-        height: dh,
-      });
-    }
-    const bytes = await pdfDoc.save({ useObjectStreams: true });
-    downloadBlob(
-      new Blob([bytes as BlobPart], { type: 'application/pdf' }),
-      `${doc.title || 'ZeroDrop-Scan'}.pdf`
-    );
-  };
-
   const handleDownloadImages = async () => {
     if (pages.length === 0) return;
     if (pages.length === 1) {
-      const blob = await new Promise<Blob | null>((r) =>
-        pages[0].enhancedCanvas.toBlob((b) => r(b), 'image/png')
-      );
-      if (blob) downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
+      const blob = await canvasToPngBlob(pages[0].enhancedCanvas);
+      downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
       return;
     }
     setExportingZip(true);
     try {
       const zip = new JSZip();
       for (let i = 0; i < pages.length; i++) {
-        const blob = await new Promise<Blob | null>((r) =>
-          pages[i].enhancedCanvas.toBlob((b) => r(b), 'image/png')
-        );
-        if (blob) zip.file(`scan-page-${String(i + 1).padStart(2, '0')}.png`, blob);
+        const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
+        zip.file(`scan-page-${String(i + 1).padStart(2, '0')}.png`, blob);
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       downloadBlob(zipBlob, `${activeDocTitle || 'ZeroDrop-Scans'}-${pages.length}p.zip`);
@@ -1260,7 +1853,7 @@ export default function DocScannerTool({
   const cameraHudLabel = useMemo(() => {
     if (cameraStatus === 'wait-turn') {
       return locale === 'zh'
-        ? `已自动存入第 ${sessionShots} 页！请翻页继续，或点右下角完成`
+        ? `已自动拍下第 ${sessionShots} 页！请翻页继续，或点右下角完成`
         : `Captured #${sessionShots}! Turn page or tap Done`;
     }
     if (cameraStatus === 'locking') {
@@ -1278,9 +1871,19 @@ export default function DocScannerTool({
           : 'Document aligned — tap shutter';
     }
     return locale === 'zh'
-      ? '请将纸张完整置于镜头画面内，自动寻边中…'
-      : 'Point camera at a document to detect edges…';
+      ? '请将 A4 纸完整置于镜头内，自动寻边中…'
+      : 'Frame the entire document inside view…';
   }, [autoCapture, cameraStatus, locale, lockProgress, sessionShots]);
+
+  // Compute zoom preset pills if device camera supports zoom range
+  const zoomPresets = useMemo(() => {
+    if (!zoomRange) return [];
+    const { min, max } = zoomRange;
+    const vals: number[] = [min];
+    if (min < 0.95 && max >= 1) vals.push(1);
+    if (max >= 1.5) vals.push(1.5);
+    return vals;
+  }, [zoomRange]);
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -1322,231 +1925,297 @@ export default function DocScannerTool({
         className="hidden"
       />
 
-      {/* Full-Screen CamScanner-Style Auto-Detect & Auto-Capture Live Camera (Portaled to body to escape transform containing blocks) */}
+      {/* Full-Screen Wide-FOV CamScanner Live Auto-Detect & Auto-Capture Camera */}
       {cameraOpen &&
         typeof document !== 'undefined' &&
         createPortal(
           <div className="fixed inset-0 z-[100] flex h-[100dvh] w-screen flex-col overflow-hidden bg-black text-white">
             {/* Top Camera Controls */}
             <div className="flex shrink-0 items-center justify-between gap-2 bg-black/90 px-3.5 py-3 backdrop-blur-md">
-            <button
-              type="button"
-              onClick={stopLiveCamera}
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
-              aria-label="Close camera"
-            >
-              <X className="h-5 w-5" />
-            </button>
-
-            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  setAutoCapture((v) => !v);
-                  stableStartMsRef.current = null;
-                  setLockProgress(0);
-                }}
-                className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors ${
-                  autoCapture
-                    ? 'bg-emerald-500 text-white'
-                    : 'bg-white/15 text-slate-200'
-                }`}
+                onClick={stopLiveCamera}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+                aria-label="Close camera"
               >
-                <Zap className="h-3.5 w-3.5" />
-                <span>
-                  {autoCapture
-                    ? locale === 'zh'
-                      ? '自动拍: 开'
-                      : 'Auto: ON'
-                    : locale === 'zh'
-                      ? '手动拍'
-                      : 'Manual'}
-                </span>
+                <X className="h-5 w-5" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => setBatchMode((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors ${
-                  batchMode ? 'bg-blue-600 text-white' : 'bg-white/15 text-slate-200'
-                }`}
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>
-                  {batchMode
-                    ? locale === 'zh'
-                      ? '连续连拍'
-                      : 'Batch'
-                    : locale === 'zh'
-                      ? '单页'
-                      : 'Single'}
-                </span>
-              </button>
-            </div>
-
-            {torchSupported ? (
-              <button
-                type="button"
-                onClick={() => void toggleTorch()}
-                className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
-                  torchOn ? 'bg-amber-500 text-black' : 'bg-white/10 text-white'
-                }`}
-                aria-label="Toggle flashlight"
-              >
-                <Flashlight className="h-4 w-4" />
-              </button>
-            ) : (
-              <div className="h-9 w-9" />
-            )}
-          </div>
-
-          {/* Center Live Video + Real-Time Document Quad Overlay */}
-          {cameraError ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-              <p className="max-w-sm text-sm text-rose-300">{cameraError}</p>
-              <button
-                type="button"
-                onClick={() => {
-                  stopLiveCamera();
-                  cameraInputRef.current?.click();
-                }}
-                className="mt-5 rounded-2xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white"
-              >
-                {locale === 'zh' ? '改用系统相机拍照' : 'Use System Camera'}
-              </button>
-            </div>
-          ) : (
-            <div className="relative min-h-0 flex-1 overflow-hidden bg-black">
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                autoPlay
-                className="h-full w-full object-contain"
-              />
-              {/* Live tracking quadrilateral canvas */}
-              <canvas
-                ref={overlayCanvasRef}
-                className="pointer-events-none absolute inset-0 h-full w-full"
-              />
-              {/* Shutter Flash Feedback */}
-              {shutterFlash && (
-                <div className="pointer-events-none absolute inset-0 bg-white/75 transition-opacity" />
-              )}
-              {/* Top Floating Status Pill */}
-              <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
-                <div
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-lg backdrop-blur-md ${
-                    cameraStatus === 'wait-turn'
-                      ? 'bg-amber-500/90 text-black'
-                      : cameraStatus === 'locking'
-                        ? 'bg-emerald-600/90 text-white'
-                        : cameraStatus === 'tracking'
-                          ? 'bg-blue-600/85 text-white'
-                          : 'bg-black/65 text-slate-100'
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoCapture((v) => !v);
+                    stableStartMsRef.current = null;
+                    setLockProgress(0);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    autoCapture ? 'bg-emerald-500 text-white' : 'bg-white/15 text-slate-200'
                   }`}
                 >
-                  {cameraHudLabel}
-                </div>
-              </div>
-            </div>
-          )}
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>
+                    {autoCapture
+                      ? locale === 'zh'
+                        ? '自动拍: 开'
+                        : 'Auto: ON'
+                      : locale === 'zh'
+                        ? '手动拍'
+                        : 'Manual'}
+                  </span>
+                </button>
 
-          {/* Bottom Shutter Bar: Filter Quick-Switch | Manual Shutter | Captured Batch Counter */}
-          {!cameraError && (
-            <div className="shrink-0 bg-black/90 px-4 pb-5 pt-3 backdrop-blur-md">
-              {/* Quick Preset Bar inside Camera */}
-              <div className="mb-3 flex justify-center gap-1.5">
-                {(
-                  [
-                    { id: 'magic', zh: '增亮锐化', en: 'Magic' },
-                    { id: 'bw', zh: '白底黑字', en: 'B&W' },
-                    { id: 'photocopy', zh: '强对比试卷', en: 'Exam' },
-                  ] as const
-                ).map((preset) => (
+                <button
+                  type="button"
+                  onClick={() => setBatchMode((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    batchMode ? 'bg-blue-600 text-white' : 'bg-white/15 text-slate-200'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>
+                    {batchMode
+                      ? locale === 'zh'
+                        ? '连续连拍'
+                        : 'Batch'
+                      : locale === 'zh'
+                        ? '单页'
+                        : 'Single'}
+                  </span>
+                </button>
+
+                {rearCameras.length > 1 && (
                   <button
-                    key={preset.id}
                     type="button"
-                    onClick={() => setPreferredPreset(preset.id)}
-                    className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
-                      preferredPreset === preset.id
-                        ? 'bg-white text-black'
-                        : 'bg-white/10 text-slate-300'
-                    }`}
+                    onClick={() => void switchRearLens()}
+                    className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25"
+                    title={locale === 'zh' ? '切换广角/主摄镜头' : 'Switch rear lens'}
                   >
-                    {locale === 'zh' ? preset.zh : preset.en}
+                    <SwitchCamera className="h-3.5 w-3.5" />
+                    <span>
+                      {locale === 'zh'
+                        ? `镜头 ${activeRearIndex + 1}/${rearCameras.length}`
+                        : `Lens ${activeRearIndex + 1}/${rearCameras.length}`}
+                    </span>
                   </button>
-                ))}
+                )}
               </div>
 
-              <div className="mx-auto flex max-w-md items-center justify-between">
-                {/* Left: Fallback to System Camera / Album */}
+              {torchSupported ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleTorch()}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
+                    torchOn ? 'bg-amber-500 text-black' : 'bg-white/10 text-white'
+                  }`}
+                  aria-label="Toggle flashlight"
+                >
+                  <Flashlight className="h-4 w-4" />
+                </button>
+              ) : (
+                <div className="h-9 w-9 shrink-0" />
+              )}
+            </div>
+
+            {/* Center Wide 4:3 Live Video + Real-Time Document Quad Overlay */}
+            {cameraError ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                <p className="max-w-sm text-sm text-rose-300">{cameraError}</p>
                 <button
                   type="button"
                   onClick={() => {
                     stopLiveCamera();
-                    albumInputRef.current?.click();
+                    cameraInputRef.current?.click();
                   }}
-                  className="flex h-12 w-20 flex-col items-center justify-center rounded-xl bg-white/10 text-[10px] font-medium text-slate-200 hover:bg-white/20"
+                  className="mt-5 rounded-2xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white"
                 >
-                  <Upload className="mb-0.5 h-4 w-4" />
-                  <span>{locale === 'zh' ? '相册导入' : 'Album'}</span>
+                  {locale === 'zh' ? '改用系统相机拍照' : 'Use System Camera'}
                 </button>
-
-                {/* Center: Tactile Shutter Button (Manual Trigger Anytime) */}
-                <button
-                  type="button"
-                  onClick={() =>
-                    captureFrameFromLiveCamera(smoothedCornersRef.current ?? undefined, false)
-                  }
-                  className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-blue-600 text-white shadow-xl transition-transform active:scale-90"
-                  aria-label="Manual capture"
-                >
-                  <Camera className="h-6 w-6" />
-                </button>
-
-                {/* Right: Live Captured Counter & Done CTA */}
-                {sessionShots > 0 ? (
-                  <button
-                    type="button"
-                    onClick={stopLiveCamera}
-                    className="relative flex h-12 min-w-[92px] items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-2.5 text-xs font-bold text-white shadow-lg"
+              </div>
+            ) : (
+              <div
+                onClick={(e) => void handleCameraTapFocus(e)}
+                className="relative min-h-0 flex-1 overflow-hidden bg-black"
+              >
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  autoPlay
+                  className="h-full w-full object-contain"
+                />
+                <canvas
+                  ref={overlayCanvasRef}
+                  className="pointer-events-none absolute inset-0 h-full w-full"
+                />
+                {focusReticle && (
+                  <div
+                    className="pointer-events-none absolute h-14 w-14 -translate-x-1/2 -translate-y-1/2 rounded-lg border-2 border-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.65)] transition-transform"
+                    style={{ left: `${focusReticle.x}px`, top: `${focusReticle.y}px` }}
+                  />
+                )}
+                {shutterFlash && (
+                  <div className="pointer-events-none absolute inset-0 bg-white/75 transition-opacity" />
+                )}
+                {/* Top Floating Status Pill */}
+                <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
+                  <div
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-lg backdrop-blur-md ${
+                      cameraStatus === 'wait-turn'
+                        ? 'bg-amber-500/90 text-black'
+                        : cameraStatus === 'locking'
+                          ? 'bg-emerald-600/90 text-white'
+                          : cameraStatus === 'tracking'
+                            ? 'bg-blue-600/85 text-white'
+                            : 'bg-black/65 text-slate-100'
+                    }`}
                   >
-                    {lastShotThumb && (
-                      <img
-                        src={lastShotThumb}
-                        alt=""
-                        className="h-8 w-6 rounded object-cover ring-1 ring-white/50"
-                      />
-                    )}
-                    <span>
-                      {locale === 'zh' ? `完成` : 'Done'} ({sessionShots})
-                    </span>
-                  </button>
-                ) : (
+                    {cameraHudLabel}
+                  </div>
+                </div>
+
+                {/* Bottom-Center Floating Wide-Angle Zoom Selector (when hardware supports zoom) */}
+                {zoomPresets.length > 1 && (
+                  <div className="absolute inset-x-0 bottom-3 flex justify-center">
+                    <div className="inline-flex items-center gap-1 rounded-full bg-black/65 p-1 backdrop-blur-md">
+                      {zoomPresets.map((z) => {
+                        const active = Math.abs(currentZoom - z) < 0.08;
+                        return (
+                          <button
+                            key={z}
+                            type="button"
+                            onClick={() => void applyZoomLevel(z)}
+                            className={`rounded-full px-2.5 py-1 font-mono text-[11px] font-bold transition-colors ${
+                              active ? 'bg-amber-400 text-black' : 'text-white/85 hover:text-white'
+                            }`}
+                          >
+                            {z < 0.95 ? `${z.toFixed(1)}×广角` : `${z.toFixed(1).replace('.0', '')}×`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Bottom Shutter Bar */}
+            {!cameraError && (
+              <div className="shrink-0 bg-black/90 px-4 pb-5 pt-3 backdrop-blur-md">
+                <div className="mb-3 flex justify-center gap-1.5">
+                  {(
+                    [
+                      { id: 'magic', zh: '增亮锐化', en: 'Magic' },
+                      { id: 'bw', zh: '白底黑字', en: 'B&W' },
+                      { id: 'photocopy', zh: '强对比试卷', en: 'Exam' },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setPreferredPreset(preset.id)}
+                      className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                        preferredPreset === preset.id
+                          ? 'bg-white text-black'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {locale === 'zh' ? preset.zh : preset.en}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mx-auto flex max-w-md items-center justify-between">
                   <button
                     type="button"
                     onClick={() => {
                       stopLiveCamera();
-                      cameraInputRef.current?.click();
+                      albumInputRef.current?.click();
                     }}
                     className="flex h-12 w-20 flex-col items-center justify-center rounded-xl bg-white/10 text-[10px] font-medium text-slate-200 hover:bg-white/20"
                   >
-                    <Camera className="mb-0.5 h-4 w-4" />
-                    <span>{locale === 'zh' ? '系统相机' : 'Native'}</span>
+                    <Upload className="mb-0.5 h-4 w-4" />
+                    <span>{locale === 'zh' ? '相册导入' : 'Album'}</span>
                   </button>
-                )}
+
+                  <button
+                    type="button"
+                    disabled={capturingStill}
+                    onClick={() =>
+                      void captureFrameFromLiveCamera(smoothedCornersRef.current ?? undefined, false)
+                    }
+                    className="flex h-16 w-16 items-center justify-center rounded-full border-4 border-white bg-blue-600 text-white shadow-xl transition-transform active:scale-90 disabled:opacity-80"
+                    aria-label="Manual capture"
+                  >
+                    {capturingStill ? (
+                      <Loader2 className="h-6 w-6 animate-spin" />
+                    ) : (
+                      <Camera className="h-6 w-6" />
+                    )}
+                  </button>
+
+                  {sessionShots > 0 ? (
+                    <button
+                      type="button"
+                      onClick={stopLiveCamera}
+                      className="relative flex h-12 min-w-[92px] items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-2.5 text-xs font-bold text-white shadow-lg"
+                    >
+                      {lastShotThumb && (
+                        <img
+                          src={lastShotThumb}
+                          alt=""
+                          className="h-8 w-6 rounded object-cover ring-1 ring-white/50"
+                        />
+                      )}
+                      <span>
+                        {locale === 'zh' ? '完成' : 'Done'} ({sessionShots})
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopLiveCamera();
+                        cameraInputRef.current?.click();
+                      }}
+                      className="flex h-12 w-20 flex-col items-center justify-center rounded-xl bg-white/10 text-[10px] font-medium text-slate-200 hover:bg-white/20"
+                    >
+                      <Camera className="mb-0.5 h-4 w-4" />
+                      <span>{locale === 'zh' ? '系统相机' : 'Native'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
-        </div>,
+            )}
+          </div>,
           document.body
         )}
 
       {pages.length === 0 ? (
-        /* CamScanner-Style Home: Auto-Scan Camera Launcher + In-App Local Document Library */
-        <div className="mx-auto max-w-4xl space-y-5">
-          <div className="zd-panel p-5 sm:p-7">
+        /* Clean CamScanner Launcher (universal Mobile File Vault now lives at the app level) */
+        <div className="mx-auto max-w-4xl">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!launcherDragOver) setLauncherDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setLauncherDragOver(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setLauncherDragOver(false);
+              const dropped = Array.from(e.dataTransfer?.files || []).filter(
+                (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|avif|heic)$/i.test(f.name)
+              );
+              if (dropped.length > 0) void addFiles(dropped);
+            }}
+            className={`zd-panel p-5 transition-all sm:p-7 ${
+              launcherDragOver ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-[#0B0C0F]' : ''
+            }`}
+          >
             <div className="flex items-center gap-3">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-blue-500/20 bg-blue-500/10 text-blue-600 dark:text-blue-400">
                 <ScanLine className="h-6 w-6" />
@@ -1554,145 +2223,95 @@ export default function DocScannerTool({
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900 dark:text-white sm:text-lg">
                   {locale === 'zh'
-                    ? '智能巡边自动抓拍 · 扫描件自动存本地文档库'
-                    : 'Auto-Edge Live Scanner · Offline Document Vault'}
+                    ? isMobile
+                      ? '智能巡边自动抓拍 · 超清白底黑字增强'
+                      : '智能巡边去折痕 · 超清白底黑字与自由拼接'
+                    : isMobile
+                      ? 'Auto-Edge Live Scanner · Studio Scan Enhancement'
+                      : 'Auto-Edge Crease Removal · Studio Scan & Collage'}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {locale === 'zh'
-                    ? '镜头对准纸张自动框出四边、稳态自动抓拍并翻页连拍；所有扫描件自动归档在本页文档库中。'
-                    : 'Real-time paper edge tracking, steady auto-capture & batch page scanning — auto-saved locally.'}
+                    ? isMobile
+                      ? '采用原生 4:3 广角画幅完整拍下整张 A4 纸，自动框出四边并稳态抓拍；支持一键超清白底黑字、试卷强对比与无水印 PDF。'
+                      : '支持拖放多张照片、Ctrl+V 粘贴或摄像头扫描，自动巡边纠偏、去折痕增白锐化、上下/左右带隙拼接与无水印 PDF。'
+                    : isMobile
+                      ? 'Wide 4:3 framing fits full A4 pages cleanly, with real-time edge tracking, steady auto-capture, Sauvola B&W enhancement & clean PDF.'
+                      : 'Drag & drop photos, press Ctrl+V, or use webcam — auto edge crop, crease removal, crisp B&W enhancement, gap collage & clean PDF.'}
                 </p>
               </div>
             </div>
 
-            <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              <button
-                type="button"
-                onClick={() => void openLiveCamera()}
-                className="inline-flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-3.5 py-3 text-xs font-semibold text-white shadow-md shadow-blue-600/20 transition-colors hover:bg-blue-700 sm:text-sm"
-              >
-                <ScanLine className="h-4 w-4 shrink-0" />
-                <span>{locale === 'zh' ? '智能自动扫描' : 'Auto Scanner'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => bwQuickInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-3 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-300 sm:text-sm"
-              >
-                <Contrast className="h-4 w-4 shrink-0" />
-                <span>{locale === 'zh' ? '一键白底黑字' : 'Instant B&W'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => albumInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-900/10 bg-well-light px-3.5 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100 sm:text-sm"
-              >
-                <Upload className="h-4 w-4 shrink-0 text-blue-500" />
-                <span>{locale === 'zh' ? '相册导入' : 'Import'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => cameraInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-900/10 bg-well-light px-3.5 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100 sm:text-sm"
-              >
-                <Camera className="h-4 w-4 shrink-0 text-violet-500" />
-                <span>{locale === 'zh' ? '系统相机拍照' : 'System Camera'}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Local Persistent Document Library */}
-          <div className="zd-panel p-4 sm:p-5">
-            <div className="mb-3.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FolderOpen className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                  {locale === 'zh'
-                    ? `我的本地文档库 (${vaultDocs.length})`
-                    : `My Local Scan Library (${vaultDocs.length})`}
-                </h3>
-              </div>
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                <HardDrive className="h-3 w-3" />
-                <span>{locale === 'zh' ? '离线持久保存' : 'Offline Vault'}</span>
-              </span>
-            </div>
-
-            {loadingVault || openingDoc ? (
-              <div className="flex items-center justify-center py-10 text-xs text-slate-500">
-                <Loader2 className="mr-2 h-4 w-4 animate-spin text-blue-500" />
-                <span>{locale === 'zh' ? '正在加载本地文档库...' : 'Loading local documents...'}</span>
-              </div>
-            ) : vaultDocs.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-300/80 py-10 text-center dark:border-white/10">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {locale === 'zh'
-                    ? '暂无已保存的扫描文档。点击上方「智能自动扫描」即可自动寻边抓拍并归档到此处。'
-                    : 'No saved scans yet. Tap Auto Scanner above — every document auto-saves here.'}
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {vaultDocs.map((doc) => (
-                  <div
-                    key={doc.id}
-                    onClick={() => void openVaultDocument(doc)}
-                    className="group flex cursor-pointer items-center gap-3 rounded-2xl border border-slate-900/[0.08] bg-well-light/60 p-3 transition-all hover:border-blue-500/40 hover:bg-white dark:border-white/[0.08] dark:bg-well-dark dark:hover:border-blue-400/40 dark:hover:bg-[#161922]"
+            <div className={`mt-5 grid gap-2.5 ${isMobile ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-1 sm:grid-cols-3'}`}>
+              {isMobile ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void openLiveCamera()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-3.5 py-3 text-xs font-semibold text-white shadow-md shadow-blue-600/20 transition-colors hover:bg-blue-700 sm:text-sm"
                   >
-                    <div className="relative h-16 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-900/10 bg-white dark:border-white/10">
-                      {vaultThumbMap[doc.id] ? (
-                        <img
-                          src={vaultThumbMap[doc.id]}
-                          alt={doc.title}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-slate-400">
-                          <ScanLine className="h-5 w-5" />
-                        </div>
-                      )}
-                      <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 py-0.5 font-mono text-[9px] font-bold text-white">
-                        {doc.pages.length}P
-                      </span>
-                    </div>
+                    <ScanLine className="h-4 w-4 shrink-0" />
+                    <span>{locale === 'zh' ? '智能自动扫描' : 'Auto Scanner'}</span>
+                  </button>
 
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-bold text-slate-900 dark:text-white">
-                        {doc.title}
-                      </p>
-                      <p className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                        {formatDocDate(doc.updatedAt)}
-                      </p>
-                      <div className="mt-2 flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleQuickExportVaultDocPdf(doc);
-                          }}
-                          className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                        >
-                          PDF
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteVaultDoc(doc.id);
-                          }}
-                          className="rounded-md bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
-                        >
-                          {locale === 'zh' ? '删除' : 'Delete'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => bwQuickInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-3 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-300 sm:text-sm"
+                  >
+                    <Contrast className="h-4 w-4 shrink-0" />
+                    <span>{locale === 'zh' ? '一键白底黑字' : 'Instant B&W'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => albumInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-900/10 bg-well-light px-3.5 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100 sm:text-sm"
+                  >
+                    <Upload className="h-4 w-4 shrink-0 text-blue-500" />
+                    <span>{locale === 'zh' ? '相册导入' : 'Import'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-900/10 bg-well-light px-3.5 py-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100 sm:text-sm"
+                  >
+                    <Camera className="h-4 w-4 shrink-0 text-violet-500" />
+                    <span>{locale === 'zh' ? '系统相机拍照' : 'System Camera'}</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => albumInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-md shadow-blue-600/20 transition-colors hover:bg-blue-700"
+                  >
+                    <Upload className="h-4 w-4 shrink-0" />
+                    <span>{locale === 'zh' ? '选择文档照片扫描' : 'Import Photos to Scan'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => bwQuickInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.08] px-4 py-3 text-sm font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/15 dark:text-emerald-300"
+                  >
+                    <Contrast className="h-4 w-4 shrink-0" />
+                    <span>{locale === 'zh' ? '一键白底黑字' : 'Instant B&W'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void openLiveCamera()}
+                    className="inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-900/10 bg-well-light px-4 py-3 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100"
+                  >
+                    <ScanLine className="h-4 w-4 shrink-0 text-blue-500" />
+                    <span>{locale === 'zh' ? '摄像头实时扫描' : 'Live Webcam Scan'}</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       ) : (
@@ -1700,15 +2319,6 @@ export default function DocScannerTool({
         <div className="space-y-4">
           <div className="zd-panel flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 sm:px-4">
             <div className="flex min-w-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={closeActiveDocument}
-                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>{locale === 'zh' ? '文档库' : 'Library'}</span>
-              </button>
-
               {editingTitle ? (
                 <div className="flex items-center gap-1.5">
                   <input
@@ -1744,24 +2354,600 @@ export default function DocScannerTool({
               )}
             </div>
 
-            <div className="flex items-center gap-2 text-[11px]">
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
-                {vaultSaveStatus === 'saving' ? (
-                  <>
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    <span>{locale === 'zh' ? '正在存入本地...' : 'Saving...'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Check className="h-3 w-3" />
-                    <span>{locale === 'zh' ? '已自动存入文档库' : 'Saved in Vault'}</span>
-                  </>
-                )}
-              </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {preMergePages && preMergePages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleSplitMergedPages}
+                  className="inline-flex items-center gap-1 rounded-xl border border-amber-500/35 bg-amber-500/12 px-2.5 py-1.5 text-xs font-semibold text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  <span>
+                    {locale === 'zh'
+                      ? `拆分还原（${preMergePages.length}张）`
+                      : `Split (${preMergePages.length})`}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (mode === 'stitch') {
+                    setMode('view');
+                    return;
+                  }
+                  // If currently merged into 1 page, restore original separate pages so user can re-adjust stitch!
+                  if (preMergePages && preMergePages.length > 0) {
+                    const mId = mergedPageIdRef.current;
+                    const extras = mId ? pages.filter((p) => p.id !== mId) : [];
+                    const restored = [...preMergePages, ...extras];
+                    mergedPageIdRef.current = null;
+                    setPreMergePages(null);
+                    setPages(restored);
+                    setSelectedId(restored[0]?.id ?? null);
+                  }
+                  setMode('stitch');
+                }}
+                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                  mode === 'stitch'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'border border-blue-500/25 bg-blue-500/[0.08] text-blue-700 hover:bg-blue-500/15 dark:text-blue-300'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span>{locale === 'zh' ? '上下/左右合成' : 'Stitch Pages'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={clearCurrentSession}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{locale === 'zh' ? '重新扫描' : 'New Scan'}</span>
+              </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {mode === 'stitch' ? (
+            /* CamScanner-Style Gap Collage & Direct Touch Drag-to-Reorder Workbench */
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="space-y-4 lg:col-span-7">
+                <div className="zd-panel p-3.5 sm:p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-lg bg-blue-500/10 px-2.5 py-1 text-xs font-bold text-blue-700 dark:text-blue-300">
+                        {locale === 'zh'
+                          ? `按住卡片拖动调序（${stitchActivePages.length} 页）`
+                          : `Drag cards to reorder (${stitchActivePages.length})`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <div className="inline-flex rounded-lg border border-slate-900/10 bg-well-light p-0.5 text-[11px] font-semibold dark:border-white/10 dark:bg-[#1A1D24]">
+                        <button
+                          type="button"
+                          onClick={() => setStitchPreviewTab('board')}
+                          className={`rounded-md px-2 py-1 transition-colors ${
+                            stitchPreviewTab === 'board'
+                              ? 'bg-blue-600 text-white shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {locale === 'zh' ? '拖动排布' : 'Drag Board'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setStitchPreviewTab('final')}
+                          className={`rounded-md px-2 py-1 transition-colors ${
+                            stitchPreviewTab === 'final'
+                              ? 'bg-blue-600 text-white shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {locale === 'zh' ? '成品预览' : 'Final PNG'}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setMode('view')}
+                        className="rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1 text-xs font-semibold text-slate-600 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+                      >
+                        {locale === 'zh' ? '返回' : 'Back'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {stitchActivePages.length === 0 ? (
+                    <div className="flex min-h-[260px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500 dark:border-white/15">
+                      <p>{locale === 'zh' ? '请至少保留 1 页参与拼接' : 'Include at least 1 page to stitch'}</p>
+                    </div>
+                  ) : stitchPreviewTab === 'final' ? (
+                    <div className="checkerboard flex min-h-[300px] items-center justify-center overflow-auto rounded-xl border border-slate-900/[0.08] p-3 dark:border-white/[0.08]">
+                      {stitchPreviewUrl && (
+                        <img
+                          src={stitchPreviewUrl}
+                          alt="Stitched scan preview"
+                          className="max-h-[540px] max-w-full rounded border border-slate-900/10 bg-white object-contain shadow-md"
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    /* WYSIWYG CamScanner Draggable Gap Canvas */
+                    <div
+                      className={`overflow-auto rounded-2xl border border-slate-900/10 transition-colors dark:border-white/10 ${
+                        stitchGapStyle === 'gray' ? 'bg-[#ECEFF3]' : 'bg-white'
+                      }`}
+                      style={{
+                        padding: `${Math.max(8, Math.round(stitchOuterMargin * 0.6))}px`,
+                      }}
+                    >
+                      <div
+                        data-stitch-board="true"
+                        className={
+                          stitchLayout === 'horizontal' || stitchLayout === 'a4-2h'
+                            ? 'flex flex-row items-stretch'
+                            : stitchLayout === 'grid-2' || stitchLayout === 'a4-4'
+                              ? 'grid grid-cols-2 items-start'
+                              : 'flex flex-col'
+                        }
+                        style={{
+                          gap: `${Math.round(stitchGap * 0.6)}px`,
+                        }}
+                      >
+                        {stitchActivePages.map((p, activeIdx) => {
+                          const isDragging = draggingPageId === p.id;
+                          const isHoriz = stitchLayout === 'horizontal' || stitchLayout === 'a4-2h';
+                          const cardOrderNum = String(activeIdx + 1).padStart(2, '0');
+                          return (
+                            <div
+                              key={p.id}
+                              data-stitch-card-id={p.id}
+                              data-stitch-index={activeIdx}
+                              ref={(el) => {
+                                if (el) stitchCardRefs.current.set(p.id, el);
+                                else stitchCardRefs.current.delete(p.id);
+                              }}
+                              onPointerDown={(e) => {
+                                const target = e.target as HTMLElement | null;
+                                if (target?.closest('button, input')) return;
+                                startCardDrag(p.id, e, false);
+                              }}
+                              className={`group relative select-none overflow-hidden rounded-lg transition-all ${
+                                isHoriz ? 'w-44 shrink-0 sm:w-52' : 'w-full'
+                              } ${
+                                isDragging
+                                  ? 'scale-[0.98] border-2 border-dashed border-blue-500 bg-blue-500/10 opacity-45'
+                                  : stitchGapStyle === 'gray'
+                                    ? 'bg-white shadow-[0_3px_12px_rgba(15,23,42,0.09)] ring-1 ring-slate-900/[0.08]'
+                                    : stitchGapStyle === 'dashed'
+                                      ? 'bg-white ring-1 ring-dashed ring-slate-400/70'
+                                      : 'bg-white ring-1 ring-slate-200/80'
+                              }`}
+                            >
+                              {/* Dedicated Instant Touch Drag Handle Bar */}
+                              <div
+                                data-drag-handle="true"
+                                onPointerDown={(e) => startCardDrag(p.id, e, true)}
+                                className="flex cursor-grab touch-none items-center justify-between gap-1.5 border-b border-slate-100 bg-slate-50/95 px-2 py-1.5 text-[11px] font-semibold text-slate-600 active:cursor-grabbing"
+                              >
+                                <div className="flex items-center gap-1">
+                                  <GripVertical className="h-3.5 w-3.5 text-blue-600" />
+                                  <span className="rounded bg-blue-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                                    {cardOrderNum}
+                                  </span>
+                                  <span className="text-[10px] text-slate-500">
+                                    {locale === 'zh' ? '按住拖动' : 'Drag'}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  title={locale === 'zh' ? '暂不参与此拼图' : 'Exclude from stitch'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setStitchExcludedIds((prev) => new Set(prev).add(p.id));
+                                  }}
+                                  className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-500"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+
+                              {/* Crisp Scanned Sheet Image */}
+                              <img
+                                src={p.previewUrl}
+                                alt={`Page ${cardOrderNum}`}
+                                draggable={false}
+                                className="pointer-events-none block w-full bg-white object-contain"
+                              />
+
+                              {stitchShowPageNumbers && (
+                                <div className="bg-transparent py-1 text-center font-mono text-xs font-semibold text-slate-600">
+                                  {cardOrderNum}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {/* Quick + Add Page tile right inside the board (like CamScanner's collage card) */}
+                        {!draggingPageId && (
+                          <div
+                            className={`flex items-center justify-center gap-2 rounded-lg border border-dashed border-slate-400/60 bg-white/75 p-3 text-xs font-semibold text-slate-500 ${
+                              stitchLayout === 'horizontal' || stitchLayout === 'a4-2h'
+                                ? 'w-32 shrink-0 flex-col'
+                                : 'min-h-[72px]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void openLiveCamera()}
+                              className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white"
+                            >
+                              <Camera className="h-3.5 w-3.5" />
+                              <span>{locale === 'zh' ? '加拍' : 'Scan'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => albumInputRef.current?.click()}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>{locale === 'zh' ? '加图' : 'Add'}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Immediate Top Save-Locally (Mobile only) & Confirm-Merge Bar */}
+                  {stitchActivePages.length > 0 && (
+                    <div className="mt-3 space-y-2 border-t border-slate-900/[0.07] pt-3 dark:border-white/[0.07]">
+                      {isMobile && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <MobileSaveToVaultButton
+                            sourceToolId="doc-scanner"
+                            resetKey={stitchResetKey}
+                            disabled={stitchActivePages.length === 0}
+                            labelZh="保存图片本地"
+                            labelEn="Save PNG Local"
+                            className="w-full"
+                            getFiles={async () => {
+                              const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+                              const blob = await canvasToPngBlob(c);
+                              c.width = 0;
+                              c.height = 0;
+                              return [
+                                {
+                                  blob,
+                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+                                },
+                              ];
+                            }}
+                          />
+                          <MobileSaveToVaultButton
+                            sourceToolId="doc-scanner"
+                            resetKey={`pdf-${stitchResetKey}`}
+                            disabled={stitchActivePages.length === 0}
+                            labelZh="保存 PDF 本地"
+                            labelEn="Save PDF Local"
+                            className="w-full"
+                            getFiles={async () => {
+                              const pdfBlob = await buildStitchedPdfBlob();
+                              return [
+                                {
+                                  blob: pdfBlob,
+                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
+                                },
+                              ];
+                            }}
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleConfirmMerge}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
+                      >
+                        <Check className="h-4 w-4" />
+                        <span>
+                          {locale === 'zh'
+                            ? `确认合并为 1 张（后续可随时拆分还原）`
+                            : `Confirm Merge into 1 Page (Reversible)`}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Re-include excluded pages with 1 tap */}
+                  {stitchExcludedIds.size > 0 && (
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-xl bg-well-light px-3 py-2 text-[11px] text-slate-600 dark:bg-well-dark dark:text-slate-300">
+                      <span>{locale === 'zh' ? '已隐藏页面（点击恢复）：' : 'Excluded (tap to restore):'}</span>
+                      {pages
+                        .filter((p) => stitchExcludedIds.has(p.id))
+                        .map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() =>
+                              setStitchExcludedIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(p.id);
+                                return next;
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 font-semibold text-blue-600 shadow-sm ring-1 ring-slate-200 dark:bg-[#1A1D24] dark:text-blue-300 dark:ring-white/10"
+                          >
+                            <Plus className="h-3 w-3" />
+                            <span>{p.name}</span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-4 lg:col-span-5">
+                <div className="zd-panel space-y-4 p-4 sm:p-5">
+                  {/* Direction & Layout Selector */}
+                  <div>
+                    <p className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      {locale === 'zh' ? '拼接方向与版式' : 'Stitch Layout'}
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'vertical', zh: '上下带隙拼图', en: 'Vertical Gaps', icon: Rows2 },
+                          { id: 'horizontal', zh: '左右带隙拼图', en: 'Horizontal Gaps', icon: Columns2 },
+                          { id: 'grid-2', zh: '双列网格拼图', en: '2-Col Grid', icon: LayoutGrid },
+                          { id: 'a4-2v', zh: 'A4 上下 2 合 1', en: 'A4 2-Up Vertical', icon: Layers },
+                          { id: 'a4-2h', zh: 'A4 左右 2 合 1', en: 'A4 2-Up Side', icon: Columns2 },
+                          { id: 'a4-4', zh: 'A4 四宫格 4 合 1', en: 'A4 4-Up Grid', icon: Grid2x2 },
+                        ] as const
+                      ).map((opt) => {
+                        const Icon = opt.icon;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setStitchLayout(opt.id)}
+                            className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-semibold transition-colors ${
+                              stitchLayout === opt.id
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
+                            }`}
+                          >
+                            <Icon className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">{locale === 'zh' ? opt.zh : opt.en}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Gap Backdrop Style (CamScanner Light Gray / Dashed / Pure White) */}
+                  <div>
+                    <p className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      {locale === 'zh' ? '空隙底色样式' : 'Gap Style'}
+                    </p>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'gray', zh: '浅灰间隔', en: 'Soft Gray' },
+                          { id: 'dashed', zh: '虚线分隔', en: 'Dashed Cut' },
+                          { id: 'white', zh: '纯白留白', en: 'Pure White' },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => setStitchGapStyle(st.id)}
+                          className={`rounded-xl border px-2 py-2 text-xs font-semibold transition-colors ${
+                            stitchGapStyle === st.id
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
+                          }`}
+                        >
+                          {locale === 'zh' ? st.zh : st.en}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Page Gap & Outer Margin Sliders */}
+                  <div className="space-y-3">
+                    <div>
+                      <div className="mb-1 flex justify-between text-xs">
+                        <span className="font-medium text-slate-600 dark:text-slate-300">
+                          {locale === 'zh' ? '页间空隙大小' : 'Gap Between Pages'}
+                        </span>
+                        <span className="font-mono text-slate-500">{stitchGap}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={96}
+                        step={4}
+                        value={stitchGap}
+                        onChange={(e) => setStitchGap(Number(e.target.value))}
+                        className="zd-range"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex justify-between text-xs">
+                        <span className="font-medium text-slate-600 dark:text-slate-300">
+                          {locale === 'zh' ? '四周外边距留白' : 'Outer Canvas Margin'}
+                        </span>
+                        <span className="font-mono text-slate-500">{stitchOuterMargin}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={64}
+                        step={4}
+                        value={stitchOuterMargin}
+                        onChange={(e) => setStitchOuterMargin(Number(e.target.value))}
+                        className="zd-range"
+                      />
+                    </div>
+
+                    <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-900/[0.07] bg-well-light/70 px-3 py-2 text-xs font-medium text-slate-700 dark:border-white/[0.07] dark:bg-well-dark dark:text-slate-200">
+                      <span>{locale === 'zh' ? '底部标注页码（01 / 02 / 03）' : 'Show Page Numbers (01 / 02)'}</span>
+                      <input
+                        type="checkbox"
+                        checked={stitchShowPageNumbers}
+                        onChange={(e) => setStitchShowPageNumbers(e.target.checked)}
+                        className="h-4 w-4 rounded text-blue-600"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Quick Tap Fallback Order Controls alongside Direct Drag */}
+                  <div className="rounded-xl border border-slate-900/[0.07] bg-well-light/50 p-2.5 dark:border-white/[0.07] dark:bg-well-dark/60">
+                    <p className="mb-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      {locale === 'zh'
+                        ? '卡片可直接按住拖动换位，也可点箭头微调：'
+                        : 'Drag cards directly to reorder, or fine-tune with arrows:'}
+                    </p>
+                    <div className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                      {pages.map((p, idx) => {
+                        const included = !stitchExcludedIds.has(p.id);
+                        return (
+                          <div
+                            key={p.id}
+                            className={`flex items-center gap-2 rounded-lg bg-white px-2 py-1.5 text-xs shadow-sm dark:bg-[#1A1D24] ${
+                              included ? '' : 'opacity-45'
+                            }`}
+                          >
+                            <span className="font-mono text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <img
+                              src={p.previewUrl}
+                              alt=""
+                              className="h-7 w-7 shrink-0 rounded border border-slate-200 bg-white object-cover"
+                            />
+                            <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                              {p.name}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => movePage(idx, -1)}
+                              title={locale === 'zh' ? '前移' : 'Move earlier'}
+                              className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 text-slate-600 disabled:opacity-30 dark:border-white/10 dark:text-slate-300"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === pages.length - 1}
+                              onClick={() => movePage(idx, 1)}
+                              title={locale === 'zh' ? '后移' : 'Move later'}
+                              className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 text-slate-600 disabled:opacity-30 dark:border-white/10 dark:text-slate-300"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Stitch Export & Mobile-only Save Locally Actions */}
+                  <div className="space-y-2 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.07]">
+                    {isMobile && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <MobileSaveToVaultButton
+                          sourceToolId="doc-scanner"
+                          resetKey={stitchResetKey}
+                          disabled={stitchActivePages.length === 0}
+                          labelZh="保存合成图本地"
+                          labelEn="Save PNG Local"
+                          className="w-full"
+                          getFiles={async () => {
+                            const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+                            const blob = await canvasToPngBlob(c);
+                            c.width = 0;
+                            c.height = 0;
+                            return [
+                              {
+                                blob,
+                                filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+                              },
+                            ];
+                          }}
+                        />
+                        <MobileSaveToVaultButton
+                          sourceToolId="doc-scanner"
+                          resetKey={`pdf-${stitchResetKey}`}
+                          disabled={stitchActivePages.length === 0}
+                          labelZh="保存合成 PDF 本地"
+                          labelEn="Save PDF Local"
+                          className="w-full"
+                          getFiles={async () => {
+                            const pdfBlob = await buildStitchedPdfBlob();
+                            return [
+                              {
+                                blob: pdfBlob,
+                                filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
+                              },
+                            ];
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={stitchActivePages.length === 0}
+                      onClick={handleConfirmMerge}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      <Check className="h-4 w-4" />
+                      <span>
+                        {locale === 'zh'
+                          ? '确认合并为 1 张（后续可拆分还原）'
+                          : 'Confirm Merge into 1 Page'}
+                      </span>
+                    </button>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={stitchActivePages.length === 0}
+                        onClick={async () => {
+                          const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+                          const blob = await canvasToPngBlob(c);
+                          c.width = 0;
+                          c.height = 0;
+                          downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`);
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>{locale === 'zh' ? '导出高清 PNG' : 'Export PNG'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={stitchActivePages.length === 0}
+                        onClick={async () => {
+                          const pdfBlob = await buildStitchedPdfBlob();
+                          downloadBlob(pdfBlob, `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`);
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-xs font-semibold text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                      >
+                        <FileDown className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>{locale === 'zh' ? '导出单页 PDF' : 'Export PDF'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             {/* Left Main Stage */}
             <div className="space-y-4 lg:col-span-8">
               {selectedPage && (
@@ -1836,7 +3022,7 @@ export default function DocScannerTool({
                     </div>
                   </div>
 
-                  <div className="flex min-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.07] bg-well-light p-2.5 dark:border-white/[0.07] dark:bg-well-dark sm:min-h-[360px] sm:p-3">
+                  <div className={mode === 'crop' ? "flex min-h-[300px] items-center justify-center rounded-xl bg-well-light p-2.5 dark:bg-well-dark" : "-mx-2 sm:mx-0"}>
                     {mode === 'crop' ? (
                       <canvas
                         ref={cropCanvasRef}
@@ -1847,11 +3033,7 @@ export default function DocScannerTool({
                         className="max-h-[520px] max-w-full cursor-crosshair touch-none rounded shadow-md"
                       />
                     ) : (
-                      <img
-                        src={selectedPage.previewUrl}
-                        alt={selectedPage.name}
-                        className="max-h-[520px] max-w-full rounded border border-slate-900/10 bg-white object-contain shadow-md"
-                      />
+                      <ScanPagePreview key={selectedPage.id} page={selectedPage} locale={locale} />
                     )}
                   </div>
 
@@ -1872,7 +3054,7 @@ export default function DocScannerTool({
                     <div className="mt-4 space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                          {locale === 'zh' ? '扫描件 OCR 文字（已随文档保存）' : 'Saved Scan OCR Text'}
+                          {locale === 'zh' ? '扫描件 OCR 提取结果' : 'Scan OCR Result'}
                         </span>
                         <button
                           type="button"
@@ -1901,12 +3083,27 @@ export default function DocScannerTool({
                 </div>
               )}
 
-              {/* Multi-Page Filmstrip */}
+              {/* Multi-Page Filmstrip / CamScanner 2-Column Draggable Grid */}
               <div className="zd-panel p-3.5 sm:p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    {locale === 'zh' ? `全部页面 (${pages.length} 页)` : `Pages (${pages.length})`}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      {locale === 'zh'
+                        ? `全部页面 (${pages.length} 页 · 可拖动调序)`
+                        : `Pages (${pages.length} · Drag to reorder)`}
+                    </span>
+                    {pages.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setPagesGridView((v) => !v)}
+                        title={locale === 'zh' ? '切换网格/横向视图' : 'Toggle grid / strip view'}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2 py-1 text-[11px] font-semibold text-slate-600 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-300"
+                      >
+                        {pagesGridView ? <Rows2 className="h-3 w-3" /> : <LayoutGrid className="h-3 w-3" />}
+                        <span>{pagesGridView ? (locale === 'zh' ? '横排' : 'Strip') : (locale === 'zh' ? '网格' : 'Grid')}</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -1927,64 +3124,99 @@ export default function DocScannerTool({
                   </div>
                 </div>
 
-                <div className="flex gap-2.5 overflow-x-auto pb-1">
-                  {pages.map((p, idx) => (
-                    <div
-                      key={p.id}
-                      onClick={() => {
-                        setSelectedId(p.id);
-                        setMode('view');
-                      }}
-                      className={`group relative w-24 shrink-0 cursor-pointer rounded-xl border p-1.5 transition-all ${
-                        selectedPage?.id === p.id
-                          ? 'border-blue-600 bg-blue-500/10 ring-1 ring-blue-500/30'
-                          : 'border-slate-900/[0.08] bg-well-light/60 dark:border-white/[0.08] dark:bg-well-dark'
-                      }`}
-                    >
-                      <img
-                        src={p.previewUrl}
-                        alt={`Scan ${idx + 1}`}
-                        className="aspect-[3/4] w-full rounded-lg bg-white object-cover"
-                      />
-                      <div className="mt-1 flex items-center justify-between gap-0.5 font-mono text-[10px] text-slate-500">
-                        <div className="flex items-center">
+                <div
+                  className={
+                    pagesGridView
+                      ? 'grid grid-cols-2 gap-3 rounded-xl bg-[#ECEFF3] p-2.5 dark:bg-[#151820]'
+                      : 'flex gap-2.5 overflow-x-auto pb-1'
+                  }
+                >
+                  {pages.map((p, idx) => {
+                    const isDragging = draggingPageId === p.id;
+                    return (
+                      <div
+                        key={p.id}
+                        ref={(el) => {
+                          if (el) stitchCardRefs.current.set(p.id, el);
+                          else stitchCardRefs.current.delete(p.id);
+                        }}
+                        onPointerDown={(e) => {
+                          const target = e.target as HTMLElement | null;
+                          if (target?.closest('button')) return;
+                          startCardDrag(p.id, e, false);
+                        }}
+                        onClick={() => {
+                          if (draggingPageId) return;
+                          setSelectedId(p.id);
+                          setMode('view');
+                        }}
+                        className={`group relative select-none cursor-pointer rounded-xl border p-1.5 transition-all ${
+                          pagesGridView ? 'w-full bg-white shadow-sm dark:bg-[#1A1D24]' : 'w-24 shrink-0'
+                        } ${
+                          isDragging
+                            ? 'scale-95 border-2 border-dashed border-blue-500 opacity-45'
+                            : selectedPage?.id === p.id
+                              ? 'border-blue-600 bg-blue-500/10 ring-1 ring-blue-500/30'
+                              : 'border-slate-900/[0.08] bg-well-light/60 dark:border-white/[0.08] dark:bg-well-dark'
+                        }`}
+                      >
+                        <div className="relative">
+                          <img
+                            src={p.previewUrl}
+                            alt={`Scan ${idx + 1}`}
+                            draggable={false}
+                            className="pointer-events-none aspect-[3/4] w-full rounded-lg bg-white object-contain"
+                          />
                           <button
                             type="button"
-                            disabled={idx === 0}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              movePage(idx, -1);
-                            }}
-                            className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-25 dark:hover:bg-white/10"
+                            data-drag-handle="true"
+                            onPointerDown={(e) => startCardDrag(p.id, e, true)}
+                            title={locale === 'zh' ? '按住拖动调序' : 'Drag to reorder'}
+                            className="absolute left-1 top-1 flex h-6 w-6 cursor-grab touch-none items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm active:cursor-grabbing"
                           >
-                            <ChevronLeft className="h-3 w-3" />
-                          </button>
-                          <span>#{idx + 1}</span>
-                          <button
-                            type="button"
-                            disabled={idx === pages.length - 1}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              movePage(idx, 1);
-                            }}
-                            className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-25 dark:hover:bg-white/10"
-                          >
-                            <ChevronRight className="h-3 w-3" />
+                            <GripVertical className="h-3.5 w-3.5" />
                           </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removePage(p.id);
-                          }}
-                          className="rounded p-0.5 text-slate-400 hover:text-rose-500"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                        <div className="mt-1 flex items-center justify-between gap-0.5 font-mono text-[10px] text-slate-500">
+                          <div className="flex items-center">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                movePage(idx, -1);
+                              }}
+                              className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-25 dark:hover:bg-white/10"
+                            >
+                              <ChevronLeft className="h-3 w-3" />
+                            </button>
+                            <span className="font-bold">{String(idx + 1).padStart(2, '0')}</span>
+                            <button
+                              type="button"
+                              disabled={idx === pages.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                movePage(idx, 1);
+                              }}
+                              className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-25 dark:hover:bg-white/10"
+                            >
+                              <ChevronRight className="h-3 w-3" />
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removePage(p.id);
+                            }}
+                            className="rounded p-0.5 text-slate-400 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -2073,6 +3305,124 @@ export default function DocScannerTool({
                       </span>
                     </button>
 
+                    {/* Reversible Split Button when pages were merged into 1 combined sheet */}
+                    {preMergePages && preMergePages.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleSplitMergedPages}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/12 px-3.5 py-2.5 text-xs font-semibold text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        <Scissors className="h-3.5 w-3.5" />
+                        <span>
+                          {locale === 'zh'
+                            ? isMobile
+                              ? `拆分还原为原来的 ${preMergePages.length} 张图片（分开保存）`
+                              : `拆分还原为原来的 ${preMergePages.length} 张图片（可分开导出）`
+                            : `Split Back into ${preMergePages.length} Separate Pages`}
+                        </span>
+                      </button>
+                    )}
+
+                    {/* Mobile-only Save Locally buttons (strictly omitted on Desktop!) */}
+                    {isMobile &&
+                      (pages.length > 1 ? (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-2 gap-2">
+                            <MobileSaveToVaultButton
+                              sourceToolId="doc-scanner"
+                              resetKey={`cur-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                              labelZh={`保存当前页(第${pages.findIndex((p) => p.id === selectedPage.id) + 1}张)`}
+                              labelEn="Save Current"
+                              className="w-full"
+                              getFiles={async () => {
+                                const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
+                                const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
+                                return [
+                                  {
+                                    blob,
+                                    filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`,
+                                  },
+                                ];
+                              }}
+                            />
+                            <MobileSaveToVaultButton
+                              sourceToolId="doc-scanner"
+                              resetKey={`all-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
+                              labelZh={`分开保存全部${pages.length}张`}
+                              labelEn={`Save All (${pages.length})`}
+                              className="w-full"
+                              getFiles={async () => {
+                                const results: Array<{ blob: Blob; filename: string }> = [];
+                                for (let i = 0; i < pages.length; i++) {
+                                  const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
+                                  results.push({
+                                    blob,
+                                    filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${i + 1}.png`,
+                                  });
+                                }
+                                return results;
+                              }}
+                            />
+                          </div>
+                          <MobileSaveToVaultButton
+                            sourceToolId="doc-scanner"
+                            resetKey={`pdf-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
+                            labelZh={`保存多页 PDF 本地（${pages.length}页）`}
+                            labelEn="Save PDF Local"
+                            className="w-full"
+                            getFiles={async () => {
+                              const pdf = await buildPdfFile(pages, activeDocTitle);
+                              return [{ blob: pdf, filename: pdf.name }];
+                            }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          <MobileSaveToVaultButton
+                            sourceToolId="doc-scanner"
+                            resetKey={`one-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                            labelZh={preMergePages ? '保存合成图本地' : '保存图片本地'}
+                            labelEn="Save Img"
+                            className="w-full"
+                            getFiles={async () => {
+                              const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
+                              return [{ blob, filename: `${activeDocTitle || 'ZeroDrop-Scan'}.png` }];
+                            }}
+                          />
+                          <MobileSaveToVaultButton
+                            sourceToolId="doc-scanner"
+                            resetKey={`onepdf-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                            labelZh="保存 PDF 本地"
+                            labelEn="Save PDF"
+                            className="w-full"
+                            getFiles={async () => {
+                              const pdf = await buildPdfFile(pages, activeDocTitle);
+                              return [{ blob: pdf, filename: pdf.name }];
+                            }}
+                          />
+                        </div>
+                      ))}
+
+                    {/* Desktop quick single-page PNG export when multiple separate pages are loaded */}
+                    {!isMobile && pages.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
+                          const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
+                          downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`);
+                        }}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-blue-500/25 bg-blue-500/[0.08] px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-500/15 dark:text-blue-300"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {locale === 'zh'
+                            ? `导出当前页 PNG（第 ${pages.findIndex((p) => p.id === selectedPage.id) + 1} 张）`
+                            : `Export Current Page PNG (#${pages.findIndex((p) => p.id === selectedPage.id) + 1})`}
+                        </span>
+                      </button>
+                    )}
+
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
@@ -2113,8 +3463,36 @@ export default function DocScannerTool({
               )}
             </div>
           </div>
+          )}
         </div>
       )}
+
+      {/* Floating Tactile Drag Preview Card (follows finger/cursor smoothly during drag-to-reorder) */}
+      {draggingPageId &&
+        dragPointer &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const dragIdx = pages.findIndex((p) => p.id === draggingPageId);
+          const dragPage = dragIdx >= 0 ? pages[dragIdx] : null;
+          if (!dragPage) return null;
+          return createPortal(
+            <div
+              className="pointer-events-none fixed z-[140] w-28 -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border-2 border-blue-500 bg-white shadow-2xl ring-4 ring-blue-500/20"
+              style={{ left: `${dragPointer.x}px`, top: `${dragPointer.y}px` }}
+            >
+              <div className="flex items-center justify-between bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                <span>{String(dragIdx + 1).padStart(2, '0')}</span>
+                <span>{locale === 'zh' ? '移动中' : 'Moving'}</span>
+              </div>
+              <img
+                src={dragPage.previewUrl}
+                alt=""
+                className="max-h-32 w-full bg-white object-contain p-1"
+              />
+            </div>,
+            document.body
+          );
+        })()}
     </div>
   );
 }

@@ -156,7 +156,7 @@ jobs:
             | **macOS (Intel)** | `ZeroDrop-macOS-x64-*.dmg` | Open `.dmg` and drag to Applications / 打开拖入应用程序 |
             | **Linux (Universal / 通用免安装版)** | `ZeroDrop-Linux-*.AppImage` | `chmod +x ZeroDrop-Linux-*.AppImage` then double-click or run / 赋予执行权限后直接运行 |
             | **Linux (Ubuntu / Debian 安装包)** | `ZeroDrop-Linux-*.deb` | `sudo apt install ./ZeroDrop-Linux-*.deb` or double-click / 双击或命令行安装 |
-            | **Android (安卓手机，支持 Android 7–16)** | `ZeroDrop-Android-*.apk` | Install directly on Android phone (supports live auto-scan & local document vault) / 传到安卓手机点击安装（支持智能巡边自动抓拍与本地文档库） |
+            | **Android (安卓手机，支持 Android 7–16)** | `ZeroDrop-Android-*.apk` | Install directly on Android phone (studio document scanner, gap collage & universal mobile local file vault) / 传到安卓手机点击安装（支持超清去折痕扫描、上下左右带隙拼图与手机端全局本地文件库） |
 
             > **Note / 提示**：All installers bundle FFmpeg and PaddleOCR v4 locally for 100% offline use.
             > - **macOS**: If Gatekeeper blocks the unsigned open-source app on first launch, run `xattr -cr /Applications/ZeroDrop.app` once in Terminal.

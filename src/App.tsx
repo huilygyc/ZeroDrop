@@ -3,13 +3,16 @@ import {
   ArrowUpDown,
   Check,
   CheckCircle2,
+  ChevronRight,
   FolderOpen,
+  HardDrive,
   Loader2,
   RotateCcw,
   X,
 } from 'lucide-react';
 import { Header } from './components/Header';
 import { CommandPalette } from './components/CommandPalette';
+import { MobileFileVault } from './components/MobileFileVault';
 import { SmartDropzone } from './components/SmartDropzone';
 import { ToolCard } from './components/ToolCard';
 import { ToolErrorBoundary } from './components/ToolErrorBoundary';
@@ -17,6 +20,14 @@ import { ToolWorkspace } from './components/ToolWorkspace';
 import { getToolById, TOOLS_REGISTRY } from './tools/registry';
 import { useToolOrder } from './hooks/useToolOrder';
 import { registerBackHandler } from './lib/backHandler';
+import { formatBytes } from './lib/format';
+import { useIsMobilePlatform } from './lib/mobilePlatform';
+import {
+  getMobileVaultSummary,
+  subscribeMobileVault,
+  subscribeOpenMobileVault,
+  type MobileVaultSummary,
+} from './lib/mobileFileVault';
 import type { ToolCategory, ToolDefinition } from './types/tool';
 import { useLanguage } from './i18n/LanguageContext';
 import type { DesktopDownloadInfo } from './vite-env';
@@ -34,7 +45,14 @@ function readToolIdFromPath(): string | null {
 
 export default function App() {
   const { t, locale } = useLanguage();
+  const isMobile = useIsMobilePlatform();
   const [activeToolId, setActiveToolId] = useState<string | null>(readToolIdFromPath);
+  const [mobileVaultOpen, setMobileVaultOpen] = useState(false);
+  const [vaultSummary, setVaultSummary] = useState<MobileVaultSummary>({
+    count: 0,
+    totalBytes: 0,
+    recentThumbs: [],
+  });
   const [handedOffFiles, setHandedOffFiles] = useState<File[]>([]);
   const [stagedDropFiles, setStagedDropFiles] = useState<File[]>([]);
   const [desktopDroppedFiles, setDesktopDroppedFiles] = useState<File[]>([]);
@@ -109,7 +127,35 @@ export default function App() {
     };
   }, []);
 
+  // Mobile-only universal local file vault summary & open-vault event listener
+  useEffect(() => {
+    if (!isMobile) return;
+    let alive = true;
+    const refresh = () => {
+      void getMobileVaultSummary().then((summary) => {
+        if (alive) setVaultSummary(summary);
+      });
+    };
+    refresh();
+    const unsubChange = subscribeMobileVault(refresh);
+    const unsubOpen = subscribeOpenMobileVault(() => {
+      setActiveToolId(null);
+      setHandedOffFiles([]);
+      setMobileVaultOpen(true);
+      if (window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    });
+    return () => {
+      alive = false;
+      unsubChange();
+      unsubOpen();
+    };
+  }, [isMobile]);
+
   const navigateToTool = useCallback((tool: ToolDefinition, files: File[] = []) => {
+    setMobileVaultOpen(false);
     setEditOrderMode(false);
     setStagedDropFiles([]);
     setHandedOffFiles(files);
@@ -131,8 +177,19 @@ export default function App() {
   );
 
   const goHome = useCallback(() => {
+    setMobileVaultOpen(false);
     setActiveToolId(null);
     setHandedOffFiles([]);
+    if (window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/');
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
+  const openMobileVault = useCallback(() => {
+    setActiveToolId(null);
+    setHandedOffFiles([]);
+    setMobileVaultOpen(true);
     if (window.location.pathname !== '/') {
       window.history.pushState({}, '', '/');
     }
@@ -190,14 +247,25 @@ export default function App() {
   const ActiveComponent = activeTool?.component;
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas-light text-[#0F1115] dark:bg-canvas-dark dark:text-[#F3F4F6]">
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-canvas-light text-[#0F1115] dark:bg-canvas-dark dark:text-[#F3F4F6]">
       <Header
         onGoHome={goHome}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenMobileVault={isMobile ? openMobileVault : undefined}
+        mobileVaultCount={vaultSummary.count}
+        mobileVaultActive={mobileVaultOpen && !activeTool}
       />
 
       <main className="flex-1">
-        {activeTool && ActiveComponent ? (
+        {isMobile && mobileVaultOpen && !activeTool ? (
+          <MobileFileVault
+            onBack={() => setMobileVaultOpen(false)}
+            onHandoffToTool={(tool, files) => {
+              setMobileVaultOpen(false);
+              navigateToTool(tool, files);
+            }}
+          />
+        ) : activeTool && ActiveComponent ? (
           <ToolWorkspace tool={activeTool} onBack={goHome}>
             <ToolErrorBoundary resetKey={activeTool.id} locale={locale} onBack={goHome}>
               <Suspense
@@ -239,6 +307,59 @@ export default function App() {
                 onFilesChange={setStagedDropFiles}
               />
             </section>
+
+            {/* Mobile-Only Universal Local File Storage Entry Card */}
+            {isMobile && (
+              <section className="mt-4">
+                <button
+                  type="button"
+                  onClick={openMobileVault}
+                  className="group flex w-full items-center justify-between gap-3 rounded-2xl border border-indigo-500/20 bg-white p-3.5 text-left shadow-sm transition-all active:scale-[0.99] dark:border-indigo-400/20 dark:bg-[#13151A]"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-indigo-500/20 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                      <FolderOpen className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-bold text-slate-900 dark:text-white">
+                          {locale === 'zh' ? '本地文件库' : 'Local File Vault'}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <HardDrive className="h-2.5 w-2.5" />
+                          <span>{vaultSummary.count}</span>
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        {vaultSummary.count > 0
+                          ? locale === 'zh'
+                            ? `已存 ${vaultSummary.count} 个文件 · ${formatBytes(vaultSummary.totalBytes)}，点击查看管理`
+                            : `${vaultSummary.count} saved · ${formatBytes(vaultSummary.totalBytes)}`
+                          : locale === 'zh'
+                            ? '处理完图片/文档点「保存本地」即存在此'
+                            : 'Tap "Save Local" in any tool to store files here'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {vaultSummary.recentThumbs.length > 0 && (
+                      <div className="flex -space-x-2">
+                        {vaultSummary.recentThumbs.map((src, idx) => (
+                          <img
+                            key={idx}
+                            src={src}
+                            alt=""
+                            className="h-8 w-8 rounded-lg border-2 border-white object-cover shadow-sm dark:border-[#13151A]"
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <ChevronRight className="h-4 w-4 text-slate-400 transition-transform group-hover:translate-x-0.5" />
+                  </div>
+                </button>
+              </section>
+            )}
 
             {/* Category Filter & Tool Order Editor Bar */}
             <section className="mt-7 sm:mt-14">

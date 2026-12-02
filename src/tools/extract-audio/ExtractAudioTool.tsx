@@ -22,6 +22,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type AudioFormat = 'mp3' | 'wav' | 'm4a';
@@ -261,18 +262,25 @@ export default function ExtractAudioTool({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadBlob(audioBlob, `${getBaseName(file.name)}.${audioFormat}`)
-                  }
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>
-                    {t.common.download} .{audioFormat.toUpperCase()}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadBlob(audioBlob, `${getBaseName(file.name)}.${audioFormat}`)
+                    }
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {t.common.download} .{audioFormat.toUpperCase()}
+                    </span>
+                  </button>
+                  <MobileSaveToVaultButton
+                    sourceToolId="extract-audio"
+                    blob={audioBlob}
+                    filename={`${getBaseName(file.name)}.${audioFormat}`}
+                  />
+                </div>
               </div>
 
               <audio src={audioUrl} controls className="w-full" />

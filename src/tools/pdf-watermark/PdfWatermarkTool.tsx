@@ -28,6 +28,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type TabMode = 'watermark' | 'export-images';
@@ -622,22 +623,36 @@ export default function PdfWatermarkTool({
                       ? `已渲染 ${exportedImages.length} 张高清图片`
                       : `${exportedImages.length} high-res images ready`}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void handleDownloadImagesZip()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-                  >
-                    {exportedImages.length > 1 ? (
-                      <Archive className="h-4 w-4" />
-                    ) : (
-                      <Download className="h-4 w-4" />
-                    )}
-                    <span>
-                      {exportedImages.length > 1
-                        ? t.common.downloadAllZip
-                        : t.common.download}
-                    </span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadImagesZip()}
+                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+                    >
+                      {exportedImages.length > 1 ? (
+                        <Archive className="h-4 w-4" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                      <span>
+                        {exportedImages.length > 1
+                          ? t.common.downloadAllZip
+                          : t.common.download}
+                      </span>
+                    </button>
+                    <MobileSaveToVaultButton
+                      sourceToolId="pdf-watermark"
+                      labelZh={exportedImages.length > 1 ? `全部存本地 (${exportedImages.length})` : '保存本地'}
+                      labelEn="Save Local"
+                      getFiles={async () => {
+                        const ext = exportFormat === 'image/png' ? 'png' : 'jpg';
+                        return exportedImages.map((img) => ({
+                          blob: img.blob,
+                          filename: `${getBaseName(file.name)}-page-${img.pageNum}.${ext}`,
+                        }));
+                      }}
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">

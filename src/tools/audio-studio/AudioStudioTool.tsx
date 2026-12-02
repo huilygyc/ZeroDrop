@@ -23,6 +23,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type OutAudioFmt = 'mp3' | 'wav' | 'flac' | 'm4a' | 'ogg';
@@ -438,16 +439,23 @@ export default function AudioStudioTool({
                     {format.toUpperCase()} · {formatBytes(outBlob.size)}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => downloadBlob(outBlob, `${getBaseName(file.name)}-edited.${format}`)}
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>
-                    {t.common.download} .{format.toUpperCase()}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadBlob(outBlob, `${getBaseName(file.name)}-edited.${format}`)}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {t.common.download} .{format.toUpperCase()}
+                    </span>
+                  </button>
+                  <MobileSaveToVaultButton
+                    sourceToolId="audio-studio"
+                    blob={outBlob}
+                    filename={`${getBaseName(file.name)}-edited.${format}`}
+                  />
+                </div>
               </div>
               <audio src={outUrl} controls className="w-full" />
             </div>

@@ -13,6 +13,7 @@ import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { downloadBlob, formatBytes } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type PageSizeOpt = 'a4' | 'letter' | 'fit';
@@ -150,54 +151,57 @@ export default function ImagesToPdfTool({
     setError(null);
   };
 
+  const buildPdfBlob = async (): Promise<Blob> => {
+    const pdfDoc = await PDFDocument.create();
+
+    for (const item of items) {
+      const prepared = await prepareImageForPdf(item.file, item.rotation);
+      const embedded = prepared.isPng
+        ? await pdfDoc.embedPng(prepared.bytes)
+        : await pdfDoc.embedJpg(prepared.bytes);
+
+      let pageW: number;
+      let pageH: number;
+
+      if (pageSize === 'fit') {
+        const scale = Math.min(1, 1200 / Math.max(prepared.width, prepared.height));
+        pageW = prepared.width * scale + margin * 2;
+        pageH = prepared.height * scale + margin * 2;
+      } else {
+        const [shortSide, longSide] = PAGE_DIMENSIONS[pageSize];
+        const isLandscape =
+          orientation === 'landscape' ||
+          (orientation === 'auto' && prepared.width > prepared.height);
+        pageW = isLandscape ? longSide : shortSide;
+        pageH = isLandscape ? shortSide : longSide;
+      }
+
+      const page = pdfDoc.addPage([pageW, pageH]);
+      const availW = Math.max(10, pageW - margin * 2);
+      const availH = Math.max(10, pageH - margin * 2);
+      const fitScale = Math.min(availW / prepared.width, availH / prepared.height);
+      const drawW = prepared.width * fitScale;
+      const drawH = prepared.height * fitScale;
+
+      page.drawImage(embedded, {
+        x: (pageW - drawW) / 2,
+        y: (pageH - drawH) / 2,
+        width: drawW,
+        height: drawH,
+      });
+    }
+
+    const pdfBytes = await pdfDoc.save({ useObjectStreams: true });
+    return new Blob([pdfBytes as BlobPart], { type: 'application/pdf' });
+  };
+
   const handleBuildPdf = async () => {
     if (items.length === 0) return;
     setBuilding(true);
     setError(null);
 
     try {
-      const pdfDoc = await PDFDocument.create();
-
-      for (const item of items) {
-        const prepared = await prepareImageForPdf(item.file, item.rotation);
-        const embedded = prepared.isPng
-          ? await pdfDoc.embedPng(prepared.bytes)
-          : await pdfDoc.embedJpg(prepared.bytes);
-
-        let pageW: number;
-        let pageH: number;
-
-        if (pageSize === 'fit') {
-          // Convert pixel size to reasonable PDF points (72 pt/in, capped nicely)
-          const scale = Math.min(1, 1200 / Math.max(prepared.width, prepared.height));
-          pageW = prepared.width * scale + margin * 2;
-          pageH = prepared.height * scale + margin * 2;
-        } else {
-          const [shortSide, longSide] = PAGE_DIMENSIONS[pageSize];
-          const isLandscape =
-            orientation === 'landscape' ||
-            (orientation === 'auto' && prepared.width > prepared.height);
-          pageW = isLandscape ? longSide : shortSide;
-          pageH = isLandscape ? shortSide : longSide;
-        }
-
-        const page = pdfDoc.addPage([pageW, pageH]);
-        const availW = Math.max(10, pageW - margin * 2);
-        const availH = Math.max(10, pageH - margin * 2);
-        const fitScale = Math.min(availW / prepared.width, availH / prepared.height);
-        const drawW = prepared.width * fitScale;
-        const drawH = prepared.height * fitScale;
-
-        page.drawImage(embedded, {
-          x: (pageW - drawW) / 2,
-          y: (pageH - drawH) / 2,
-          width: drawW,
-          height: drawH,
-        });
-      }
-
-      const pdfBytes = await pdfDoc.save({ useObjectStreams: true });
-      const blob = new Blob([pdfBytes as BlobPart], { type: 'application/pdf' });
+      const blob = await buildPdfBlob();
       downloadBlob(blob, `zerodrop-images-${items.length}-pages.pdf`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -440,23 +444,34 @@ export default function ImagesToPdfTool({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={building}
-            onClick={() => void handleBuildPdf()}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-          >
-            {building ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Download className="h-4 w-4" />
-            )}
-            <span>
-              {locale === 'zh'
-                ? `合成并下载 PDF（${items.length} 页）`
-                : `Export PDF (${items.length} ${items.length === 1 ? 'page' : 'pages'})`}
-            </span>
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={building}
+              onClick={() => void handleBuildPdf()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+            >
+              {building ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              <span>
+                {locale === 'zh'
+                  ? `合成并下载 PDF（${items.length} 页）`
+                  : `Export PDF (${items.length} ${items.length === 1 ? 'page' : 'pages'})`}
+              </span>
+            </button>
+            <MobileSaveToVaultButton
+              sourceToolId="images-to-pdf"
+              disabled={building}
+              className="w-full"
+              getFiles={async () => {
+                const blob = await buildPdfBlob();
+                return [{ blob, filename: `zerodrop-images-${items.length}-pages.pdf` }];
+              }}
+            />
+          </div>
         </div>
       </div>
     </div>

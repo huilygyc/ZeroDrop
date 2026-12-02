@@ -26,6 +26,7 @@ import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type BgMode = 'transparent' | 'solid' | 'gradient';
@@ -787,6 +788,30 @@ export default function AiBgRemoverTool({
                 <span>{t.common.exportPng}</span>
               </button>
             )}
+
+            <MobileSaveToVaultButton
+              sourceToolId="ai-bg-remover"
+              disabled={items.length > 1 ? doneCount === 0 : !composedBlob}
+              labelZh={items.length > 1 ? `全部保存本地 (${doneCount})` : '保存本地'}
+              labelEn={items.length > 1 ? `Save All Local (${doneCount})` : 'Save Local'}
+              className="w-full"
+              getFiles={async () => {
+                const suffix = bgMode === 'transparent' ? 'cutout' : `bg-${bgMode}`;
+                if (items.length <= 1) {
+                  if (!composedBlob || !selectedItem) return [];
+                  return [{ blob: composedBlob, filename: `${getBaseName(selectedItem.file.name)}-${suffix}.png` }];
+                }
+                const doneItems = items.filter((i) => i.status === 'done' && i.cutoutBlob);
+                const out: Array<{ blob: Blob; filename: string }> = [];
+                for (let i = 0; i < doneItems.length; i++) {
+                  const it = doneItems[i];
+                  if (!it.cutoutBlob) continue;
+                  const blob = await compositeCutout(it.cutoutBlob, bgMode, solidColor, gradientId);
+                  out.push({ blob, filename: `${getBaseName(it.file.name)}-${suffix}.png` });
+                }
+                return out;
+              }}
+            />
 
             <div className="grid grid-cols-2 gap-2">
               <button

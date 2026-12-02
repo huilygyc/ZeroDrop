@@ -8,6 +8,7 @@ import {
   getBaseName,
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type FrameStyle = 'none' | 'mac-dark' | 'mac-light' | 'glass';
@@ -552,6 +553,15 @@ export default function ScreenshotBeautifierTool({
               <Download className="h-4 w-4" />
               <span>{t.common.exportPng}</span>
             </button>
+            <MobileSaveToVaultButton
+              sourceToolId="screenshot-beautifier"
+              className="w-full"
+              getFiles={async () => {
+                const blob = await exportHighResBlob();
+                if (!blob || !file) return [];
+                return [{ blob, filename: `${getBaseName(file.name)}-beautified.png` }];
+              }}
+            />
           </div>
         </div>
       </div>

@@ -19,6 +19,7 @@ import { useLanguage } from '../../i18n/LanguageContext';
 import { scrubImageMetadata, type ScrubResult } from '../../lib/metadataScrubber';
 import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 interface ParsedExifSummary {
@@ -282,14 +283,21 @@ export default function ExifScrubberTool({
               </div>
 
               {selected.scrubbed ? (
-                <button
-                  type="button"
-                  onClick={() => downloadOne(selected)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{locale === 'zh' ? '下载脱敏原图' : 'Download Clean Photo'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadOne(selected)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{locale === 'zh' ? '下载脱敏原图' : 'Download Clean Photo'}</span>
+                  </button>
+                  <MobileSaveToVaultButton
+                    sourceToolId="exif-scrubber"
+                    blob={selected.scrubbed.blob}
+                    filename={`${getBaseName(selected.file.name)}-clean.${getFileExtension(selected.file.name) || 'jpg'}`}
+                  />
+                </div>
               ) : (
                 <button
                   type="button"
@@ -533,19 +541,35 @@ export default function ExifScrubberTool({
             </button>
 
             {scrubbedCount > 0 && (
-              <button
-                type="button"
-                disabled={zipping}
-                onClick={() => void downloadAllZip()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-              >
-                {zipping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
-                <span>
-                  {scrubbedCount > 1
-                    ? `${t.common.downloadAllZip} (${scrubbedCount})`
-                    : t.common.download}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={zipping}
+                  onClick={() => void downloadAllZip()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {zipping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Archive className="h-4 w-4" />}
+                  <span>
+                    {scrubbedCount > 1
+                      ? `${t.common.downloadAllZip} (${scrubbedCount})`
+                      : t.common.download}
+                  </span>
+                </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="exif-scrubber"
+                  labelZh={scrubbedCount > 1 ? `全部保存本地 (${scrubbedCount})` : '保存本地'}
+                  labelEn={scrubbedCount > 1 ? `Save All (${scrubbedCount})` : 'Save Local'}
+                  className="w-full"
+                  getFiles={async () =>
+                    items
+                      .filter((i) => i.scrubbed)
+                      .map((i) => ({
+                        blob: i.scrubbed!.blob,
+                        filename: `${getBaseName(i.file.name)}-clean.${getFileExtension(i.file.name) || 'jpg'}`,
+                      }))
+                  }
+                />
+              </>
             )}
           </div>
         </div>

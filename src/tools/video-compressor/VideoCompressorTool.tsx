@@ -27,6 +27,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type PresetId = 'small' | 'balanced' | 'high';
@@ -336,14 +337,21 @@ export default function VideoCompressorTool({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleDownload}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-              >
-                <Download className="h-4 w-4" />
-                <span>{t.common.download} MP4</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>{t.common.download} MP4</span>
+                </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="video-compressor"
+                  blob={outputBlob}
+                  filename={`${getBaseName(file.name)}-compressed.mp4`}
+                />
+              </div>
             </div>
           )}
         </div>

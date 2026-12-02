@@ -317,13 +317,13 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'blue',
     acceptedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
     acceptedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
-    formatBadges: ['VAULT', 'B&W SCAN', 'PDF'],
+    formatBadges: ['AUTO SCAN', 'B&W', 'PDF'],
     dropPriority: 86,
-    name: { en: 'Document Scanner & Vault', zh: '全能文档扫描王' },
+    name: { en: 'Document Scanner', zh: '全能文档扫描王' },
     shortAction: { en: 'Scan & High-Contrast B&W', zh: '文档扫描 / 白底黑字' },
     description: {
-      en: 'Auto edge detection, crisp white-bg/black-ink scan, in-app local scan library & clean A4 PDF.',
-      zh: '双管线自动寻边矫正、超清白底黑字/试卷强对比增强，内置本地文档库随时查阅与导无水印 PDF。',
+      en: 'Wide-angle live auto-edge capture, studio RGB & Sauvola B&W sharpening, clean A4 PDF & OCR.',
+      zh: '4:3 广角智能巡边自动抓拍、超清白底黑字/试卷强对比锐化，一键导出无水印 PDF 与 OCR 提字。',
     },
     keywords: {
       en: ['scan', 'scanner', 'camscanner', 'camera', 'document', 'bw', 'black and white', 'contrast', 'vault', 'pdf'],

@@ -22,6 +22,7 @@ import {
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 const WIDTH_OPTIONS = [
@@ -305,14 +306,21 @@ export default function VideoToGifTool({
                   {formatBytes(gifBlob.size)} · {fps} FPS · {clipLen}s
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => downloadBlob(gifBlob, `${getBaseName(file.name)}.gif`)}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-              >
-                <Download className="h-4 w-4" />
-                <span>{t.common.download} GIF</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => downloadBlob(gifBlob, `${getBaseName(file.name)}.gif`)}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>{t.common.download} GIF</span>
+                </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="video-to-gif"
+                  blob={gifBlob}
+                  filename={`${getBaseName(file.name)}.gif`}
+                />
+              </div>
             </div>
             <div className="checkerboard flex items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] p-3 dark:border-white/[0.08]">
               <img

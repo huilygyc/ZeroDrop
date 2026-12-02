@@ -21,6 +21,7 @@ import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 interface IdPreset {
@@ -983,6 +984,52 @@ export default function IdPhotoTool({
                   : `Download 4×6" Print Sheet (${sheetInfo.count} pcs)`}
               </span>
             </button>
+
+            <div className="grid grid-cols-2 gap-2 empty:hidden">
+              <MobileSaveToVaultButton
+                sourceToolId="id-photo"
+                disabled={exporting || aiRunning}
+                labelZh="保存单张本地"
+                labelEn="Save Photo"
+                className="w-full"
+                getFiles={async () => {
+                  const res = await buildSingleExportBlob();
+                  if (!res) return [];
+                  return [{ blob: res.blob, filename: `${getBaseName(file.name)}-${preset.id}.${res.ext}` }];
+                }}
+              />
+              <MobileSaveToVaultButton
+                sourceToolId="id-photo"
+                disabled={exporting || aiRunning || !activePortrait}
+                labelZh="保存6寸本地"
+                labelEn="Save Sheet"
+                className="w-full"
+                getFiles={async () => {
+                  if (!activePortrait) return [];
+                  const single = renderSingleIdCanvas(
+                    activePortrait,
+                    preset,
+                    bgId,
+                    customColor,
+                    zoom,
+                    offsetX,
+                    offsetY,
+                    brightness,
+                    1
+                  );
+                  const { canvas: sheet, count } = renderSixInchPrintSheet(single, preset, showCutGuides);
+                  const blob = await new Promise<Blob | null>((r) =>
+                    sheet.toBlob((b) => r(b), 'image/jpeg', 0.95)
+                  );
+                  single.width = 0;
+                  single.height = 0;
+                  sheet.width = 0;
+                  sheet.height = 0;
+                  if (!blob) return [];
+                  return [{ blob, filename: `${getBaseName(file.name)}-6inch-${count}pcs.jpg` }];
+                }}
+              />
+            </div>
 
             {lastExportInfo && (
               <p className="flex items-center justify-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">

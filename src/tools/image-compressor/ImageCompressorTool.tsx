@@ -28,6 +28,7 @@ import {
   replaceTemplate,
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
@@ -716,6 +717,20 @@ export default function ImageCompressorTool({
                 {items.length > 1 ? t.common.downloadAllZip : t.common.download}
               </span>
             </button>
+            <MobileSaveToVaultButton
+              sourceToolId="image-compressor"
+              labelZh={items.length > 1 ? `全部保存本地 (${summary.doneCount})` : '保存本地'}
+              labelEn={items.length > 1 ? `Save All Local (${summary.doneCount})` : 'Save Local'}
+              className="w-full"
+              getFiles={async () =>
+                items
+                  .filter((i) => i.result)
+                  .map((i) => ({
+                    blob: i.result!.blob,
+                    filename: `${getBaseName(i.file.name)}-zerodrop.${i.result!.extension}`,
+                  }))
+              }
+            />
           </div>
         )}
       </div>
