@@ -43,7 +43,7 @@
 
 ---
 
-## 内置 24 大本地全能神器
+## 内置 25 大本地全能神器
 
 | 分组 | 工具名称 | 本地底层引擎 | 核心能力 |
 | :--- | :--- | :--- | :--- |
@@ -69,7 +69,8 @@
 | **PDF 处理** | **PDF 防盗水印 & 转图片** | `pdf-lib` + `pdfjs-dist` + Canvas | 基于高分辨率透明 Canvas 图层合成，完美支持任意中文/日韩文/Emoji 斜纹水印，并支持逐页导出高清 PNG/JPG |
 | **PDF 处理** | **PDF 电子签名与加密** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | 手写/打字/透明 PNG 公章自由拖拽盖章，支持 RC4 128-bit 密码加密与打印/复制权限控制 |
 | **文档提取** | **万能文件提取转 Markdown** | 纯手写 OOXML (`DOCX/XLSX/PPTX`) + `pdfjs-dist` + `PaddleOCR v4` + 电子书引擎 | 上传 PDF（支持扫描件本地 OCR 兜底）/ DOCX / XLSX / PPTX / EPUB / MOBI / HTML / CSV / JSON / TXT / 图片，纯本地提取结构化文本并导出或一键合并为标准 `.md`（支持 YAML Frontmatter 与实时排版预览） |
-| **OCR & 开发** | **本地截图 OCR 识字** | `PaddleOCR v4`（ONNX 神经网络）+ `pdfjs-dist` | 内置 DBNet 文本检测 + SVTR 识别与框选区域识字，无惧游戏界面/深色背景/复杂插画，中英高精度离线提取 |
+| **文档提取** | **图片转 Excel 表格（`.xlsx`）** | 视觉框线检测 + `PaddleOCR v4`（含安卓 7–9 非 SIMD 兼容回退）+ 纯手写 OOXML `.xlsx` | 纯本地识别有框表、三线表与无框表格（支持图片/截图/PDF），实时在线校对单元格与列拆分灵敏度重排，一键导出带表头样式/冻结首行/真数值格式的 `.xlsx`、UTF-8 `.csv` 或直贴 Excel/WPS |
+| **OCR & 开发** | **本地截图 OCR 识字** | `PaddleOCR v4`（ONNX 神经网络）+ 非 SIMD `Tesseract` 兼容回退 + `pdfjs-dist` | 内置 DBNet 文本检测 + SVTR 识别与框选区域识字，无惧游戏界面/深色背景/复杂插画，中英高精度离线提取，旧版安卓 7–9 自动无缝回退兼容引擎 |
 | **OCR & 开发** | **全平台图标 & SVG 压缩** | 二进制 ICO 编码 + `svgo/browser` | 一键打包 Windows 多尺寸 `.ico` + macOS + PWA + Android 5 套图标，内置浏览器端 SVGO 压缩 |
 
 ---

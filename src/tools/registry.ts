@@ -9,6 +9,7 @@ import {
   FileCode2,
   FileDown,
   FileImage,
+  FileSpreadsheet,
   FileStack,
   Film,
   Frame,
@@ -54,6 +55,7 @@ const PdfSignProtectTool = lazy(() => import('./pdf-sign-protect/PdfSignProtectT
 const DocScannerTool = lazy(() => import('./doc-scanner/DocScannerTool'));
 const InvoiceLayoutTool = lazy(() => import('./invoice-layout/InvoiceLayoutTool'));
 const FileToMarkdownTool = lazy(() => import('./file-to-markdown/FileToMarkdownTool'));
+const ImageToExcelTool = lazy(() => import('./image-to-excel/ImageToExcelTool'));
 
 const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
 const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
@@ -587,6 +589,41 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     },
     component: FileToMarkdownTool,
   },
+  {
+    id: 'image-to-excel',
+    category: 'pdf',
+    secondaryCategories: ['image', 'dev'],
+    icon: FileSpreadsheet,
+    accent: 'emerald',
+    acceptedMimeTypes: [
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/avif',
+      'image/bmp',
+      'application/pdf',
+    ],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'pdf'],
+    formatBadges: ['IMG → XLSX', '表格识别', 'CSV'],
+    dropPriority: 89,
+    name: { en: 'Image to Excel (.xlsx)', zh: '图片转 Excel 表格' },
+    shortAction: { en: 'Extract Table to .XLSX', zh: '识别表格转 .XLSX' },
+    description: {
+      en: 'Recognize bordered & borderless tables from screenshots, photos, or PDFs locally — edit live and export styled .xlsx / .csv.',
+      zh: '纯本地识别表格截图/照片/PDF（支持有框表、无框表、三线表），支持在线校对单元格与灵敏度重排，一键导出带样式的 .xlsx / .csv。',
+    },
+    keywords: {
+      en: [
+        'excel', 'xlsx', 'table', 'spreadsheet', 'csv', 'tsv', 'ocr', 'image to excel',
+        'photo to excel', 'pdf to excel', 'grid', 'rows', 'columns', 'wps',
+      ],
+      zh: [
+        'excel', 'xlsx', '表格', '图片转表格', '图片转excel', '图转excel', '表格识别', '识表',
+        '转xlsx', 'csv', '电子表格', '报表', '账单', '三线表', 'ocr', 'wps', 'pdf转excel',
+      ],
+    },
+    component: ImageToExcelTool,
+  },
   // D. OCR & Developer Tools (2)
   {
     id: 'local-ocr',
@@ -695,6 +732,7 @@ function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: 
     else if (tool.id === 'id-photo') score = 90;
     else if (tool.id === 'doc-scanner') score = 88;
     else if (tool.id === 'local-ocr') score = 86;
+    else if (tool.id === 'image-to-excel') score = 85;
     else if (tool.id === 'screenshot-beautifier') score = 84;
     else if (tool.id === 'exif-scrubber') score = 80;
     else if (tool.id === 'images-to-pdf') score = 76;
@@ -704,6 +742,7 @@ function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: 
   } else if (isPdf) {
     if (tool.id === 'invoice-layout') score = 96;
     else if (tool.id === 'file-to-markdown') score = 88;
+    else if (tool.id === 'image-to-excel') score = 86;
   }
 
   if (pinnedIds?.has(tool.id)) {

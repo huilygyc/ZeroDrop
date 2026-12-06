@@ -14,7 +14,12 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
-import { runPaddleOcrOnCanvas, type OcrBoxLine } from '../../lib/ocr';
+import {
+  runPaddleOcrOnCanvas,
+  runTesseractOcrOnCanvas,
+  warmupPaddleOcr,
+  type OcrBoxLine,
+} from '../../lib/ocr';
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
@@ -134,6 +139,7 @@ export default function LocalOcrTool({
   const [statusLabel, setStatusLabel] = useState('');
   const [detectedLines, setDetectedLines] = useState<OcrBoxLine[]>([]);
   const [extractedText, setExtractedText] = useState('');
+  const [usedCompatEngine, setUsedCompatEngine] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedLineIdx, setCopiedLineIdx] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -226,10 +232,12 @@ export default function LocalOcrTool({
       setError(null);
       setExtractedText('');
       setDetectedLines([]);
+      setUsedCompatEngine(false);
       setCropRect(null);
       setCropMode(false);
       setProgress(0);
       setImageLoading(true);
+      warmupPaddleOcr();
 
       const pdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
       setFile(f);
@@ -362,6 +370,7 @@ export default function LocalOcrTool({
     setRunning(true);
     setError(null);
     setDetectedLines([]);
+    setUsedCompatEngine(false);
     setProgress(4);
     setStatusLabel(
       locale === 'zh' ? '正在启动本地离线识别引擎...' : 'Starting local OCR engine...'
@@ -372,20 +381,25 @@ export default function LocalOcrTool({
     try {
       if (engineMode === 'ppocr-v4') {
         const stageText = (stage: string, detail?: string) => {
+          if (stage === 'compat-fallback') {
+            return locale === 'zh'
+              ? '当前系统不支持 WASM SIMD，已自动切换为兼容识字引擎（中英双语）...'
+              : 'WASM SIMD unavailable on this device — switching to compatibility OCR engine...';
+          }
           if (stage === 'downloading') {
             return locale === 'zh'
-              ? '加载本地 PaddleOCR v4 模型（首次需数秒，离线可用）...'
-              : 'Loading PaddleOCR v4 models (~15 MB, cached for offline use)...';
+              ? '加载本地 OCR 识字模型（首次需数秒，离线可用）...'
+              : 'Loading local OCR models (cached for offline use)...';
           }
           if (stage === 'initializing') {
-            return locale === 'zh' ? '正在初始化本地 ONNX 推理引擎...' : 'Initializing ONNX Runtime...';
+            return locale === 'zh' ? '正在初始化本地推理引擎...' : 'Initializing local OCR engine...';
           }
           if (stage === 'detecting') {
             return locale === 'zh' ? '正在检测图片中的文字区域 (DBNet)...' : 'Detecting text regions (DBNet)...';
           }
           return locale === 'zh'
-            ? `正在高精度识别中英文文字${detail ? ` (${detail} 行)` : ' (SVTR)'}...`
-            : `Recognizing text lines${detail ? ` (${detail})` : ' (SVTR)'}...`;
+            ? `正在高精度识别中英文文字${detail ? ` (${detail} 行)` : ''}...`
+            : `Recognizing text lines${detail ? ` (${detail})` : ''}...`;
         };
 
         if (isPdf) {
@@ -408,6 +422,7 @@ export default function LocalOcrTool({
                     setStatusLabel(`${stageText(st, detail)} · 第 ${p}/${maxPages} 页`);
                   }
                 );
+                if (res.engine === 'tesseract') setUsedCompatEngine(true);
                 if (p === 1) page1Lines = res.lines;
                 if (res.text) {
                   allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
@@ -434,6 +449,7 @@ export default function LocalOcrTool({
                 setStatusLabel(stageText(st, detail));
               }
             );
+            if (res.engine === 'tesseract') setUsedCompatEngine(true);
             // Shift detected boxes back into full-image coordinates when cropped
             const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
               ...line,
@@ -457,30 +473,39 @@ export default function LocalOcrTool({
         }
         setProgress(100);
       } else {
-        // Optional Japanese fallback via Tesseract.js
-        setStatusLabel(
-          locale === 'zh' ? '正在加载日语 OCR 模型...' : 'Loading Japanese OCR model...'
-        );
-        const { createWorker } = await import('tesseract.js');
-        const worker = await createWorker('jpn+eng', 1, {
-          logger: (m) => {
-            if (m.status === 'recognizing text') {
-              setProgress(Math.max(10, Math.min(99, Math.round(m.progress * 100))));
-            }
-          },
-        });
-        const { canvas } = getActiveImageCanvas();
+        // Dedicated Japanese + English mode via Tesseract.js (also Android 7-9 non-SIMD compatible)
+        const { canvas, offsetX, offsetY } = getActiveImageCanvas();
         const isTempCrop = canvas !== baseCanvasRef.current;
         try {
-          const { data } = await worker.recognize(canvas);
-          setExtractedText((data.text || '').trim());
+          const res = await runTesseractOcrOnCanvas(
+            canvas,
+            'jpn+eng',
+            0.25,
+            (pct, st) => {
+              setProgress(pct);
+              setStatusLabel(
+                st === 'recognizing'
+                  ? locale === 'zh'
+                    ? '正在识别日语 / 英文文字...'
+                    : 'Recognizing Japanese / English text...'
+                  : locale === 'zh'
+                    ? '正在加载日语 OCR 模型...'
+                    : 'Loading Japanese OCR model...'
+              );
+            }
+          );
+          const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
+            ...line,
+            box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
+          }));
+          setDetectedLines(shiftedLines);
+          setExtractedText(res.text);
           setProgress(100);
         } finally {
           if (isTempCrop) {
             canvas.width = 0;
             canvas.height = 0;
           }
-          await worker.terminate();
         }
       }
 
@@ -540,6 +565,7 @@ export default function LocalOcrTool({
     setImageLoading(false);
     setDetectedLines([]);
     setExtractedText('');
+    setUsedCompatEngine(false);
     setCropRect(null);
     setCropMode(false);
     setError(null);
@@ -768,6 +794,11 @@ export default function LocalOcrTool({
               {extractedText && (
                 <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   {extractedText.length} {locale === 'zh' ? '字' : 'chars'}
+                </span>
+              )}
+              {usedCompatEngine && (
+                <span className="rounded-md bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  {locale === 'zh' ? '旧机型兼容引擎' : 'Compat Engine'}
                 </span>
               )}
             </div>

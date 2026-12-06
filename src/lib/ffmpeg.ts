@@ -3,14 +3,243 @@ import { fetchFile } from '@ffmpeg/util';
 import { Capacitor } from '@capacitor/core';
 
 const CORE_VERSION = '0.12.10';
-const CDN_BASES = [
+const CDN_BASES_ESM = [
   `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${CORE_VERSION}/dist/esm`,
   `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`,
 ];
+const CDN_BASES_UMD = [
+  `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${CORE_VERSION}/dist/umd`,
+  `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/umd`,
+];
 const CACHE_NAME = `zerodrop-ffmpeg-core-${CORE_VERSION}`;
 
-let ffmpegInstance: FFmpeg | null = null;
-let loadPromise: Promise<FFmpeg> | null = null;
+interface FFmpegProgressEvent {
+  progress: number;
+  time: number;
+}
+interface FFmpegLogEvent {
+  message: string;
+}
+
+interface FFmpegLike {
+  loaded: boolean;
+  on(event: 'progress', cb: (e: FFmpegProgressEvent) => void): void;
+  on(event: 'log', cb: (e: FFmpegLogEvent) => void): void;
+  off(event: 'progress', cb: (e: FFmpegProgressEvent) => void): void;
+  off(event: 'log', cb: (e: FFmpegLogEvent) => void): void;
+  load(config: { coreURL: string; wasmURL: string }): Promise<unknown>;
+  writeFile(path: string, data: Uint8Array | string): Promise<unknown>;
+  exec(args: string[]): Promise<number>;
+  readFile(path: string): Promise<Uint8Array | string>;
+  deleteFile(path: string): Promise<unknown>;
+  terminate(): void;
+}
+
+let cachedModuleWorkerSupport: boolean | null = null;
+
+/**
+ * Detects whether the current WebView/browser supports `{ type: 'module' }` DedicatedWorkers
+ * (Chrome 80+ / Android 10+). Android 7–9 WebViews (Chrome 66–79) return false.
+ */
+export function supportsModuleWorker(): boolean {
+  if (cachedModuleWorkerSupport !== null) return cachedModuleWorkerSupport;
+  if (typeof Worker === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') {
+    cachedModuleWorkerSupport = false;
+    return false;
+  }
+  let url = '';
+  let w: Worker | null = null;
+  try {
+    url = URL.createObjectURL(new Blob([''], { type: 'text/javascript' }));
+    w = new Worker(url, { type: 'module' });
+    cachedModuleWorkerSupport = true;
+  } catch {
+    cachedModuleWorkerSupport = false;
+  } finally {
+    try {
+      w?.terminate();
+    } catch {
+      // ignore
+    }
+    if (url) URL.revokeObjectURL(url);
+  }
+  return cachedModuleWorkerSupport;
+}
+
+const CLASSIC_FFMPEG_WORKER_SCRIPT = `
+var ffmpeg = null;
+self.onmessage = async function (ev) {
+  var msg = ev.data || {};
+  var id = msg.id;
+  var type = msg.type;
+  var payload = msg.data || {};
+  var trans = [];
+  var out = null;
+  try {
+    if (type === 'LOAD') {
+      var first = !ffmpeg;
+      importScripts(payload.coreURL);
+      if (typeof self.createFFmpegCore !== 'function') {
+        throw new Error('Failed to load classic UMD createFFmpegCore');
+      }
+      var encoded = btoa(JSON.stringify({ wasmURL: payload.wasmURL }));
+      ffmpeg = await self.createFFmpegCore({
+        mainScriptUrlOrBlob: payload.coreURL + '#' + encoded,
+      });
+      ffmpeg.setLogger(function (d) {
+        self.postMessage({ type: 'LOG', data: d });
+      });
+      ffmpeg.setProgress(function (d) {
+        self.postMessage({ type: 'PROGRESS', data: d });
+      });
+      out = first;
+    } else {
+      if (!ffmpeg) throw new Error('FFmpeg core not loaded');
+      if (type === 'EXEC') {
+        ffmpeg.setTimeout(typeof payload.timeout === 'number' ? payload.timeout : -1);
+        ffmpeg.exec.apply(ffmpeg, payload.args || []);
+        out = ffmpeg.ret;
+        ffmpeg.reset();
+      } else if (type === 'WRITE_FILE') {
+        ffmpeg.FS.writeFile(payload.path, payload.data);
+        out = true;
+      } else if (type === 'READ_FILE') {
+        out = ffmpeg.FS.readFile(payload.path);
+        if (out instanceof Uint8Array) trans.push(out.buffer);
+      } else if (type === 'DELETE_FILE') {
+        ffmpeg.FS.unlink(payload.path);
+        out = true;
+      } else {
+        throw new Error('Unknown FFmpeg worker command: ' + type);
+      }
+    }
+    self.postMessage({ id: id, type: type, data: out }, trans);
+  } catch (err) {
+    self.postMessage({
+      id: id,
+      type: 'ERROR',
+      data: err && err.message ? err.message : String(err),
+    });
+  }
+};
+`;
+
+/**
+ * Classic (non-module) DedicatedWorker FFmpeg client for Android 7–9 WebViews (Chrome 66–79)
+ * that throw `Module scripts are not supported on DedicatedWorker yet`.
+ */
+class ClassicFFmpegClient implements FFmpegLike {
+  loaded = false;
+  private worker: Worker | null = null;
+  private workerBlobUrl: string | null = null;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private progressCbs: Array<(e: FFmpegProgressEvent) => void> = [];
+  private logCbs: Array<(e: FFmpegLogEvent) => void> = [];
+
+  private ensureWorker(): Worker {
+    if (this.worker) return this.worker;
+    this.workerBlobUrl = URL.createObjectURL(
+      new Blob([CLASSIC_FFMPEG_WORKER_SCRIPT], { type: 'text/javascript' })
+    );
+    const w = new Worker(this.workerBlobUrl);
+    w.onmessage = (ev: MessageEvent) => {
+      const msg = ev.data || {};
+      if (msg.type === 'PROGRESS') {
+        this.progressCbs.forEach((cb) => cb(msg.data));
+        return;
+      }
+      if (msg.type === 'LOG') {
+        this.logCbs.forEach((cb) => cb(msg.data));
+        return;
+      }
+      const p = this.pending.get(msg.id);
+      if (!p) return;
+      this.pending.delete(msg.id);
+      if (msg.type === 'ERROR') {
+        p.reject(new Error(String(msg.data || 'FFmpeg worker error')));
+      } else {
+        if (msg.type === 'LOAD') this.loaded = true;
+        p.resolve(msg.data);
+      }
+    };
+    w.onerror = (err) => {
+      const e = new Error(err.message || 'Classic FFmpeg worker crashed');
+      for (const [, p] of this.pending) p.reject(e);
+      this.pending.clear();
+    };
+    this.worker = w;
+    return w;
+  }
+
+  private send<T>(type: string, data: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> {
+    const w = this.ensureWorker();
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      w.postMessage({ id, type, data }, transfer);
+    });
+  }
+
+  on(event: 'progress', cb: (e: FFmpegProgressEvent) => void): void;
+  on(event: 'log', cb: (e: FFmpegLogEvent) => void): void;
+  on(event: 'progress' | 'log', cb: ((e: FFmpegProgressEvent) => void) | ((e: FFmpegLogEvent) => void)): void {
+    if (event === 'progress') this.progressCbs.push(cb as (e: FFmpegProgressEvent) => void);
+    else this.logCbs.push(cb as (e: FFmpegLogEvent) => void);
+  }
+
+  off(event: 'progress', cb: (e: FFmpegProgressEvent) => void): void;
+  off(event: 'log', cb: (e: FFmpegLogEvent) => void): void;
+  off(event: 'progress' | 'log', cb: ((e: FFmpegProgressEvent) => void) | ((e: FFmpegLogEvent) => void)): void {
+    if (event === 'progress') this.progressCbs = this.progressCbs.filter((f) => f !== cb);
+    else this.logCbs = this.logCbs.filter((f) => f !== cb);
+  }
+
+  load(config: { coreURL: string; wasmURL: string }): Promise<unknown> {
+    return this.send('LOAD', config);
+  }
+
+  writeFile(path: string, data: Uint8Array | string): Promise<unknown> {
+    if (data instanceof Uint8Array) {
+      const copy = data.slice();
+      return this.send('WRITE_FILE', { path, data: copy }, [copy.buffer]);
+    }
+    return this.send('WRITE_FILE', { path, data });
+  }
+
+  exec(args: string[]): Promise<number> {
+    return this.send<number>('EXEC', { args, timeout: -1 });
+  }
+
+  readFile(path: string): Promise<Uint8Array | string> {
+    return this.send<Uint8Array | string>('READ_FILE', { path });
+  }
+
+  deleteFile(path: string): Promise<unknown> {
+    return this.send('DELETE_FILE', { path });
+  }
+
+  terminate(): void {
+    this.loaded = false;
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // ignore
+      }
+      this.worker = null;
+    }
+    if (this.workerBlobUrl) {
+      URL.revokeObjectURL(this.workerBlobUrl);
+      this.workerBlobUrl = null;
+    }
+    for (const [, p] of this.pending) p.reject(new Error('FFmpeg terminated'));
+    this.pending.clear();
+  }
+}
+
+let ffmpegInstance: FFmpegLike | null = null;
+let loadPromise: Promise<FFmpegLike> | null = null;
 let taskQueue: Promise<unknown> = Promise.resolve();
 
 export const VIDEO_LARGE_FILE_THRESHOLD = 300 * 1024 * 1024; // 300 MB
@@ -24,7 +253,9 @@ export function isFFmpegLoaded(): boolean {
 }
 
 async function fetchWithProgressAndCache(
-  filename: string,
+  localFilename: string,
+  cdnFilename: string,
+  cdnBases: string[],
   mimeType: string,
   onFraction?: (fraction: number) => void
 ): Promise<string> {
@@ -32,22 +263,32 @@ async function fetchWithProgressAndCache(
     /\/$/,
     ''
   );
-  // In packaged Electron desktop (.exe / .dmg) or native Android (.apk), serve bundled local /ffmpeg/ first
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+  // In packaged Electron desktop (.exe / .dmg), native Android (.apk), or local preview, serve bundled local /ffmpeg/ first
   const hasLocalBundled =
     typeof window !== 'undefined' &&
-    (Boolean(window.zeroDropDesktop?.hasBundledFFmpeg) || Capacitor.isNativePlatform());
+    (Boolean(window.zeroDropDesktop?.hasBundledFFmpeg) ||
+      Capacitor.isNativePlatform() ||
+      isLocalHost);
   const localBundledBase = hasLocalBundled ? `${window.location.origin}/ffmpeg` : null;
 
-  const bases = [
-    ...(localBundledBase ? [localBundledBase] : []),
-    ...(overrideBase ? [overrideBase] : []),
-    ...CDN_BASES,
-  ];
+  const candidates: Array<{ url: string; isSameOrigin: boolean }> = [];
+  if (localBundledBase) {
+    candidates.push({ url: `${localBundledBase}/${localFilename}`, isSameOrigin: true });
+  }
+  if (overrideBase) {
+    candidates.push({ url: `${overrideBase}/${cdnFilename}`, isSameOrigin: false });
+  }
+  for (const base of cdnBases) {
+    candidates.push({ url: `${base}/${cdnFilename}`, isSameOrigin: false });
+  }
 
-  // 1. Check Cache Storage first for instant & offline loads
+  // 1. Check Cache Storage first for instant & offline remote loads (skip slow cache lookup when bundled locally)
   const cacheSupported = typeof caches !== 'undefined';
-  const cacheKey = `https://zerodrop.local/ffmpeg-core/${CORE_VERSION}/${filename}`;
-  if (cacheSupported) {
+  const cacheKey = `https://zerodrop.local/ffmpeg-core/${CORE_VERSION}/${localFilename}`;
+  if (!localBundledBase && cacheSupported) {
     try {
       const cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(cacheKey);
@@ -63,15 +304,14 @@ async function fetchWithProgressAndCache(
 
   // 2. Fetch across local/CDN bases with real streaming download progress + connection timeout
   let lastError: unknown = null;
-  for (const base of bases) {
-    const url = `${base}/${filename}`;
+  for (const { url, isSameOrigin } of candidates) {
     const timeoutCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const connectTimer = timeoutCtrl
       ? window.setTimeout(() => timeoutCtrl.abort(), 20000)
       : undefined;
     try {
       const response = await fetch(url, {
-        mode: 'cors',
+        ...(isSameOrigin ? {} : { mode: 'cors' as RequestMode }),
         signal: timeoutCtrl?.signal,
       });
       if (connectTimer !== undefined) window.clearTimeout(connectTimer);
@@ -110,7 +350,7 @@ async function fetchWithProgressAndCache(
 
       const blob = new Blob([buffer as BlobPart], { type: mimeType });
 
-      if (cacheSupported) {
+      if (!isSameOrigin && cacheSupported) {
         try {
           const cache = await caches.open(CACHE_NAME);
           await cache.put(
@@ -132,7 +372,7 @@ async function fetchWithProgressAndCache(
   }
 
   throw new Error(
-    `Failed to load FFmpeg core (${filename}). Check your internet connection on first use. Details: ${
+    `Failed to load FFmpeg core (${localFilename}). Check your internet connection on first use. Details: ${
       lastError instanceof Error ? lastError.message : String(lastError)
     }`
   );
@@ -140,8 +380,9 @@ async function fetchWithProgressAndCache(
 
 /**
  * Lazily loads the singleton single-threaded @ffmpeg/core WebAssembly engine.
+ * Automatically uses a Classic non-module Worker + UMD core on Android 7–9 / Chrome < 80!
  */
-export async function loadFFmpeg(onLoadProgress?: (percent: number) => void): Promise<FFmpeg> {
+export async function loadFFmpeg(onLoadProgress?: (percent: number) => void): Promise<FFmpegLike> {
   if (ffmpegInstance?.loaded) {
     onLoadProgress?.(100);
     return ffmpegInstance;
@@ -152,37 +393,70 @@ export async function loadFFmpeg(onLoadProgress?: (percent: number) => void): Pr
   }
 
   loadPromise = (async () => {
-    const instance = new FFmpeg();
-    let jsFrac = 0;
-    let wasmFrac = 0;
-    const emit = () => {
-      const combined = jsFrac * 0.05 + wasmFrac * 0.95;
-      onLoadProgress?.(Math.min(99, Math.round(combined * 100)));
+    const loadWithMode = async (useClassic: boolean): Promise<FFmpegLike> => {
+      const instance: FFmpegLike = useClassic
+        ? new ClassicFFmpegClient()
+        : (new FFmpeg() as unknown as FFmpegLike);
+      let jsFrac = 0;
+      let wasmFrac = 0;
+      const emit = () => {
+        const combined = jsFrac * 0.05 + wasmFrac * 0.95;
+        onLoadProgress?.(Math.min(99, Math.round(combined * 100)));
+      };
+
+      const [coreURL, wasmURL] = await Promise.all([
+        fetchWithProgressAndCache(
+          useClassic ? 'ffmpeg-core-umd.js' : 'ffmpeg-core.js',
+          'ffmpeg-core.js',
+          useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
+          'text/javascript',
+          (f) => {
+            jsFrac = f;
+            emit();
+          }
+        ),
+        fetchWithProgressAndCache(
+          'ffmpeg-core.wasm',
+          'ffmpeg-core.wasm',
+          useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
+          'application/wasm',
+          (f) => {
+            wasmFrac = f;
+            emit();
+          }
+        ),
+      ]);
+
+      try {
+        await instance.load({
+          coreURL,
+          wasmURL,
+        });
+        return instance;
+      } finally {
+        URL.revokeObjectURL(coreURL);
+        URL.revokeObjectURL(wasmURL);
+      }
     };
 
-    const [coreURL, wasmURL] = await Promise.all([
-      fetchWithProgressAndCache('ffmpeg-core.js', 'text/javascript', (f) => {
-        jsFrac = f;
-        emit();
-      }),
-      fetchWithProgressAndCache('ffmpeg-core.wasm', 'application/wasm', (f) => {
-        wasmFrac = f;
-        emit();
-      }),
-    ]);
-
+    const preferClassic = !supportsModuleWorker();
+    let loadedInstance: FFmpegLike;
     try {
-      await instance.load({
-        coreURL,
-        wasmURL,
-      });
-      ffmpegInstance = instance;
-      onLoadProgress?.(100);
-      return instance;
-    } finally {
-      URL.revokeObjectURL(coreURL);
-      URL.revokeObjectURL(wasmURL);
+      loadedInstance = await loadWithMode(preferClassic);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Automatic fallback if an older WebView unexpectedly rejects module workers at runtime
+      if (!preferClassic && /Module scripts are not supported|DedicatedWorker/i.test(msg)) {
+        cachedModuleWorkerSupport = false;
+        loadedInstance = await loadWithMode(true);
+      } else {
+        throw err;
+      }
     }
+
+    ffmpegInstance = loadedInstance;
+    onLoadProgress?.(100);
+    return loadedInstance;
   })().catch((err) => {
     loadPromise = null;
     ffmpegInstance = null;

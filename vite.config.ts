@@ -6,19 +6,59 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 function localOcrModelsPlugin(): Plugin {
   const ocrDir = path.resolve('node_modules/@gutenye/ocr-models/assets');
-  const handler = (req: { url?: string }, res: { statusCode: number; setHeader: (k: string, v: string | number) => void; end: (b?: Buffer) => void }, next: () => void) => {
-    if (!req.url || !req.url.startsWith('/ocr/')) return next();
-    const file = path.basename(req.url.split('?')[0]);
-    const full = path.join(ocrDir, file);
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return next();
+  const ortDir = path.resolve('node_modules/onnxruntime-web/dist');
+  const ffEsmDir = path.resolve('node_modules/@ffmpeg/core/dist/esm');
+  const ffUmdDir = path.resolve('node_modules/@ffmpeg/core/dist/umd');
+  const tessWorker = path.resolve('node_modules/tesseract.js/dist/worker.min.js');
+  const tessCoreDir = path.resolve('node_modules/tesseract.js-core');
+
+  const serveFile = (
+    res: { statusCode: number; setHeader: (k: string, v: string | number) => void; end: (b?: Buffer) => void },
+    full: string,
+    file: string
+  ) => {
     const data = fs.readFileSync(full);
     res.statusCode = 200;
     res.setHeader(
       'Content-Type',
-      file.endsWith('.txt') ? 'text/plain; charset=utf-8' : 'application/octet-stream'
+      file.endsWith('.js') || file.endsWith('.mjs')
+        ? 'application/javascript; charset=utf-8'
+        : file.endsWith('.wasm')
+          ? 'application/wasm'
+          : file.endsWith('.txt')
+            ? 'text/plain; charset=utf-8'
+            : 'application/octet-stream'
     );
     res.setHeader('Content-Length', data.byteLength);
     res.end(data);
+  };
+
+  const handler = (
+    req: { url?: string },
+    res: { statusCode: number; setHeader: (k: string, v: string | number) => void; end: (b?: Buffer) => void },
+    next: () => void
+  ) => {
+    if (!req.url) return next();
+    const cleanUrl = req.url.split('?')[0];
+    const file = path.basename(cleanUrl);
+
+    if (cleanUrl.startsWith('/ocr/')) {
+      const full = path.join(ocrDir, file);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return serveFile(res, full, file);
+    } else if (cleanUrl.startsWith('/ort/')) {
+      const full = path.join(ortDir, file);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return serveFile(res, full, file);
+    } else if (cleanUrl.startsWith('/ffmpeg/')) {
+      const full =
+        file === 'ffmpeg-core-umd.js'
+          ? path.join(ffUmdDir, 'ffmpeg-core.js')
+          : path.join(ffEsmDir, file);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return serveFile(res, full, file);
+    } else if (cleanUrl.startsWith('/tesseract/')) {
+      const full = file === 'worker.min.js' ? tessWorker : path.join(tessCoreDir, file);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return serveFile(res, full, file);
+    }
+    return next();
   };
   return {
     name: 'zerodrop-local-ocr-models',
@@ -27,6 +67,18 @@ function localOcrModelsPlugin(): Plugin {
     },
     configurePreviewServer(server) {
       server.middlewares.use(handler);
+    },
+    writeBundle(options) {
+      // Emit lean CPU WASM runtime (12.6 MB vs 24 MB JSEP) into dist/ort/ for zero-CDN web, Electron & Android APK
+      const outDir = options.dir ? path.resolve(options.dir) : path.resolve('dist');
+      const destOrtDir = path.join(outDir, 'ort');
+      fs.mkdirSync(destOrtDir, { recursive: true });
+      for (const f of ['ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) {
+        const src = path.join(ortDir, f);
+        if (fs.existsSync(src)) {
+          fs.copyFileSync(src, path.join(destOrtDir, f));
+        }
+      }
     },
   };
 }
@@ -123,8 +175,11 @@ export default defineConfig({
       },
     }),
   ],
+  worker: {
+    format: 'iife',
+  },
   optimizeDeps: {
-    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util', 'onnxruntime-web'],
+    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util', 'onnxruntime-web', 'onnxruntime-web/wasm'],
   },
   build: {
     target: ['es2018', 'chrome66'],

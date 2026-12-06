@@ -1,14 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-// 1. Bundle offline @ffmpeg/core into Android assets
-const ffSrcDir = path.resolve('node_modules/@ffmpeg/core/dist/esm');
+// 1. Bundle offline @ffmpeg/core (both ESM and UMD classic worker for Android 7-9) into Android assets
+const ffEsmDir = path.resolve('node_modules/@ffmpeg/core/dist/esm');
+const ffUmdDir = path.resolve('node_modules/@ffmpeg/core/dist/umd');
 const ffDestDir = path.resolve('android/app/src/main/assets/public/ffmpeg');
 fs.mkdirSync(ffDestDir, { recursive: true });
 for (const file of ['ffmpeg-core.js', 'ffmpeg-core.wasm']) {
-  const from = path.join(ffSrcDir, file);
+  const from = path.join(ffEsmDir, file);
   const to = path.join(ffDestDir, file);
   if (fs.existsSync(from)) fs.copyFileSync(from, to);
+}
+const umdJs = path.join(ffUmdDir, 'ffmpeg-core.js');
+if (fs.existsSync(umdJs)) {
+  fs.copyFileSync(umdJs, path.join(ffDestDir, 'ffmpeg-core-umd.js'));
 }
 
 // 2. Bundle offline PaddleOCR PP-OCRv4 models into Android assets
@@ -25,4 +30,18 @@ for (const file of [
   if (fs.existsSync(from)) fs.copyFileSync(from, to);
 }
 
-console.log('[ZeroDrop] Bundled offline @ffmpeg/core and PP-OCRv4 models into Android assets.');
+// 3. Bundle non-SIMD classic Tesseract.js worker & LSTM core for Android 7-9 WebViews without WASM SIMD
+const tessDestDir = path.resolve('android/app/src/main/assets/public/tesseract');
+fs.mkdirSync(tessDestDir, { recursive: true });
+const tessCopies = [
+  [path.resolve('node_modules/tesseract.js/dist/worker.min.js'), 'worker.min.js'],
+  [path.resolve('node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js'), 'tesseract-core-lstm.wasm.js'],
+  [path.resolve('node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js'), 'tesseract-core-simd-lstm.wasm.js'],
+];
+for (const [from, destName] of tessCopies) {
+  if (fs.existsSync(from)) {
+    fs.copyFileSync(from, path.join(tessDestDir, destName));
+  }
+}
+
+console.log('[ZeroDrop] Bundled offline @ffmpeg/core (ESM+UMD), PP-OCRv4, and Android 7-9 non-SIMD Tesseract core.');
