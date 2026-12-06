@@ -1,0 +1,44 @@
+name: PR & Branch Quality Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+      - future
+  push:
+    branches:
+      - main
+      - future
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Verify lean ONNX WASM & Android asset sync script
+        run: |
+          test -f dist/ort/ort-wasm-simd-threaded.wasm
+          test -f dist/ort/ort-wasm-simd-threaded.mjs
+          node scripts/sync-android-ffmpeg.mjs
