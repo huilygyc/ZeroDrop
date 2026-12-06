@@ -1,7 +1,7 @@
 node_modules
 dist
 dist-ssr
-release
+/release/
 *.local
 .DS_Store
 .vscode/*
