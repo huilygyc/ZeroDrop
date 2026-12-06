@@ -61,12 +61,20 @@ async function fetchWithProgressAndCache(
     }
   }
 
-  // 2. Fetch across local/CDN bases with real streaming download progress
+  // 2. Fetch across local/CDN bases with real streaming download progress + connection timeout
   let lastError: unknown = null;
   for (const base of bases) {
     const url = `${base}/${filename}`;
+    const timeoutCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const connectTimer = timeoutCtrl
+      ? window.setTimeout(() => timeoutCtrl.abort(), 20000)
+      : undefined;
     try {
-      const response = await fetch(url, { mode: 'cors' });
+      const response = await fetch(url, {
+        mode: 'cors',
+        signal: timeoutCtrl?.signal,
+      });
+      if (connectTimer !== undefined) window.clearTimeout(connectTimer);
       if (!response.ok) {
         throw new Error(`HTTP ${response.status} for ${url}`);
       }
@@ -118,6 +126,7 @@ async function fetchWithProgressAndCache(
 
       return URL.createObjectURL(blob);
     } catch (err) {
+      if (connectTimer !== undefined) window.clearTimeout(connectTimer);
       lastError = err;
     }
   }
@@ -323,6 +332,15 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
 
       options.onProgress?.(100);
       return new Blob([bytes as BlobPart], { type: options.outputMime });
+    } catch (err) {
+      // Self-heal if a corrupt input or codec ever triggers a WebAssembly memory trap
+      if (
+        (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) ||
+        (err instanceof Error && /memory access out of bounds|unreachable/i.test(err.message))
+      ) {
+        resetFFmpeg();
+      }
+      throw err;
     } finally {
       options.signal?.removeEventListener('abort', abortHandler);
       try {

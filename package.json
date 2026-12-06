@@ -1,7 +1,7 @@
 {
   "name": "zerodrop",
   "private": true,
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "100% local, zero-upload universal file toolkit powered by WebAssembly.",
   "author": "ZeroDrop Contributors <2643665748@qq.com>",
   "homepage": "https://github.com/huilygyc/ZeroDrop",

@@ -72,14 +72,34 @@ const WATERMARK_COLORS = [
 ];
 
 async function decodeImageEl(file: File | Blob): Promise<HTMLImageElement> {
-  const url = URL.createObjectURL(file);
+  let blob: Blob = file;
+  if (file instanceof File && (!file.type || file.type === 'application/octet-stream')) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const map: Record<string, string> = {
+      avif: 'image/avif',
+      webp: 'image/webp',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      bmp: 'image/bmp',
+      gif: 'image/gif',
+    };
+    if (map[ext]) blob = new Blob([file], { type: map[ext] });
+  }
+  const url = URL.createObjectURL(blob);
   return new Promise((resolve, reject) => {
     const img = new Image();
+    const timer = window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Image decode timeout'));
+    }, 12000);
     img.onload = () => {
+      window.clearTimeout(timer);
       URL.revokeObjectURL(url);
       resolve(img);
     };
     img.onerror = () => {
+      window.clearTimeout(timer);
       URL.revokeObjectURL(url);
       reject(new Error('Image decode failed'));
     };
@@ -168,10 +188,24 @@ export default function ImageStudioTool({
 
   const addMoreRef = useRef<HTMLInputElement>(null);
   const thumbUrlsRef = useRef<string[]>([]);
+  const cropBaseCacheRef = useRef<{
+    img: HTMLImageElement;
+    rotation: number;
+    flipH: boolean;
+    flipV: boolean;
+    canvas: HTMLCanvasElement;
+  } | null>(null);
+  const decodedItemCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   useUnmountCleanup(() => {
     for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
     thumbUrlsRef.current = [];
+    if (cropBaseCacheRef.current) {
+      cropBaseCacheRef.current.canvas.width = 0;
+      cropBaseCacheRef.current.canvas.height = 0;
+      cropBaseCacheRef.current = null;
+    }
+    decodedItemCacheRef.current.clear();
   });
 
   const loadSingleImage = useCallback(async (f: File) => {
@@ -320,77 +354,110 @@ export default function ImageStudioTool({
     [flipH, flipV, rotation]
   );
 
-  // Repaint Crop Editor Canvas
+  // Repaint Crop Editor Canvas (caches display-sized rotated/flipped base so dragging crop box is locked 60 FPS!)
   useEffect(() => {
     if (tab !== 'crop' || !singleImg || !cropCanvasRef.current) return;
-    const transformed = buildTransformedSource(singleImg);
-    const maxPreview = 1400;
-    const scale = Math.min(1, maxPreview / Math.max(1, transformed.width, transformed.height));
-    const pw = Math.max(1, Math.round(transformed.width * scale));
-    const ph = Math.max(1, Math.round(transformed.height * scale));
+    const rafId = requestAnimationFrame(() => {
+      const canvas = cropCanvasRef.current;
+      if (!canvas || !singleImg) return;
 
-    const canvas = cropCanvasRef.current;
-    canvas.width = pw;
-    canvas.height = ph;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) {
-      transformed.width = 0;
-      transformed.height = 0;
-      return;
-    }
+      let cached = cropBaseCacheRef.current;
+      if (
+        !cached ||
+        cached.img !== singleImg ||
+        cached.rotation !== rotation ||
+        cached.flipH !== flipH ||
+        cached.flipV !== flipV
+      ) {
+        if (cached) {
+          cached.canvas.width = 0;
+          cached.canvas.height = 0;
+        }
+        const iw = singleImg.naturalWidth || singleImg.width;
+        const ih = singleImg.naturalHeight || singleImg.height;
+        const swapped = rotation === 90 || rotation === 270;
+        const tw = swapped ? ih : iw;
+        const th = swapped ? iw : ih;
+        const scale = Math.min(1, 1080 / Math.max(1, tw, th));
+        const pw = Math.max(1, Math.round(tw * scale));
+        const ph = Math.max(1, Math.round(th * scale));
+        const base = document.createElement('canvas');
+        base.width = pw;
+        base.height = ph;
+        const bCtx = base.getContext('2d');
+        if (bCtx) {
+          bCtx.translate(pw / 2, ph / 2);
+          bCtx.rotate((rotation * Math.PI) / 180);
+          bCtx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+          const drawW = swapped ? ph : pw;
+          const drawH = swapped ? pw : ph;
+          bCtx.drawImage(singleImg, -drawW / 2, -drawH / 2, drawW, drawH);
+        }
+        cached = { img: singleImg, rotation, flipH, flipV, canvas: base };
+        cropBaseCacheRef.current = cached;
+      }
 
-    ctx.drawImage(transformed, 0, 0, pw, ph);
-    transformed.width = 0;
-    transformed.height = 0;
+      const pw = cached.canvas.width;
+      const ph = cached.canvas.height;
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const rx = cropRect.x * pw;
-    const ry = cropRect.y * ph;
-    const rw = cropRect.w * pw;
-    const rh = cropRect.h * ph;
+      ctx.drawImage(cached.canvas, 0, 0);
 
-    // Darken exterior
-    ctx.save();
-    ctx.fillStyle = 'rgba(11, 12, 15, 0.52)';
-    ctx.beginPath();
-    ctx.rect(0, 0, pw, ph);
-    ctx.rect(rx, ry, rw, rh);
-    ctx.fill('evenodd');
+      const rx = cropRect.x * pw;
+      const ry = cropRect.y * ph;
+      const rw = cropRect.w * pw;
+      const rh = cropRect.h * ph;
 
-    // Crisp crop border & rule-of-thirds grid
-    ctx.strokeStyle = '#3B82F6';
-    ctx.lineWidth = Math.max(2, pw / 320);
-    ctx.strokeRect(rx, ry, rw, rh);
-
-    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-    ctx.lineWidth = 1;
-    for (let i = 1; i <= 2; i++) {
+      // Darken exterior
+      ctx.save();
+      ctx.fillStyle = 'rgba(11, 12, 15, 0.52)';
       ctx.beginPath();
-      ctx.moveTo(rx + (rw * i) / 3, ry);
-      ctx.lineTo(rx + (rw * i) / 3, ry + rh);
-      ctx.moveTo(rx, ry + (rh * i) / 3);
-      ctx.lineTo(rx + rw, ry + (rh * i) / 3);
-      ctx.stroke();
-    }
+      ctx.rect(0, 0, pw, ph);
+      ctx.rect(rx, ry, rw, rh);
+      ctx.fill('evenodd');
 
-    // 4 Corner handles
-    const hr = Math.max(10, Math.round(Math.min(pw, ph) / 36));
-    const corners = [
-      [rx, ry],
-      [rx + rw, ry],
-      [rx + rw, ry + rh],
-      [rx, ry + rh],
-    ];
-    for (const [cx, cy] of corners) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, hr, 0, Math.PI * 2);
-      ctx.fillStyle = '#2563EB';
-      ctx.fill();
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.stroke();
-    }
-    ctx.restore();
-  }, [tab, singleImg, cropRect, buildTransformedSource]);
+      // Crisp crop border & rule-of-thirds grid
+      ctx.strokeStyle = '#3B82F6';
+      ctx.lineWidth = Math.max(2, pw / 320);
+      ctx.strokeRect(rx, ry, rw, rh);
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1;
+      for (let i = 1; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(rx + (rw * i) / 3, ry);
+        ctx.lineTo(rx + (rw * i) / 3, ry + rh);
+        ctx.moveTo(rx, ry + (rh * i) / 3);
+        ctx.lineTo(rx + rw, ry + (rh * i) / 3);
+        ctx.stroke();
+      }
+
+      // 4 Corner handles
+      const hr = Math.max(10, Math.round(Math.min(pw, ph) / 36));
+      const corners = [
+        [rx, ry],
+        [rx + rw, ry],
+        [rx + rw, ry + rh],
+        [rx, ry + rh],
+      ];
+      for (const [cx, cy] of corners) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, hr, 0, Math.PI * 2);
+        ctx.fillStyle = '#2563EB';
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [tab, singleImg, cropRect, rotation, flipH, flipV]);
 
   const applyAspectPreset = (key: AspectKey) => {
     setAspectKey(key);
@@ -530,7 +597,16 @@ export default function ImageStudioTool({
   const buildStitchedCanvas = useCallback(
     async (maxWidthCap: number): Promise<HTMLCanvasElement | null> => {
       if (items.length === 0) return null;
-      const decoded = await Promise.all(items.map((it) => decodeImageEl(it.file)));
+      const cache = decodedItemCacheRef.current;
+      const decoded = await Promise.all(
+        items.map(async (it) => {
+          const hit = cache.get(it.id);
+          if (hit) return hit;
+          const img = await decodeImageEl(it.file);
+          cache.set(it.id, img);
+          return img;
+        })
+      );
 
       if (stitchDir === 'vertical') {
         const targetW = Math.min(
@@ -741,14 +817,20 @@ export default function ImageStudioTool({
 
   useEffect(() => {
     if (tab !== 'watermark' || !singleImg || !wmCanvasRef.current) return;
-    const built = renderWatermarkedCanvas(singleImg, 1400);
-    const c = wmCanvasRef.current;
-    c.width = built.width;
-    c.height = built.height;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (ctx) ctx.drawImage(built, 0, 0);
-    built.width = 0;
-    built.height = 0;
+    const rafId = requestAnimationFrame(() => {
+      const c = wmCanvasRef.current;
+      if (!c || !singleImg) return;
+      const built = renderWatermarkedCanvas(singleImg, 1000);
+      if (c.width !== built.width || c.height !== built.height) {
+        c.width = built.width;
+        c.height = built.height;
+      }
+      const ctx = c.getContext('2d');
+      if (ctx) ctx.drawImage(built, 0, 0);
+      built.width = 0;
+      built.height = 0;
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [tab, singleImg, renderWatermarkedCanvas]);
 
   const exportWatermarkedBlob = async (): Promise<Blob | null> => {

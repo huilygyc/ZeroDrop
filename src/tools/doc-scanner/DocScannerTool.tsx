@@ -54,6 +54,7 @@ import {
   type ScanFilterId,
 } from '../../lib/documentScanner';
 import { registerBackHandler } from '../../lib/backHandler';
+import { estimateTableAxes, type TableAxes } from '../../lib/scanTableAlignment';
 import { runPaddleOcrOnCanvas } from '../../lib/ocr';
 import { downloadBlob } from '../../lib/format';
 import { ProgressBar } from '../../components/ProgressBar';
@@ -67,10 +68,14 @@ interface ScannedPage {
   name: string;
   rawCanvas: HTMLCanvasElement;
   corners: QuadCorners;
+  tableAxes?: TableAxes;
+  straightenRules?: boolean;
   filter: ScanFilterId;
   strength: number;
   enhancedCanvas: HTMLCanvasElement;
   previewUrl: string;
+  /** True while page is freshly opened in 4-corner crop mode and hasn't been warped/filtered yet */
+  needsEnhance?: boolean;
 }
 
 function ScanPagePreview({ page, locale }: { page: ScannedPage; locale: string }) {
@@ -113,30 +118,37 @@ interface StitchRenderOptions {
 
 function renderStitchedScanCanvas(
   sourcePages: ScannedPage[],
-  opts: StitchRenderOptions
+  opts: StitchRenderOptions,
+  scaleFactor = 1,
+  targetCanvas?: HTMLCanvasElement
 ): HTMLCanvasElement {
-  const out = document.createElement('canvas');
+  const out = targetCanvas ?? document.createElement('canvas');
   if (sourcePages.length === 0) {
     out.width = 1;
     out.height = 1;
     return out;
   }
 
+  const sf = Math.max(0.25, Math.min(1, scaleFactor));
   const { layout, gapPx, outerMargin, gapStyle, showPageNumbers } = opts;
-  const gap = Math.max(0, Math.round(gapPx));
-  const pad = Math.max(0, Math.round(outerMargin));
-  const labelH = showPageNumbers ? 44 : 0;
+  const gap = Math.max(0, Math.round(gapPx * sf));
+  const pad = Math.max(0, Math.round(outerMargin * sf));
+  const labelH = showPageNumbers ? Math.round(44 * sf) : 0;
   const bgFill = gapStyle === 'gray' ? '#ECEFF3' : '#FFFFFF';
 
   const ctxSetup = (w: number, h: number) => {
-    out.width = Math.max(1, Math.round(w));
-    out.height = Math.max(1, Math.round(h));
-    const c = out.getContext('2d', { willReadFrequently: true });
+    const rw = Math.max(1, Math.round(w));
+    const rh = Math.max(1, Math.round(h));
+    if (out.width !== rw || out.height !== rh) {
+      out.width = rw;
+      out.height = rh;
+    }
+    const c = out.getContext('2d', { willReadFrequently: !targetCanvas });
     if (c) {
       c.fillStyle = bgFill;
       c.fillRect(0, 0, out.width, out.height);
       c.imageSmoothingEnabled = true;
-      c.imageSmoothingQuality = 'high';
+      c.imageSmoothingQuality = sf < 0.99 ? 'medium' : 'high';
     }
     return c;
   };
@@ -153,9 +165,9 @@ function renderStitchedScanCanvas(
     ctx.save();
     if (gapStyle === 'gray') {
       ctx.shadowColor = 'rgba(15, 23, 42, 0.11)';
-      ctx.shadowBlur = 14;
+      ctx.shadowBlur = Math.round(14 * sf);
       ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 4;
+      ctx.shadowOffsetY = Math.round(4 * sf);
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(x, y, w, h);
       ctx.shadowColor = 'transparent';
@@ -163,12 +175,12 @@ function renderStitchedScanCanvas(
     ctx.drawImage(src, x, y, w, h);
     if (gapStyle === 'gray') {
       ctx.strokeStyle = '#D5DCE4';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = Math.max(1, 1.5 * sf);
       ctx.strokeRect(x + 0.75, y + 0.75, w - 1.5, h - 1.5);
     }
     if (showPageNumbers) {
       ctx.fillStyle = '#475569';
-      ctx.font = '600 22px system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.font = `600 ${Math.max(11, Math.round(22 * sf))}px system-ui, -apple-system, BlinkMacSystemFont, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(pageNum).padStart(2, '0'), x + w * 0.5, y + h + labelH * 0.52);
@@ -183,11 +195,11 @@ function renderStitchedScanCanvas(
     x2: number,
     y2: number
   ) => {
-    if (gapStyle !== 'dashed' || gap < 6) return;
+    if (gapStyle !== 'dashed' || gap < Math.max(3, Math.round(6 * sf))) return;
     ctx.save();
     ctx.strokeStyle = '#94A3B8';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([10, 8]);
+    ctx.lineWidth = Math.max(1, 2 * sf);
+    ctx.setLineDash([Math.round(10 * sf), Math.round(8 * sf)]);
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
@@ -196,7 +208,7 @@ function renderStitchedScanCanvas(
   };
 
   if (layout === 'vertical') {
-    const targetW = Math.min(1400, Math.max(600, ...sourcePages.map((p) => p.enhancedCanvas.width)));
+    const targetW = Math.round(Math.min(1400, Math.max(600, ...sourcePages.map((p) => p.enhancedCanvas.width))) * sf);
     const heights = sourcePages.map((p) =>
       Math.max(1, Math.round((p.enhancedCanvas.height / Math.max(1, p.enhancedCanvas.width)) * targetW))
     );
@@ -220,7 +232,7 @@ function renderStitchedScanCanvas(
   }
 
   if (layout === 'horizontal') {
-    const targetH = Math.min(1200, Math.max(500, ...sourcePages.map((p) => p.enhancedCanvas.height)));
+    const targetH = Math.round(Math.min(1200, Math.max(500, ...sourcePages.map((p) => p.enhancedCanvas.height))) * sf);
     const widths = sourcePages.map((p) =>
       Math.max(1, Math.round((p.enhancedCanvas.width / Math.max(1, p.enhancedCanvas.height)) * targetH))
     );
@@ -244,15 +256,15 @@ function renderStitchedScanCanvas(
   if (layout === 'grid-2') {
     const cols = 2;
     const rows = Math.ceil(sourcePages.length / cols);
-    const cellW = 640;
+    const cellW = Math.round(640 * sf);
     const rowHeights: number[] = [];
     for (let r = 0; r < rows; r++) {
-      let maxH = 420;
+      let maxH = Math.round(420 * sf);
       for (let c = 0; c < cols; c++) {
         const p = sourcePages[r * cols + c];
         if (!p) continue;
         const h = Math.round((p.enhancedCanvas.height / Math.max(1, p.enhancedCanvas.width)) * cellW);
-        if (h > maxH) maxH = Math.min(1080, h);
+        if (h > maxH) maxH = Math.min(Math.round(1080 * sf), h);
       }
       rowHeights.push(maxH);
     }
@@ -293,11 +305,11 @@ function renderStitchedScanCanvas(
 
   // Standard print-ready A4 sheet imposition (2-up vertical, 2-up horizontal, or 4-up 2x2)
   const isLand = layout === 'a4-2h';
-  const a4W = isLand ? 1754 : 1240;
-  const a4H = isLand ? 1240 : 1754;
+  const a4W = Math.round((isLand ? 1754 : 1240) * sf);
+  const a4H = Math.round((isLand ? 1240 : 1754) * sf);
   const cols = layout === 'a4-2v' ? 1 : 2;
   const rows = layout === 'a4-2h' ? 1 : 2;
-  const outerPad = Math.max(16, pad);
+  const outerPad = Math.max(Math.round(16 * sf), pad);
   const innerGap = Math.max(0, gap);
   const cellW = (a4W - outerPad * 2 - innerGap * (cols - 1)) / cols;
   const cellH = (a4H - outerPad * 2 - innerGap * (rows - 1) - labelH * rows) / rows;
@@ -428,18 +440,26 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   });
 }
 
-function scanThumbnail(canvas: HTMLCanvasElement): string {
+function scanThumbnail(canvas: HTMLCanvasElement, maxSide = 720): string {
   const preview = document.createElement('canvas');
-  const scale = Math.min(1, 900 / Math.max(canvas.width, canvas.height));
+  const scale = Math.min(1, maxSide / Math.max(1, canvas.width, canvas.height));
   preview.width = Math.max(1, Math.round(canvas.width * scale));
   preview.height = Math.max(1, Math.round(canvas.height * scale));
   const ctx = preview.getContext('2d');
   if (!ctx) return '';
-  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, preview.width, preview.height);
+  ctx.imageSmoothingQuality = 'medium';
   ctx.drawImage(canvas, 0, 0, preview.width, preview.height);
-  const url = preview.toDataURL('image/png');
+  const url = preview.toDataURL('image/jpeg', 0.88);
   preview.width = preview.height = 0;
   return url;
+}
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => resolve());
+  });
 }
 
 function defaultDocTitle(locale: 'en' | 'zh'): string {
@@ -543,18 +563,23 @@ export default function DocScannerTool({
   const [stitchShowPageNumbers, setStitchShowPageNumbers] = useState<boolean>(false);
   const [stitchPreviewTab, setStitchPreviewTab] = useState<'board' | 'final'>('board');
   const [stitchExcludedIds, setStitchExcludedIds] = useState<Set<string>>(new Set());
-  const [stitchPreviewUrl, setStitchPreviewUrl] = useState<string | null>(null);
+  const stitchPreviewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const stitchPreviewRafRef = useRef<number | null>(null);
   // Original separate pages backed up when merged into 1 combined page (enables 1-tap Split back to separate images!)
   const [preMergePages, setPreMergePages] = useState<ScannedPage[] | null>(null);
   const mergedPageIdRef = useRef<string | null>(null);
   const [focusReticle, setFocusReticle] = useState<{ x: number; y: number } | null>(null);
 
-  // Unified touch & mouse drag-to-reorder state (works smoothly on Android WebView touchscreens + desktop!)
+  // Unified touch & mouse drag-to-reorder state (moves floating ghost via GPU transform ref, zero 60Hz React re-renders!)
   const [draggingPageId, setDraggingPageId] = useState<string | null>(null);
-  const [dragPointer, setDragPointer] = useState<{ x: number; y: number } | null>(null);
+  const [dragInitPos, setDragInitPos] = useState<{ x: number; y: number } | null>(null);
+  const dragGhostRef = useRef<HTMLDivElement | null>(null);
   const [pagesGridView, setPagesGridView] = useState<boolean>(false);
   const [capturingStill, setCapturingStill] = useState<boolean>(false);
   const [launcherDragOver, setLauncherDragOver] = useState<boolean>(false);
+  const [sliderStrength, setSliderStrength] = useState<number>(65);
+  const [processingPage, setProcessingPage] = useState<boolean>(false);
+  const strengthDebounceRef = useRef<number | null>(null);
   const dragSessionRef = useRef<{
     pageId: string;
     pointerId: number;
@@ -566,9 +591,12 @@ export default function DocScannerTool({
   const stitchCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastSwapAtRef = useRef<number>(0);
 
-  // 4-corner manual crop state
+  // 4-corner manual crop state + zero-re-render drag refs (locked 60 FPS on phones & desktop!)
   const [draftCorners, setDraftCorners] = useState<QuadCorners>(FULL_FRAME_CORNERS);
-  const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
+  const draftCornersRef = useRef<QuadCorners>(FULL_FRAME_CORNERS);
+  const draggingCornerRef = useRef<number | null>(null);
+  const cropBaseRef = useRef<{ raw: HTMLCanvasElement; scaled: HTMLCanvasElement } | null>(null);
+  const cropRafRef = useRef<number | null>(null);
 
   // CamScanner-style Wide-FOV Live Camera state (default: manual shutter + single page; user toggles batch/auto on demand!)
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -677,6 +705,30 @@ export default function DocScannerTool({
     return flat;
   }, []);
 
+  const ensurePageProcessed = useCallback(
+    (page: ScannedPage, overrideCorners?: QuadCorners): ScannedPage => {
+      if (!page.needsEnhance && !overrideCorners) return page;
+      const corners = overrideCorners ?? page.corners;
+      const tableAxes = corners === page.corners ? page.tableAxes : undefined;
+      const flatCanvas = getFlat(page.rawCanvas, corners);
+      const enhancedCanvas = applyScanFilter(
+        flatCanvas,
+        page.filter,
+        page.strength,
+        page.straightenRules ? tableAxes : undefined
+      );
+      return {
+        ...page,
+        corners,
+        tableAxes,
+        enhancedCanvas,
+        previewUrl: scanThumbnail(enhancedCanvas),
+        needsEnhance: false,
+      };
+    },
+    [getFlat]
+  );
+
   const ingestCanvas = useCallback(
     (
       rawCanvas: HTMLCanvasElement,
@@ -689,27 +741,43 @@ export default function DocScannerTool({
         setActiveDocTitle(defaultDocTitle(locale));
       }
       const detected = explicitCorners ?? detectDocumentCorners(rawCanvas);
-      const flatCanvas = getFlat(rawCanvas, detected);
+      const tableAxes = detected === FULL_FRAME_CORNERS ? estimateTableAxes(rawCanvas) : undefined;
       const chosenFilter: ScanFilterId = filterOverride || preferredPresetRef.current;
       const defaultStrength = chosenFilter === 'bw' || chosenFilter === 'photocopy' ? 68 : 65;
-      const enhancedCanvas = applyScanFilter(flatCanvas, chosenFilter, defaultStrength);
-      const previewUrl = scanThumbnail(enhancedCanvas);
+
+      // When opening 4-corner crop editor first, skip redundant warp+filter until user clicks「确认拉平」!
+      let enhancedCanvas: HTMLCanvasElement;
+      let previewUrl: string;
+      let needsEnhance = false;
+      if (openCrop) {
+        enhancedCanvas = rawCanvas;
+        previewUrl = scanThumbnail(rawCanvas, 420);
+        needsEnhance = true;
+      } else {
+        const flatCanvas = getFlat(rawCanvas, detected);
+        enhancedCanvas = applyScanFilter(flatCanvas, chosenFilter, defaultStrength, tableAxes);
+        previewUrl = scanThumbnail(enhancedCanvas);
+      }
 
       const newPage: ScannedPage = {
         id: `scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name,
         rawCanvas,
         corners: detected,
+        tableAxes,
+        straightenRules: !!tableAxes,
         filter: chosenFilter,
         strength: defaultStrength,
         enhancedCanvas,
         previewUrl,
+        needsEnhance,
       };
 
       setPages((prev) => [...prev, newPage]);
       setSelectedId(newPage.id);
       setOcrText(null);
       if (openCrop) {
+        draftCornersRef.current = detected;
         setDraftCorners(detected);
         setMode('crop');
       } else {
@@ -727,15 +795,22 @@ export default function DocScannerTool({
       );
       if (valid.length === 0) return;
 
-      for (let i = 0; i < valid.length; i++) {
-        const f = valid[i];
-        const rawCanvas = await blobOrFileToCanvas(f);
-        ingestCanvas(
-          rawCanvas,
-          f.name,
-          !skipCrop && valid.length === 1,
-          filterOverride
-        );
+      setProcessingPage(true);
+      await nextFrame();
+      try {
+        for (let i = 0; i < valid.length; i++) {
+          const f = valid[i];
+          const rawCanvas = await blobOrFileToCanvas(f);
+          ingestCanvas(
+            rawCanvas,
+            f.name,
+            !skipCrop && valid.length === 1,
+            filterOverride
+          );
+          if (i + 1 < valid.length) await nextFrame();
+        }
+      } finally {
+        setProcessingPage(false);
       }
     },
     [ingestCanvas]
@@ -906,7 +981,7 @@ export default function DocScannerTool({
           longPressTimer: null,
         };
         setDraggingPageId(pageId);
-        setDragPointer({ x: e.clientX, y: e.clientY });
+        setDragInitPos({ x: e.clientX, y: e.clientY });
         try {
           navigator.vibrate?.(18);
         } catch {
@@ -924,7 +999,7 @@ export default function DocScannerTool({
         s.active = true;
         s.longPressTimer = null;
         setDraggingPageId(pageId);
-        setDragPointer({ x: s.startX, y: s.startY });
+        setDragInitPos({ x: s.startX, y: s.startY });
         try {
           navigator.vibrate?.(25);
         } catch {
@@ -954,7 +1029,7 @@ export default function DocScannerTool({
       if (s?.longPressTimer) window.clearTimeout(s.longPressTimer);
       dragSessionRef.current = null;
       setDraggingPageId(null);
-      setDragPointer(null);
+      setDragInitPos(null);
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -968,7 +1043,9 @@ export default function DocScannerTool({
         return;
       }
 
-      setDragPointer({ x: e.clientX, y: e.clientY });
+      if (dragGhostRef.current) {
+        dragGhostRef.current.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0) translate(-50%, -50%)`;
+      }
 
       const now = performance.now();
       if (now - lastSwapAtRef.current < 120) return;
@@ -1019,17 +1096,26 @@ export default function DocScannerTool({
     };
   }, [reorderPagesById]);
 
-  // Live final-export PNG preview when user switches to 'final' preview tab
+  // Live final-export canvas preview (rAF-coalesced, 0 PNG encoding overhead!)
   useEffect(() => {
     if (mode !== 'stitch' || stitchPreviewTab !== 'final' || stitchActivePages.length === 0) {
-      setStitchPreviewUrl(null);
       return;
     }
-    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-    const url = c.toDataURL('image/png');
-    c.width = 0;
-    c.height = 0;
-    setStitchPreviewUrl(url);
+    if (stitchPreviewRafRef.current !== null) {
+      cancelAnimationFrame(stitchPreviewRafRef.current);
+    }
+    stitchPreviewRafRef.current = requestAnimationFrame(() => {
+      stitchPreviewRafRef.current = null;
+      const target = stitchPreviewCanvasRef.current;
+      if (!target) return;
+      renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts, 0.62, target);
+    });
+    return () => {
+      if (stitchPreviewRafRef.current !== null) {
+        cancelAnimationFrame(stitchPreviewRafRef.current);
+        stitchPreviewRafRef.current = null;
+      }
+    };
   }, [mode, stitchPreviewTab, stitchActivePages, stitchRenderOpts]);
 
   const selectedPage = useMemo(
@@ -1040,7 +1126,22 @@ export default function DocScannerTool({
   useEffect(() => {
     if (!selectedPage) return;
     setOcrText(savedNotes[selectedPage.id] ?? null);
+    setSliderStrength(selectedPage.strength);
   }, [selectedPage, savedNotes]);
+
+  useUnmountCleanup(() => {
+    if (strengthDebounceRef.current !== null) {
+      window.clearTimeout(strengthDebounceRef.current);
+    }
+    if (cropRafRef.current !== null) {
+      cancelAnimationFrame(cropRafRef.current);
+    }
+    if (cropBaseRef.current) {
+      cropBaseRef.current.scaled.width = 0;
+      cropBaseRef.current.scaled.height = 0;
+      cropBaseRef.current = null;
+    }
+  });
 
   const captureFrameFromLiveCamera = useCallback(
     async (lockedCorners?: QuadCorners, isAuto = false) => {
@@ -1532,98 +1633,137 @@ export default function DocScannerTool({
     };
   }, [cameraOpen, cameraError, captureFrameFromLiveCamera]);
 
-  // Paint 4-corner manual crop editor + precision 2.4x magnifier loupe
-  useEffect(() => {
-    if (mode !== 'crop' || !selectedPage || !cropCanvasRef.current) return;
-    const canvas = cropCanvasRef.current;
-    const raw = selectedPage.rawCanvas;
-    canvas.width = raw.width;
-    canvas.height = raw.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
+  // Imperative 60 FPS 4-corner crop renderer using a cached display-sized base canvas
+  // (never reallocates a 30MB backing store or re-renders React on pointermove!)
+  const paintCropCanvas = useCallback(
+    (raw: HTMLCanvasElement, corners: QuadCorners, activeCorner: number | null) => {
+      const canvas = cropCanvasRef.current;
+      if (!canvas) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.drawImage(raw, 0, 0);
+      let base = cropBaseRef.current;
+      if (!base || base.raw !== raw) {
+        if (base) {
+          base.scaled.width = 0;
+          base.scaled.height = 0;
+        }
+        const maxSide = isMobile ? 840 : 1080;
+        const scale = Math.min(1, maxSide / Math.max(1, raw.width, raw.height));
+        const sw = Math.max(1, Math.round(raw.width * scale));
+        const sh = Math.max(1, Math.round(raw.height * scale));
+        const scaled = document.createElement('canvas');
+        scaled.width = sw;
+        scaled.height = sh;
+        const sCtx = scaled.getContext('2d');
+        if (sCtx) {
+          sCtx.imageSmoothingEnabled = true;
+          sCtx.imageSmoothingQuality = 'medium';
+          sCtx.drawImage(raw, 0, 0, sw, sh);
+        }
+        base = { raw, scaled };
+        cropBaseRef.current = base;
+      }
 
-    const pts = draftCorners.map((c) => ({ x: c.x * w, y: c.y * h }));
-    ctx.save();
-    ctx.fillStyle = 'rgba(11, 12, 15, 0.48)';
-    ctx.beginPath();
-    ctx.rect(0, 0, w, h);
-    ctx.moveTo(pts[0].x, pts[0].y);
-    ctx.lineTo(pts[3].x, pts[3].y);
-    ctx.lineTo(pts[2].x, pts[2].y);
-    ctx.lineTo(pts[1].x, pts[1].y);
-    ctx.closePath();
-    ctx.fill('evenodd');
-    ctx.restore();
+      const w = base.scaled.width;
+      const h = base.scaled.height;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const unit = Math.max(2, Math.round(Math.max(w, h) / 320));
-    ctx.save();
-    ctx.strokeStyle = '#3B82F6';
-    ctx.lineWidth = unit * 1.4;
-    ctx.beginPath();
-    ctx.moveTo(pts[0].x, pts[0].y);
-    ctx.lineTo(pts[1].x, pts[1].y);
-    ctx.lineTo(pts[2].x, pts[2].y);
-    ctx.lineTo(pts[3].x, pts[3].y);
-    ctx.closePath();
-    ctx.stroke();
+      ctx.drawImage(base.scaled, 0, 0);
 
-    const handleR = Math.max(14, Math.round(Math.max(w, h) / 42));
-    pts.forEach((pt, idx) => {
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, handleR, 0, Math.PI * 2);
-      ctx.fillStyle = draggingCorner === idx ? '#10B981' : '#2563EB';
-      ctx.fill();
-      ctx.lineWidth = unit * 1.3;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.stroke();
-    });
-
-    if (draggingCorner !== null) {
-      const pt = pts[draggingCorner];
-      const loupeR = Math.max(52, Math.round(Math.min(w, h) * 0.13));
-      const loupeX = Math.max(loupeR + 12, Math.min(w - loupeR - 12, pt.x));
-      const loupeY = pt.y > loupeR * 2.5 ? pt.y - loupeR * 1.7 : pt.y + loupeR * 1.7;
-
+      const pts = corners.map((c) => ({ x: c.x * w, y: c.y * h }));
       ctx.save();
+      ctx.fillStyle = 'rgba(11, 12, 15, 0.48)';
       ctx.beginPath();
-      ctx.arc(loupeX, loupeY, loupeR, 0, Math.PI * 2);
-      ctx.clip();
-      const zoom = 2.4;
-      const srcR = loupeR / zoom;
-      ctx.drawImage(
-        raw,
-        pt.x - srcR,
-        pt.y - srcR,
-        srcR * 2,
-        srcR * 2,
-        loupeX - loupeR,
-        loupeY - loupeR,
-        loupeR * 2,
-        loupeR * 2
-      );
-      ctx.strokeStyle = '#10B981';
-      ctx.lineWidth = Math.max(1.5, unit * 0.7);
-      ctx.beginPath();
-      ctx.moveTo(loupeX - 16, loupeY);
-      ctx.lineTo(loupeX + 16, loupeY);
-      ctx.moveTo(loupeX, loupeY - 16);
-      ctx.lineTo(loupeX, loupeY + 16);
-      ctx.stroke();
+      ctx.rect(0, 0, w, h);
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[3].x, pts[3].y);
+      ctx.lineTo(pts[2].x, pts[2].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.closePath();
+      ctx.fill('evenodd');
       ctx.restore();
 
+      const unit = Math.max(2, Math.round(Math.max(w, h) / 320));
+      ctx.save();
+      ctx.strokeStyle = '#3B82F6';
+      ctx.lineWidth = unit * 1.4;
       ctx.beginPath();
-      ctx.arc(loupeX, loupeY, loupeR, 0, Math.PI * 2);
-      ctx.lineWidth = unit * 1.5;
-      ctx.strokeStyle = '#FFFFFF';
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[1].x, pts[1].y);
+      ctx.lineTo(pts[2].x, pts[2].y);
+      ctx.lineTo(pts[3].x, pts[3].y);
+      ctx.closePath();
       ctx.stroke();
-    }
 
-    ctx.restore();
-  }, [mode, selectedPage, draftCorners, draggingCorner]);
+      const handleR = Math.max(12, Math.round(Math.max(w, h) / 42));
+      pts.forEach((pt, idx) => {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, handleR, 0, Math.PI * 2);
+        ctx.fillStyle = activeCorner === idx ? '#10B981' : '#2563EB';
+        ctx.fill();
+        ctx.lineWidth = unit * 1.3;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+      });
+
+      if (activeCorner !== null) {
+        const pt = pts[activeCorner];
+        const loupeR = Math.max(46, Math.round(Math.min(w, h) * 0.13));
+        const loupeX = Math.max(loupeR + 12, Math.min(w - loupeR - 12, pt.x));
+        const loupeY = pt.y > loupeR * 2.5 ? pt.y - loupeR * 1.7 : pt.y + loupeR * 1.7;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(loupeX, loupeY, loupeR, 0, Math.PI * 2);
+        ctx.clip();
+        const zoom = 2.4;
+        // Sample directly from high-res raw inside the small loupe circle for crisp precision!
+        const rawPtX = corners[activeCorner].x * raw.width;
+        const rawPtY = corners[activeCorner].y * raw.height;
+        const srcR = (loupeR / zoom) * (raw.width / Math.max(1, w));
+        ctx.drawImage(
+          raw,
+          rawPtX - srcR,
+          rawPtY - srcR,
+          srcR * 2,
+          srcR * 2,
+          loupeX - loupeR,
+          loupeY - loupeR,
+          loupeR * 2,
+          loupeR * 2
+        );
+        ctx.strokeStyle = '#10B981';
+        ctx.lineWidth = Math.max(1.5, unit * 0.7);
+        ctx.beginPath();
+        ctx.moveTo(loupeX - 14, loupeY);
+        ctx.lineTo(loupeX + 14, loupeY);
+        ctx.moveTo(loupeX, loupeY - 14);
+        ctx.lineTo(loupeX, loupeY + 14);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(loupeX, loupeY, loupeR, 0, Math.PI * 2);
+        ctx.lineWidth = unit * 1.5;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    },
+    [isMobile]
+  );
+
+  // Sync paint when entering crop mode, switching page, or resetting corners via buttons
+  useEffect(() => {
+    if (mode !== 'crop' || !selectedPage || !cropCanvasRef.current) return;
+    draftCornersRef.current = draftCorners;
+    paintCropCanvas(selectedPage.rawCanvas, draftCorners, draggingCornerRef.current);
+  }, [mode, selectedPage, draftCorners, paintCropCanvas]);
 
   const toNormCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = cropCanvasRef.current!;
@@ -1635,11 +1775,11 @@ export default function DocScannerTool({
   };
 
   const handleCropPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!cropCanvasRef.current) return;
+    if (!cropCanvasRef.current || !selectedPage) return;
     const pt = toNormCoords(e);
     let bestIdx = 0;
     let bestDist = Infinity;
-    draftCorners.forEach((c, idx) => {
+    draftCornersRef.current.forEach((c, idx) => {
       const d = Math.hypot(c.x - pt.x, c.y - pt.y);
       if (d < bestDist) {
         bestDist = d;
@@ -1652,48 +1792,109 @@ export default function DocScannerTool({
       } catch {
         // ignore
       }
-      setDraggingCorner(bestIdx);
+      draggingCornerRef.current = bestIdx;
+      paintCropCanvas(selectedPage.rawCanvas, draftCornersRef.current, bestIdx);
     }
   };
 
   const handleCropPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (draggingCorner === null) return;
+    const idx = draggingCornerRef.current;
+    if (idx === null || !selectedPage) return;
     const pt = toNormCoords(e);
-    setDraftCorners((prev) => {
-      const next = [...prev] as QuadCorners;
-      next[draggingCorner] = pt;
-      return next;
-    });
+    const next = [...draftCornersRef.current] as QuadCorners;
+    next[idx] = pt;
+    draftCornersRef.current = next;
+    if (cropRafRef.current === null) {
+      const raw = selectedPage.rawCanvas;
+      cropRafRef.current = requestAnimationFrame(() => {
+        cropRafRef.current = null;
+        paintCropCanvas(raw, draftCornersRef.current, draggingCornerRef.current);
+      });
+    }
   };
 
   const handleCropPointerUp = () => {
-    setDraggingCorner(null);
+    if (draggingCornerRef.current === null) return;
+    draggingCornerRef.current = null;
+    if (cropRafRef.current !== null) {
+      cancelAnimationFrame(cropRafRef.current);
+      cropRafRef.current = null;
+    }
+    const committed = draftCornersRef.current;
+    setDraftCorners(committed);
+    if (selectedPage) {
+      paintCropCanvas(selectedPage.rawCanvas, committed, null);
+    }
   };
 
-  const applyDraftCrop = () => {
+  const applyDraftCrop = async () => {
     if (!selectedPage) return;
-    const flatCanvas = getFlat(selectedPage.rawCanvas, draftCorners);
-    const enhancedCanvas = applyScanFilter(flatCanvas, selectedPage.filter, selectedPage.strength);
-    const previewUrl = scanThumbnail(enhancedCanvas);
+    const finalCorners = draftCornersRef.current;
+    setProcessingPage(true);
+    await nextFrame();
+    try {
+      const tableAxes = finalCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
+      const flatCanvas = getFlat(selectedPage.rawCanvas, finalCorners);
+      const enhancedCanvas = applyScanFilter(
+        flatCanvas,
+        selectedPage.filter,
+        selectedPage.strength,
+        selectedPage.straightenRules ? tableAxes : undefined
+      );
+      const previewUrl = scanThumbnail(enhancedCanvas);
 
-    setPages((prev) =>
-      prev.map((p) =>
-        p.id === selectedPage.id
-          ? { ...p, corners: draftCorners, enhancedCanvas, previewUrl }
-          : p
-      )
-    );
-    setMode('view');
+      setPages((prev) =>
+        prev.map((p) =>
+          p.id === selectedPage.id
+            ? { ...p, corners: finalCorners, tableAxes, enhancedCanvas, previewUrl, needsEnhance: false }
+            : p
+        )
+      );
+      setMode('view');
+    } finally {
+      setProcessingPage(false);
+    }
   };
 
   const rotateSelectedPage = () => {
     if (!selectedPage) return;
+    if (strengthDebounceRef.current !== null) {
+      window.clearTimeout(strengthDebounceRef.current);
+      strengthDebounceRef.current = null;
+    }
     const rotatedRaw = rotateCanvas90(selectedPage.rawCanvas, true);
-    const activeCorners = mode === 'crop' ? draftCorners : selectedPage.corners;
+    const activeCorners = mode === 'crop' ? draftCornersRef.current : selectedPage.corners;
     const rotatedCorners = rotateCorners90CW(activeCorners);
-    const flatCanvas = getFlat(rotatedRaw, rotatedCorners);
-    const enhancedCanvas = applyScanFilter(flatCanvas, selectedPage.filter, selectedPage.strength);
-    const previewUrl = scanThumbnail(enhancedCanvas);
+    const prior = activeCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
+    const tableAxes = prior ? { horizontal: -prior.vertical, vertical: -prior.horizontal } : undefined;
+
+    // Fast direct rotation! Never re-warp or re-run 4-stage filter just to rotate 90°!
+    if (mode === 'crop' || selectedPage.needsEnhance) {
+      flatCache.current = null;
+      const previewUrl = scanThumbnail(rotatedRaw, 420);
+      draftCornersRef.current = rotatedCorners;
+      setDraftCorners(rotatedCorners);
+      setPages((prev) =>
+        prev.map((p) =>
+          p.id === selectedPage.id
+            ? {
+                ...p,
+                rawCanvas: rotatedRaw,
+                corners: rotatedCorners,
+                tableAxes,
+                enhancedCanvas: rotatedRaw,
+                previewUrl,
+                needsEnhance: true,
+              }
+            : p
+        )
+      );
+      return;
+    }
+
+    const rotatedEnhanced = rotateCanvas90(selectedPage.enhancedCanvas, true);
+    flatCache.current = null;
+    const previewUrl = scanThumbnail(rotatedEnhanced, 560);
 
     setPages((prev) =>
       prev.map((p) =>
@@ -1702,43 +1903,81 @@ export default function DocScannerTool({
               ...p,
               rawCanvas: rotatedRaw,
               corners: rotatedCorners,
-              enhancedCanvas,
+              tableAxes,
+              enhancedCanvas: rotatedEnhanced,
               previewUrl,
+              needsEnhance: false,
             }
           : p
       )
     );
-    if (mode === 'crop') setDraftCorners(rotatedCorners);
   };
 
-  const updateFilterOrStrength = (
-    nextFilter: ScanFilterId,
-    nextStrength: number,
-    commitCrop = false
-  ) => {
+  const updateFilterOrStrength = useCallback(
+    async (
+      nextFilter: ScanFilterId,
+      nextStrength: number,
+      commitCrop = false,
+      straightenRules = selectedPage?.straightenRules
+    ) => {
+      if (!selectedPage) return;
+      if (strengthDebounceRef.current !== null) {
+        window.clearTimeout(strengthDebounceRef.current);
+        strengthDebounceRef.current = null;
+      }
+      setPreferredPreset(nextFilter);
+      setSliderStrength(nextStrength);
+      setProcessingPage(true);
+      await nextFrame();
+      try {
+        const activeCorners = commitCrop ? draftCornersRef.current : selectedPage.corners;
+        const tableAxes = activeCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
+        const flatCanvas = getFlat(selectedPage.rawCanvas, activeCorners);
+        const enhancedCanvas = applyScanFilter(
+          flatCanvas,
+          nextFilter,
+          nextStrength,
+          straightenRules ? tableAxes : undefined
+        );
+        const previewUrl = scanThumbnail(enhancedCanvas);
+        setPages((prev) =>
+          prev.map((p) =>
+            p.id === selectedPage.id
+              ? {
+                  ...p,
+                  corners: activeCorners,
+                  tableAxes,
+                  straightenRules,
+                  filter: nextFilter,
+                  strength: nextStrength,
+                  enhancedCanvas,
+                  previewUrl,
+                  needsEnhance: false,
+                }
+              : p
+          )
+        );
+        if (commitCrop) {
+          setMode('view');
+        }
+      } finally {
+        setProcessingPage(false);
+      }
+    },
+    [selectedPage, getFlat]
+  );
+
+  const handleStrengthSliderChange = (nextVal: number) => {
+    setSliderStrength(nextVal);
     if (!selectedPage) return;
-    const activeCorners = commitCrop ? draftCorners : selectedPage.corners;
-    const flatCanvas = getFlat(selectedPage.rawCanvas, activeCorners);
-    const enhancedCanvas = applyScanFilter(flatCanvas, nextFilter, nextStrength);
-    const previewUrl = scanThumbnail(enhancedCanvas);
-    setPreferredPreset(nextFilter);
-    setPages((prev) =>
-      prev.map((p) =>
-        p.id === selectedPage.id
-          ? {
-              ...p,
-              corners: activeCorners,
-              filter: nextFilter,
-              strength: nextStrength,
-              enhancedCanvas,
-              previewUrl,
-            }
-          : p
-      )
-    );
-    if (commitCrop) {
-      setMode('view');
+    if (strengthDebounceRef.current !== null) {
+      window.clearTimeout(strengthDebounceRef.current);
     }
+    const filter = selectedPage.filter;
+    strengthDebounceRef.current = window.setTimeout(() => {
+      strengthDebounceRef.current = null;
+      void updateFilterOrStrength(filter, nextVal);
+    }, 110);
   };
 
   const movePage = (index: number, delta: -1 | 1) => {
@@ -1767,7 +2006,8 @@ export default function DocScannerTool({
     const A4_W = 595.28;
     const A4_H = 841.89;
 
-    for (const page of sourcePages) {
+    for (const rawPage of sourcePages) {
+      const page = rawPage.needsEnhance ? ensurePageProcessed(rawPage) : rawPage;
       const textScan = page.filter !== 'original' && page.filter !== 'lighten';
       const blob = textScan ? await canvasToPngBlob(page.enhancedCanvas) : await canvasToJpegBlob(page.enhancedCanvas);
       const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -1811,7 +2051,8 @@ export default function DocScannerTool({
   const handleDownloadImages = async () => {
     if (pages.length === 0) return;
     if (pages.length === 1) {
-      const blob = await canvasToPngBlob(pages[0].enhancedCanvas);
+      const p0 = pages[0].needsEnhance ? ensurePageProcessed(pages[0]) : pages[0];
+      const blob = await canvasToPngBlob(p0.enhancedCanvas);
       downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
       return;
     }
@@ -1819,7 +2060,8 @@ export default function DocScannerTool({
     try {
       const zip = new JSZip();
       for (let i = 0; i < pages.length; i++) {
-        const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
+        const pi = pages[i].needsEnhance ? ensurePageProcessed(pages[i]) : pages[i];
+        const blob = await canvasToPngBlob(pi.enhancedCanvas);
         zip.file(`scan-page-${String(i + 1).padStart(2, '0')}.png`, blob);
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
@@ -1835,7 +2077,8 @@ export default function DocScannerTool({
     setOcrProgress(8);
     setOcrText(null);
     try {
-      const res = await runPaddleOcrOnCanvas(selectedPage.enhancedCanvas, 0.45, (pct) => {
+      const targetPage = selectedPage.needsEnhance ? ensurePageProcessed(selectedPage) : selectedPage;
+      const res = await runPaddleOcrOnCanvas(targetPage.enhancedCanvas, 0.45, (pct) => {
         setOcrProgress(pct);
       });
       const text =
@@ -1931,7 +2174,7 @@ export default function DocScannerTool({
         createPortal(
           <div className="fixed inset-0 z-[100] flex h-[100dvh] w-screen flex-col overflow-hidden bg-black text-white">
             {/* Top Camera Controls */}
-            <div className="flex shrink-0 items-center justify-between gap-2 bg-black/90 px-3.5 py-3 backdrop-blur-md">
+            <div className="flex shrink-0 items-center justify-between gap-2 bg-black/95 px-3.5 py-3">
               <button
                 type="button"
                 onClick={stopLiveCamera}
@@ -2060,7 +2303,7 @@ export default function DocScannerTool({
                 {/* Top Floating Status Pill */}
                 <div className="pointer-events-none absolute inset-x-4 top-3 flex justify-center">
                   <div
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-lg backdrop-blur-md ${
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-lg ${
                       cameraStatus === 'wait-turn'
                         ? 'bg-amber-500/90 text-black'
                         : cameraStatus === 'locking'
@@ -2077,7 +2320,7 @@ export default function DocScannerTool({
                 {/* Bottom-Center Floating Wide-Angle Zoom Selector (when hardware supports zoom) */}
                 {zoomPresets.length > 1 && (
                   <div className="absolute inset-x-0 bottom-3 flex justify-center">
-                    <div className="inline-flex items-center gap-1 rounded-full bg-black/65 p-1 backdrop-blur-md">
+                    <div className="inline-flex items-center gap-1 rounded-full bg-black/80 p-1">
                       {zoomPresets.map((z) => {
                         const active = Math.abs(currentZoom - z) < 0.08;
                         return (
@@ -2101,7 +2344,7 @@ export default function DocScannerTool({
 
             {/* Bottom Shutter Bar */}
             {!cameraError && (
-              <div className="shrink-0 bg-black/90 px-4 pb-5 pt-3 backdrop-blur-md">
+              <div className="shrink-0 bg-black/95 px-4 pb-5 pt-3">
                 <div className="mb-3 flex justify-center gap-1.5">
                   {(
                     [
@@ -2385,6 +2628,8 @@ export default function DocScannerTool({
                     setPreMergePages(null);
                     setPages(restored);
                     setSelectedId(restored[0]?.id ?? null);
+                  } else if (pages.some((p) => p.needsEnhance)) {
+                    setPages((prev) => prev.map((p) => (p.needsEnhance ? ensurePageProcessed(p) : p)));
                   }
                   setMode('stitch');
                 }}
@@ -2462,13 +2707,11 @@ export default function DocScannerTool({
                     </div>
                   ) : stitchPreviewTab === 'final' ? (
                     <div className="checkerboard flex min-h-[300px] items-center justify-center overflow-auto rounded-xl border border-slate-900/[0.08] p-3 dark:border-white/[0.08]">
-                      {stitchPreviewUrl && (
-                        <img
-                          src={stitchPreviewUrl}
-                          alt="Stitched scan preview"
-                          className="max-h-[540px] max-w-full rounded border border-slate-900/10 bg-white object-contain shadow-md"
-                        />
-                      )}
+                      <canvas
+                        ref={stitchPreviewCanvasRef}
+                        aria-label="Stitched scan preview"
+                        className="max-h-[540px] max-w-full rounded border border-slate-900/10 bg-white object-contain shadow-md"
+                      />
                     </div>
                   ) : (
                     /* WYSIWYG CamScanner Draggable Gap Canvas */
@@ -2966,7 +3209,11 @@ export default function DocScannerTool({
                         <>
                           <button
                             type="button"
-                            onClick={() => setDraftCorners(detectDocumentCorners(selectedPage.rawCanvas))}
+                            onClick={() => {
+                              const next = detectDocumentCorners(selectedPage.rawCanvas);
+                              draftCornersRef.current = next;
+                              setDraftCorners(next);
+                            }}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                           >
                             <Sparkles className="h-3.5 w-3.5 text-blue-500" />
@@ -2974,7 +3221,10 @@ export default function DocScannerTool({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setDraftCorners(FULL_FRAME_CORNERS)}
+                            onClick={() => {
+                              draftCornersRef.current = FULL_FRAME_CORNERS;
+                              setDraftCorners(FULL_FRAME_CORNERS);
+                            }}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                           >
                             <Maximize2 className="h-3.5 w-3.5" />
@@ -2989,10 +3239,15 @@ export default function DocScannerTool({
                           </button>
                           <button
                             type="button"
-                            onClick={applyDraftCrop}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
+                            disabled={processingPage}
+                            onClick={() => void applyDraftCrop()}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60"
                           >
-                            <Check className="h-3.5 w-3.5" />
+                            {processingPage ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
                             <span>{locale === 'zh' ? '确认拉平' : 'Flatten'}</span>
                           </button>
                         </>
@@ -3001,6 +3256,7 @@ export default function DocScannerTool({
                           <button
                             type="button"
                             onClick={() => {
+                              draftCornersRef.current = selectedPage.corners;
                               setDraftCorners(selectedPage.corners);
                               setMode('crop');
                             }}
@@ -3009,6 +3265,15 @@ export default function DocScannerTool({
                             <Crop className="h-3.5 w-3.5 text-blue-500" />
                             <span>{locale === 'zh' ? '重调四角' : 'Re-crop'}</span>
                           </button>
+                          {selectedPage.tableAxes && (
+                            <button type="button" aria-pressed={!!selectedPage.straightenRules}
+                              onClick={() => void updateFilterOrStrength(selectedPage.filter, selectedPage.strength, false, !selectedPage.straightenRules)}
+                              className="rounded-lg border border-slate-900/10 px-2.5 py-1.5 text-xs font-medium dark:border-white/10">
+                              {selectedPage.straightenRules
+                                ? (locale === 'zh' ? '恢复原角度' : 'Restore angle')
+                                : (locale === 'zh' ? '摆正表格' : 'Straighten table')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={rotateSelectedPage}
@@ -3172,7 +3437,7 @@ export default function DocScannerTool({
                             data-drag-handle="true"
                             onPointerDown={(e) => startCardDrag(p.id, e, true)}
                             title={locale === 'zh' ? '按住拖动调序' : 'Drag to reorder'}
-                            className="absolute left-1 top-1 flex h-6 w-6 cursor-grab touch-none items-center justify-center rounded-md bg-black/55 text-white backdrop-blur-sm active:cursor-grabbing"
+                            className="absolute left-1 top-1 flex h-6 w-6 cursor-grab touch-none items-center justify-center rounded-md bg-black/70 text-white active:cursor-grabbing"
                           >
                             <GripVertical className="h-3.5 w-3.5" />
                           </button>
@@ -3235,7 +3500,7 @@ export default function DocScannerTool({
                           key={f.id}
                           type="button"
                           onClick={() => {
-                            updateFilterOrStrength(f.id, selectedPage.strength, mode === 'crop');
+                            void updateFilterOrStrength(f.id, sliderStrength, mode === 'crop');
                           }}
                           className={`flex flex-col items-center justify-center rounded-xl border px-2.5 py-2 text-xs font-semibold transition-colors ${
                             selectedPage.filter === f.id
@@ -3270,17 +3535,15 @@ export default function DocScannerTool({
                               ? '锐化增白强度'
                               : 'Sharpness & Whitening'}
                         </span>
-                        <span className="font-mono text-slate-500">{selectedPage.strength}%</span>
+                        <span className="font-mono text-slate-500">{sliderStrength}%</span>
                       </div>
                       <input
                         type="range"
                         min={15}
                         max={95}
                         step={5}
-                        value={selectedPage.strength}
-                        onChange={(e) =>
-                          updateFilterOrStrength(selectedPage.filter, Number(e.target.value))
-                        }
+                        value={sliderStrength}
+                        onChange={(e) => handleStrengthSliderChange(Number(e.target.value))}
                         className="zd-range"
                       />
                     </div>
@@ -3467,9 +3730,9 @@ export default function DocScannerTool({
         </div>
       )}
 
-      {/* Floating Tactile Drag Preview Card (follows finger/cursor smoothly during drag-to-reorder) */}
+      {/* Floating Tactile Drag Preview Card (GPU-composited translate3d, zero React re-renders during drag) */}
       {draggingPageId &&
-        dragPointer &&
+        dragInitPos &&
         typeof document !== 'undefined' &&
         (() => {
           const dragIdx = pages.findIndex((p) => p.id === draggingPageId);
@@ -3477,8 +3740,11 @@ export default function DocScannerTool({
           if (!dragPage) return null;
           return createPortal(
             <div
-              className="pointer-events-none fixed z-[140] w-28 -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border-2 border-blue-500 bg-white shadow-2xl ring-4 ring-blue-500/20"
-              style={{ left: `${dragPointer.x}px`, top: `${dragPointer.y}px` }}
+              ref={dragGhostRef}
+              className="pointer-events-none fixed left-0 top-0 z-[140] w-28 overflow-hidden rounded-xl border-2 border-blue-500 bg-white shadow-2xl ring-4 ring-blue-500/20 will-change-transform"
+              style={{
+                transform: `translate3d(${dragInitPos.x}px, ${dragInitPos.y}px, 0) translate(-50%, -50%)`,
+              }}
             >
               <div className="flex items-center justify-between bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white">
                 <span>{String(dragIdx + 1).padStart(2, '0')}</span>

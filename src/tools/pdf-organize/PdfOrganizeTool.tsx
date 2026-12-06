@@ -16,11 +16,12 @@ import {
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
-import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
+import { openPdfForRender, renderPdfPageToCanvas, renderPdfThumbnailBlob } from '../../lib/pdf';
 import { downloadBlob, getBaseName, replaceTemplate } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 interface PageEntry {
   id: string;
@@ -72,13 +73,24 @@ export default function PdfOrganizeTool({
   const [loading, setLoading] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
   const [rangeText, setRangeText] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
 
   const sourceMapRef = useRef<Map<string, Uint8Array>>(new Map());
+  const pagesRef = useRef<PageEntry[]>([]);
+  pagesRef.current = pages;
   const addInputRef = useRef<HTMLInputElement>(null);
+
+  useUnmountCleanup(() => {
+    for (const p of pagesRef.current) {
+      if (p.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(p.thumbUrl);
+    }
+    sourceMapRef.current.clear();
+  });
 
   const addPdfFiles = useCallback(async (files: File[]) => {
     const pdfs = files.filter(
@@ -87,55 +99,67 @@ export default function PdfOrganizeTool({
     if (pdfs.length === 0) return;
 
     setLoading(true);
-    setLoadProgress(5);
+    setLoadProgress(2);
     setError(null);
+    setInfoNotice(null);
 
     try {
-      const createdPages: PageEntry[] = [];
-      let totalSteps = 0;
-      const loadedDocs: Array<{
-        sourceId: string;
-        name: string;
-        bytes: Uint8Array;
-        pdfDoc: Awaited<ReturnType<typeof openPdfForRender>>;
-      }> = [];
-
-      for (const f of pdfs) {
+      // Load & render ONE PDF sequentially at a time to keep peak PDF.js Worker & GPU RAM tiny
+      // (prevents OOM renderer crashes when merging multiple large or multi-hundred-page PDFs!)
+      for (let fileIdx = 0; fileIdx < pdfs.length; fileIdx++) {
+        const f = pdfs[fileIdx];
         const bytes = new Uint8Array(await f.arrayBuffer());
-        const sourceId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const sourceId = `${Date.now()}-${fileIdx}-${Math.random().toString(36).slice(2, 8)}`;
         const pdfDoc = await openPdfForRender(bytes);
         sourceMapRef.current.set(sourceId, bytes);
-        totalSteps += pdfDoc.numPages;
-        loadedDocs.push({ sourceId, name: f.name, bytes, pdfDoc });
-      }
 
-      let done = 0;
-      for (const docInfo of loadedDocs) {
-        for (let p = 1; p <= docInfo.pdfDoc.numPages; p++) {
-          const { canvas } = await renderPdfPageToCanvas(docInfo.pdfDoc, p, 0.42);
-          const thumbUrl = canvas.toDataURL('image/jpeg', 0.78);
-          createdPages.push({
-            id: `${docInfo.sourceId}-p${p}-${Math.random().toString(36).slice(2, 6)}`,
-            sourceId: docInfo.sourceId,
-            sourceName: docInfo.name,
-            pageIndex: p - 1,
-            rotation: 0,
-            thumbUrl,
-            selected: false,
-          });
-          done += 1;
-          setLoadProgress(Math.round((done / Math.max(1, totalSteps)) * 100));
+        try {
+          const numPages = pdfDoc.numPages;
+          const fileBatch: PageEntry[] = [];
+          const maxSide = numPages > 80 ? 200 : 260;
+
+          for (let p = 1; p <= numPages; p++) {
+            const thumbBlob = await renderPdfThumbnailBlob(pdfDoc, p, maxSide);
+            const thumbUrl = URL.createObjectURL(thumbBlob);
+            fileBatch.push({
+              id: `${sourceId}-p${p}-${Math.random().toString(36).slice(2, 6)}`,
+              sourceId,
+              sourceName: f.name,
+              pageIndex: p - 1,
+              rotation: 0,
+              thumbUrl,
+              selected: false,
+            });
+
+            const overallPct = Math.round(
+              ((fileIdx + p / Math.max(1, numPages)) / pdfs.length) * 100
+            );
+            setLoadProgress(Math.min(99, Math.max(2, overallPct)));
+
+            // Flush thumbnails incrementally & yield to browser GC every 4 pages so UI stays 60 FPS
+            if (fileBatch.length >= 4 || p === numPages) {
+              const chunk = fileBatch.splice(0, fileBatch.length);
+              setPages((prev) => [...prev, ...chunk]);
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          }
+        } finally {
+          await pdfDoc.destroy();
         }
-        await docInfo.pdfDoc.destroy();
       }
-
-      setPages((prev) => [...prev, ...createdPages]);
+      setLoadProgress(100);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? 'PDF 读取失败，请检查文件是否已损坏或有打开密码'
+            : String(err)
+      );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [locale]);
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
     void addPdfFiles(files);
@@ -150,7 +174,18 @@ export default function PdfOrganizeTool({
   };
 
   const removePage = (id: string) => {
-    setPages((prev) => prev.filter((p) => p.id !== id));
+    setPages((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target && target.thumbUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.thumbUrl);
+      }
+      const next = prev.filter((p) => p.id !== id);
+      // Reclaim raw source PDF bytes if no remaining pages reference it
+      if (target && !next.some((p) => p.sourceId === target.sourceId)) {
+        sourceMapRef.current.delete(target.sourceId);
+      }
+      return next;
+    });
   };
 
   const toggleSelect = (id: string) => {
@@ -169,43 +204,163 @@ export default function PdfOrganizeTool({
     });
   };
 
-  const buildPdfFromEntries = async (entries: PageEntry[]): Promise<Blob> => {
+  /**
+   * Memory-safe, crash-proof PDF assembly:
+   *  1. Groups all requested page indices per source PDF and invokes `outDoc.copyPages(srcDoc, batch)`
+   *     ONCE per source document (prevents pdf-lib from duplicating shared CJK fonts N times & crashing!).
+   *  2. Loads with `{ ignoreEncryption: true, throwOnInvalidObject: false }` for owner-locked e-invoices/docs.
+   *  3. Automatically falls back to crisp 150 DPI PDF.js raster embedding if a malformed/XFA PDF fails copyPages!
+   */
+  const buildPdfFromEntries = async (
+    entries: PageEntry[],
+    onProgress?: (pct: number) => void
+  ): Promise<Blob> => {
     const outDoc = await PDFDocument.create();
-    const loadedSourceCache = new Map<string, PDFDocument>();
+    // Group entry positions by sourceId so each source PDF is parsed & copied ONCE
+    const sourceBuckets = new Map<string, number[]>();
+    entries.forEach((entry, outPos) => {
+      const list = sourceBuckets.get(entry.sourceId);
+      if (list) list.push(outPos);
+      else sourceBuckets.set(entry.sourceId, [outPos]);
+    });
 
-    for (const entry of entries) {
-      let srcDoc = loadedSourceCache.get(entry.sourceId);
-      if (!srcDoc) {
-        const bytes = sourceMapRef.current.get(entry.sourceId);
-        if (!bytes) continue;
-        srcDoc = await PDFDocument.load(bytes);
-        loadedSourceCache.set(entry.sourceId, srcDoc);
+    type PreparedSlot =
+      | { kind: 'copied'; page: Awaited<ReturnType<PDFDocument['copyPages']>>[number] }
+      | { kind: 'raster'; jpgBytes: Uint8Array; pageW: number; pageH: number; rotation: number };
+
+    const preparedPages: Array<PreparedSlot | null> = new Array(entries.length).fill(null);
+
+    let rasterizedCount = 0;
+    let processedSources = 0;
+    const totalSources = Math.max(1, sourceBuckets.size);
+
+    for (const [sourceId, positions] of sourceBuckets.entries()) {
+      const bytes = sourceMapRef.current.get(sourceId);
+      if (!bytes) continue;
+
+      const pageIndices = positions.map((pos) => entries[pos].pageIndex);
+      let vectorOk = false;
+
+      try {
+        const srcDoc = await PDFDocument.load(bytes, {
+          ignoreEncryption: true,
+          throwOnInvalidObject: false,
+        });
+        const maxIdx = srcDoc.getPageCount() - 1;
+        const validPairs: Array<{ pos: number; pageIdx: number }> = [];
+        for (let k = 0; k < positions.length; k++) {
+          if (pageIndices[k] >= 0 && pageIndices[k] <= maxIdx) {
+            validPairs.push({ pos: positions[k], pageIdx: pageIndices[k] });
+          }
+        }
+        if (validPairs.length > 0) {
+          // Single batched copyPages call shares embedded fonts/resources across all copied pages!
+          const copiedBatch = await outDoc.copyPages(
+            srcDoc,
+            validPairs.map((vp) => vp.pageIdx)
+          );
+          for (let k = 0; k < validPairs.length; k++) {
+            const page = copiedBatch[k];
+            const entry = entries[validPairs[k].pos];
+            if (entry.rotation !== 0) {
+              const nativeRot = page.getRotation().angle;
+              page.setRotation(degrees((nativeRot + entry.rotation) % 360));
+            }
+            preparedPages[validPairs[k].pos] = { kind: 'copied', page };
+          }
+        }
+        vectorOk = true;
+      } catch {
+        // Fallback below: malformed XRef / encrypted / XFA PDF -> render crisp pages via pdf.js
+        vectorOk = false;
       }
 
-      const [copied] = await outDoc.copyPages(srcDoc, [entry.pageIndex]);
-      if (entry.rotation !== 0) {
-        const nativeRot = copied.getRotation().angle;
-        copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+      if (!vectorOk) {
+        const pdfDoc = await openPdfForRender(bytes);
+        try {
+          for (const pos of positions) {
+            const entry = entries[pos];
+            const pageNum = entry.pageIndex + 1;
+            if (pageNum < 1 || pageNum > pdfDoc.numPages) continue;
+            const { canvas } = await renderPdfPageToCanvas(pdfDoc, pageNum, 2.0, 2200);
+            try {
+              const jpgBlob = await new Promise<Blob>((resolve, reject) => {
+                canvas.toBlob(
+                  (b) => (b ? resolve(b) : reject(new Error('Raster fallback encode failed'))),
+                  'image/jpeg',
+                  0.9
+                );
+              });
+              const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+              const pageW = Math.max(72, Math.round(canvas.width / 2));
+              const pageH = Math.max(72, Math.round(canvas.height / 2));
+              preparedPages[pos] = {
+                kind: 'raster',
+                jpgBytes,
+                pageW,
+                pageH,
+                rotation: entry.rotation,
+              };
+              rasterizedCount++;
+            } finally {
+              canvas.width = 0;
+              canvas.height = 0;
+            }
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        } finally {
+          await pdfDoc.destroy();
+        }
       }
-      outDoc.addPage(copied);
+
+      processedSources++;
+      onProgress?.(Math.round((processedSources / totalSources) * 85));
+      await new Promise((r) => setTimeout(r, 0));
     }
 
-    const pdfBytes = await outDoc.save({ useObjectStreams: true });
+    for (const slot of preparedPages) {
+      if (!slot) continue;
+      if (slot.kind === 'copied') {
+        outDoc.addPage(slot.page);
+      } else {
+        const embedded = await outDoc.embedJpg(slot.jpgBytes);
+        const page = outDoc.addPage([slot.pageW, slot.pageH]);
+        page.drawImage(embedded, { x: 0, y: 0, width: slot.pageW, height: slot.pageH });
+        if (slot.rotation !== 0) {
+          page.setRotation(degrees(slot.rotation % 360));
+        }
+      }
+    }
+
+    if (rasterizedCount > 0) {
+      setInfoNotice(
+        locale === 'zh'
+          ? `检测到部分 PDF 含特殊加密或非标结构，已自动以高清兼容模式安全合并（共 ${rasterizedCount} 页），避免闪退。`
+          : `Safely raster-merged ${rasterizedCount} non-standard/protected page(s) for full compatibility.`
+      );
+    }
+
+    onProgress?.(92);
+    const pdfBytes = await outDoc.save({ useObjectStreams: false });
+    onProgress?.(100);
     return new Blob([pdfBytes as BlobPart], { type: 'application/pdf' });
   };
 
   const handleMergeDownload = async () => {
     if (pages.length === 0) return;
     setExporting(true);
+    setExportProgress(5);
     setError(null);
+    setInfoNotice(null);
     try {
-      const blob = await buildPdfFromEntries(pages);
+      const blob = await buildPdfFromEntries(pages, setExportProgress);
       const firstName = getBaseName(pages[0].sourceName);
       downloadBlob(blob, `${firstName}-organized.pdf`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+      setExportProgress(0);
     }
   };
 
@@ -213,14 +368,17 @@ export default function PdfOrganizeTool({
     const selected = pages.filter((p) => p.selected);
     if (selected.length === 0) return;
     setExporting(true);
+    setExportProgress(5);
     setError(null);
+    setInfoNotice(null);
     try {
-      const blob = await buildPdfFromEntries(selected);
+      const blob = await buildPdfFromEntries(selected, setExportProgress);
       downloadBlob(blob, `zerodrop-extracted-${selected.length}-pages.pdf`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+      setExportProgress(0);
     }
   };
 
@@ -229,46 +387,92 @@ export default function PdfOrganizeTool({
     if (indices.length === 0) return;
     const subset = indices.map((i) => pages[i]).filter(Boolean);
     setExporting(true);
+    setExportProgress(5);
     setError(null);
+    setInfoNotice(null);
     try {
-      const blob = await buildPdfFromEntries(subset);
+      const blob = await buildPdfFromEntries(subset, setExportProgress);
       downloadBlob(blob, `zerodrop-pages-${rangeText.replace(/\s+/g, '')}.pdf`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+      setExportProgress(0);
     }
   };
 
   const handleSplitAllZip = async () => {
     if (pages.length === 0) return;
     setExporting(true);
+    setExportProgress(2);
     setError(null);
+    setInfoNotice(null);
     try {
       const zip = new JSZip();
+      // Cache parsed source PDFDocument ONCE per sourceId instead of re-parsing the entire PDF per page!
+      const parsedCache = new Map<string, PDFDocument>();
       for (let i = 0; i < pages.length; i++) {
-        const singleBlob = await buildPdfFromEntries([pages[i]]);
-        zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBlob);
+        const entry = pages[i];
+        let srcDoc = parsedCache.get(entry.sourceId);
+        if (!srcDoc) {
+          const bytes = sourceMapRef.current.get(entry.sourceId);
+          if (!bytes) continue;
+          try {
+            srcDoc = await PDFDocument.load(bytes, {
+              ignoreEncryption: true,
+              throwOnInvalidObject: false,
+            });
+            parsedCache.set(entry.sourceId, srcDoc);
+          } catch {
+            // Fallback via buildPdfFromEntries for malformed source
+            const singleBlob = await buildPdfFromEntries([entry]);
+            zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBlob);
+            setExportProgress(Math.round(((i + 1) / pages.length) * 90));
+            continue;
+          }
+        }
+        const singleDoc = await PDFDocument.create();
+        const [copied] = await singleDoc.copyPages(srcDoc, [entry.pageIndex]);
+        if (entry.rotation !== 0) {
+          const nativeRot = copied.getRotation().angle;
+          copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+        }
+        singleDoc.addPage(copied);
+        const singleBytes = await singleDoc.save({ useObjectStreams: false });
+        zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
+        setExportProgress(Math.round(((i + 1) / pages.length) * 90));
+        if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
+      setExportProgress(100);
       downloadBlob(zipBlob, `zerodrop-split-${pages.length}-pages.zip`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+      setExportProgress(0);
     }
   };
 
   const handleClear = () => {
+    for (const p of pages) {
+      if (p.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(p.thumbUrl);
+    }
     sourceMapRef.current.clear();
     setPages([]);
     setRangeText('');
     setError(null);
+    setInfoNotice(null);
   };
 
   if (pages.length === 0 && !loading) {
     return (
-      <div className="mx-auto max-w-3xl">
+      <div className="mx-auto max-w-3xl space-y-3">
+        {error && (
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.07] p-3.5 text-xs text-rose-700 dark:text-rose-300">
+            {t.common.errorPrefix}: {error}
+          </div>
+        )}
         <FileDropArea
           accept="application/pdf,.pdf"
           multiple
@@ -400,12 +604,42 @@ export default function PdfOrganizeTool({
             )}
             <span>{t.tools.pdfOrganize.mergeDownload}</span>
           </button>
+
+          <MobileSaveToVaultButton
+            sourceToolId="pdf-organize"
+            disabled={exporting || pages.length === 0}
+            resetKey={`${pages.length}-${pages.map((p) => `${p.id}:${p.rotation}`).join(',')}`}
+            getFiles={async () => {
+              const blob = await buildPdfFromEntries(pages);
+              const firstName = pages[0] ? getBaseName(pages[0].sourceName) : 'merged';
+              return [{ blob, filename: `${firstName}-organized.pdf` }];
+            }}
+            labelZh="保存本地"
+            labelEn="Save Local"
+            compact
+          />
         </div>
       </div>
 
       {loading && (
         <div className="zd-panel p-5">
           <ProgressBar percent={loadProgress} label={t.tools.pdfOrganize.renderingThumbs} />
+        </div>
+      )}
+
+      {exporting && exportProgress > 0 && (
+        <div className="zd-panel p-4">
+          <ProgressBar
+            percent={exportProgress}
+            accent="emerald"
+            label={locale === 'zh' ? '正在本地安全合并 PDF...' : 'Merging PDF locally...'}
+          />
+        </div>
+      )}
+
+      {infoNotice && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] p-3.5 text-xs text-amber-800 dark:text-amber-200">
+          {infoNotice}
         </div>
       )}
 

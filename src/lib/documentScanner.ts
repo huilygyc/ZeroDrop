@@ -1,4 +1,9 @@
 /** On-device paper detection, perspective rectification and document enhancement. */
+import { straightenTable, type TableAxes } from './scanTableAlignment';
+
+const SCAN_MAX_SIDE = 2800;
+const SCAN_MAX_PIXELS = 4_800_000;
+
 export interface Point2D {
   x: number;
   y: number;
@@ -1205,20 +1210,60 @@ export function refineQuadOnImageData(
   return isConvexQuad(quad) && hasReasonableAngles(quad) ? quad : coarseCorners;
 }
 
+/** Test an automatic crop on both sides of each proposed paper edge. A form's
+ * printed border has the same paper several pixels inside and outside it. */
+function hasPaperBoundary(quad: QuadCorners, pixels: Uint8ClampedArray, w: number, h: number): boolean {
+  const gap = Math.max(3, Math.min(w, h) * 0.014);
+  let visible = 0, supported = 0;
+  for (let side = 0; side < 4; side++) {
+    const a = quad[side], b = quad[(side + 1) % 4];
+    const dx = (b.x - a.x) * w, dy = (b.y - a.y) * h;
+    const length = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / length, ny = dx / length;
+    let checked = 0, matches = 0;
+    for (let k = 2; k <= 22; k++) {
+      const x = a.x * w + dx * k / 24, y = a.y * h + dy * k / 24;
+      if (x < 2 * gap * Math.abs(nx) + 1 || x >= w - 2 * gap * Math.abs(nx) - 1 ||
+          y < 2 * gap * Math.abs(ny) + 1 || y >= h - 2 * gap * Math.abs(ny) - 1) continue;
+      checked++;
+      const at = (offset: number) =>
+        4 * (Math.round(y + offset * ny) * w + Math.round(x + offset * nx));
+      const i1 = at(gap), o1 = at(-gap), i2 = at(2 * gap), o2 = at(-2 * gap);
+      let step = 0;
+      for (let c = 0; c < 3; c++) {
+        const near = pixels[i1 + c] - pixels[o1 + c], far = pixels[i2 + c] - pixels[o2 + c];
+        if (near * far > 0) step += Math.min(Math.abs(near), Math.abs(far));
+      }
+      if (step >= 36) matches++;
+    }
+    if (checked < 10) continue; // A photo edge can coincide with the sheet.
+    visible++;
+    if (matches >= 0.55 * checked) supported++;
+  }
+  return supported >= Math.max(1, Math.ceil(visible * 0.65));
+}
+
 /** Refine only automatic corners. A manually placed corner remains authoritative. */
 export function detectDocumentCorners(source: HTMLCanvasElement, fallback = FULL_FRAME_CORNERS): QuadCorners {
   const coarse = detectDocumentCornersDetailed(source, 280);
-  if (!coarse.found) return fallback;
+  if (!coarse.found && fallback === FULL_FRAME_CORNERS) return fallback;
   const scale = Math.min(1, 960 / Math.max(source.width, source.height));
   const probe = document.createElement('canvas');
   const w = (probe.width = Math.max(1, Math.round(source.width * scale)));
   const h = (probe.height = Math.max(1, Math.round(source.height * scale)));
   const ctx = probe.getContext('2d', { willReadFrequently: true });
-  if (!ctx || Math.min(w, h) < 48) return coarse.corners;
+  if (!ctx || Math.min(w, h) < 48) return fallback;
   ctx.drawImage(source, 0, 0, w, h);
   const pixels = ctx.getImageData(0, 0, w, h).data;
   probe.width = probe.height = 0;
-  return refineQuadOnImageData(coarse.corners, pixels, w, h, 0.0042);
+  if (coarse.found) {
+    const refined = refineQuadOnImageData(coarse.corners, pixels, w, h, 0.0042);
+    if (hasPaperBoundary(refined, pixels, w, h)) return refined;
+  }
+  // A live preview can also lock onto an internal table. Verify it before
+  // committing the crop when the still image contradicts the preview.
+  return fallback !== FULL_FRAME_CORNERS && hasPaperBoundary(fallback, pixels, w, h)
+    ? fallback : FULL_FRAME_CORNERS;
 }
 
 /** Computes mean absolute luminance difference (0..255) between two tiny grayscale thumbnails for page-turn detection */
@@ -1300,27 +1345,13 @@ function computeInverseHomography(
 }
 
 /**
- * Catmull-Rom cubic interpolation kernel (a = -0.5) for crisp text preservation during perspective warp.
- */
-function catmullRomWeights(t: number): [number, number, number, number] {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return [
-    -0.5 * t3 + t2 - 0.5 * t,
-    1.5 * t3 - 2.5 * t2 + 1.0,
-    -1.5 * t3 + 2.0 * t2 + 0.5 * t,
-    0.5 * t3 - 0.5 * t2,
-  ];
-}
-
-/**
  * Perspective-flattens the quadrilateral region into a crisp rectangular scan canvas
- * using exact projective homography + Catmull-Rom bicubic interpolation (preserves sharp text edges).
+ * using exact projective homography + zero-allocation Catmull-Rom bicubic interpolation.
  */
 export function warpPerspectiveDocument(
   sourceCanvas: HTMLCanvasElement,
   normCorners: QuadCorners,
-  maxOutputSide = 3200
+  maxOutputSide = SCAN_MAX_SIDE
 ): HTMLCanvasElement {
   const sw = sourceCanvas.width;
   const sh = sourceCanvas.height;
@@ -1356,7 +1387,7 @@ export function warpPerspectiveDocument(
   // Keep native detail and bound peak memory on a phone. Enlarging a low-res
   // photo before enhancement only magnifies sensor noise.
   const scale = Math.min(1, maxOutputSide / Math.max(1, dstW, dstH),
-    Math.sqrt(6_500_000 / Math.max(1, dstW * dstH)));
+    Math.sqrt(SCAN_MAX_PIXELS / Math.max(1, dstW * dstH)));
   dstW = Math.max(1, Math.round(dstW * scale));
   dstH = Math.max(1, Math.round(dstH * scale));
 
@@ -1416,15 +1447,15 @@ export function warpPerspectiveDocument(
     const wyBase = h7 * (y + 0.5) + h6 * 0.5 + h8;
 
     for (let x = 0; x < dstW; x++) {
-      const denom = h6 * x + wyBase;
-      const sx = (h0 * x + uyBase) / denom - 0.5;
-      const sy = (h3 * x + vyBase) / denom - 0.5;
+      const invDenom = 1 / (h6 * x + wyBase);
+      const sx = (h0 * x + uyBase) * invDenom - 0.5;
+      const sy = (h3 * x + vyBase) * invDenom - 0.5;
       const idx = rowBase + x * 4;
 
       if (sx < 1 || sy < 1 || sx >= sw - 2 || sy >= sh - 2) {
         if (sx < 0 || sy < 0 || sx >= swMax || sy >= shMax) {
-          const cx = Math.max(0, Math.min(swMax, Math.round(sx)));
-          const cy = Math.max(0, Math.min(shMax, Math.round(sy)));
+          const cx = sx < 0 ? 0 : sx > swMax ? swMax : (sx + 0.5) | 0;
+          const cy = sy < 0 ? 0 : sy > shMax ? shMax : (sy + 0.5) | 0;
           const sIdx = cy * sw4 + cx * 4;
           dstData[idx] = srcData[sIdx];
           dstData[idx + 1] = srcData[sIdx + 1];
@@ -1455,40 +1486,45 @@ export function warpPerspectiveDocument(
         continue;
       }
 
-      // Fast 4x4 Catmull-Rom bicubic interpolation
+      // Zero-allocation 4x4 Catmull-Rom bicubic interpolation (a = -0.5)
       const x0 = sx | 0;
       const y0 = sy | 0;
-      const [wx0, wx1, wx2, wx3] = catmullRomWeights(sx - x0);
-      const [wy0, wy1, wy2, wy3] = catmullRomWeights(sy - y0);
+      const tx = sx - x0;
+      const tx2 = tx * tx;
+      const tx3 = tx2 * tx;
+      const wx0 = -0.5 * tx3 + tx2 - 0.5 * tx;
+      const wx1 = 1.5 * tx3 - 2.5 * tx2 + 1.0;
+      const wx2 = -1.5 * tx3 + 2.0 * tx2 + 0.5 * tx;
+      const wx3 = 0.5 * tx3 - 0.5 * tx2;
 
-      let rr = 0;
-      let gg = 0;
-      let bb = 0;
-      const baseCol = (x0 - 1) * 4;
+      const ty = sy - y0;
+      const ty2 = ty * ty;
+      const ty3 = ty2 * ty;
+      const wy0 = -0.5 * ty3 + ty2 - 0.5 * ty;
+      const wy1 = 1.5 * ty3 - 2.5 * ty2 + 1.0;
+      const wy2 = -1.5 * ty3 + 2.0 * ty2 + 0.5 * ty;
+      const wy3 = 0.5 * ty3 - 0.5 * ty2;
 
-      const r0 = (y0 - 1) * sw4 + baseCol;
-      rr += wy0 * (wx0 * srcData[r0] + wx1 * srcData[r0 + 4] + wx2 * srcData[r0 + 8] + wx3 * srcData[r0 + 12]);
-      gg += wy0 * (wx0 * srcData[r0 + 1] + wx1 * srcData[r0 + 5] + wx2 * srcData[r0 + 9] + wx3 * srcData[r0 + 13]);
-      bb += wy0 * (wx0 * srcData[r0 + 2] + wx1 * srcData[r0 + 6] + wx2 * srcData[r0 + 10] + wx3 * srcData[r0 + 14]);
-
+      const r0 = (y0 - 1) * sw4 + (x0 - 1) * 4;
       const r1 = r0 + sw4;
-      rr += wy1 * (wx0 * srcData[r1] + wx1 * srcData[r1 + 4] + wx2 * srcData[r1 + 8] + wx3 * srcData[r1 + 12]);
-      gg += wy1 * (wx0 * srcData[r1 + 1] + wx1 * srcData[r1 + 5] + wx2 * srcData[r1 + 9] + wx3 * srcData[r1 + 13]);
-      bb += wy1 * (wx0 * srcData[r1 + 2] + wx1 * srcData[r1 + 6] + wx2 * srcData[r1 + 10] + wx3 * srcData[r1 + 14]);
-
       const r2 = r1 + sw4;
-      rr += wy2 * (wx0 * srcData[r2] + wx1 * srcData[r2 + 4] + wx2 * srcData[r2 + 8] + wx3 * srcData[r2 + 12]);
-      gg += wy2 * (wx0 * srcData[r2 + 1] + wx1 * srcData[r2 + 5] + wx2 * srcData[r2 + 9] + wx3 * srcData[r2 + 13]);
-      bb += wy2 * (wx0 * srcData[r2 + 2] + wx1 * srcData[r2 + 6] + wx2 * srcData[r2 + 10] + wx3 * srcData[r2 + 14]);
-
       const r3 = r2 + sw4;
-      rr += wy3 * (wx0 * srcData[r3] + wx1 * srcData[r3 + 4] + wx2 * srcData[r3 + 8] + wx3 * srcData[r3 + 12]);
-      gg += wy3 * (wx0 * srcData[r3 + 1] + wx1 * srcData[r3 + 5] + wx2 * srcData[r3 + 9] + wx3 * srcData[r3 + 13]);
-      bb += wy3 * (wx0 * srcData[r3 + 2] + wx1 * srcData[r3 + 6] + wx2 * srcData[r3 + 10] + wx3 * srcData[r3 + 14]);
 
-      dstData[idx] = clamp255(rr);
-      dstData[idx + 1] = clamp255(gg);
-      dstData[idx + 2] = clamp255(bb);
+      dstData[idx] =
+        wy0 * (wx0 * srcData[r0] + wx1 * srcData[r0 + 4] + wx2 * srcData[r0 + 8] + wx3 * srcData[r0 + 12]) +
+        wy1 * (wx0 * srcData[r1] + wx1 * srcData[r1 + 4] + wx2 * srcData[r1 + 8] + wx3 * srcData[r1 + 12]) +
+        wy2 * (wx0 * srcData[r2] + wx1 * srcData[r2 + 4] + wx2 * srcData[r2 + 8] + wx3 * srcData[r2 + 12]) +
+        wy3 * (wx0 * srcData[r3] + wx1 * srcData[r3 + 4] + wx2 * srcData[r3 + 8] + wx3 * srcData[r3 + 12]);
+      dstData[idx + 1] =
+        wy0 * (wx0 * srcData[r0 + 1] + wx1 * srcData[r0 + 5] + wx2 * srcData[r0 + 9] + wx3 * srcData[r0 + 13]) +
+        wy1 * (wx0 * srcData[r1 + 1] + wx1 * srcData[r1 + 5] + wx2 * srcData[r1 + 9] + wx3 * srcData[r1 + 13]) +
+        wy2 * (wx0 * srcData[r2 + 1] + wx1 * srcData[r2 + 5] + wx2 * srcData[r2 + 9] + wx3 * srcData[r2 + 13]) +
+        wy3 * (wx0 * srcData[r3 + 1] + wx1 * srcData[r3 + 5] + wx2 * srcData[r3 + 9] + wx3 * srcData[r3 + 13]);
+      dstData[idx + 2] =
+        wy0 * (wx0 * srcData[r0 + 2] + wx1 * srcData[r0 + 6] + wx2 * srcData[r0 + 10] + wx3 * srcData[r0 + 14]) +
+        wy1 * (wx0 * srcData[r1 + 2] + wx1 * srcData[r1 + 6] + wx2 * srcData[r1 + 10] + wx3 * srcData[r1 + 14]) +
+        wy2 * (wx0 * srcData[r2 + 2] + wx1 * srcData[r2 + 6] + wx2 * srcData[r2 + 10] + wx3 * srcData[r2 + 14]) +
+        wy3 * (wx0 * srcData[r3 + 2] + wx1 * srcData[r3 + 6] + wx2 * srcData[r3 + 10] + wx3 * srcData[r3 + 14]);
       dstData[idx + 3] = 255;
     }
   }
@@ -1550,50 +1586,99 @@ function estimateRgbPaperBackground(
   return { bgR: process(channels[0]), bgG: process(channels[1]), bgB: process(channels[2]), gw, gh };
 }
 
-function sampleBilinearGrid(
-  grid: Float32Array,
-  gw: number,
-  gh: number,
-  u: number,
-  v: number
-): number {
-  const fx = Math.max(0, Math.min(gw - 1, u * gw - 0.5));
-  const fy = Math.max(0, Math.min(gh - 1, v * gh - 0.5));
-  const x0 = Math.floor(fx), y0 = Math.floor(fy);
-  const x1 = Math.min(gw - 1, x0 + 1), y1 = Math.min(gh - 1, y0 + 1);
-  const dx = fx - x0, dy = fy - y0;
-  const top = grid[y0 * gw + x0] * (1 - dx) + grid[y0 * gw + x1] * dx;
-  const bot = grid[y1 * gw + x0] * (1 - dx) + grid[y1 * gw + x1] * dx;
-  return top * (1 - dy) + bot * dy;
+interface AxisLookup {
+  i0: Int32Array;
+  i1: Int32Array;
+  frac: Float32Array;
 }
 
-function boxBlurFloat(src: Float32Array, w: number, h: number, r: number): Float32Array {
+function buildAxisLookup(len: number, gridLen: number, cellCenter = true): AxisLookup {
+  const i0 = new Int32Array(len);
+  const i1 = new Int32Array(len);
+  const frac = new Float32Array(len);
+  const gMax = gridLen - 1;
+  if (cellCenter) {
+    const scale = gridLen / Math.max(1, len);
+    for (let x = 0; x < len; x++) {
+      let fx = (x + 0.5) * scale - 0.5;
+      if (fx < 0) fx = 0;
+      else if (fx > gMax) fx = gMax;
+      const x0 = fx | 0;
+      i0[x] = x0;
+      i1[x] = x0 < gMax ? x0 + 1 : gMax;
+      frac[x] = fx - x0;
+    }
+  } else {
+    const inv = 1 / Math.max(1, len - 1);
+    for (let x = 0; x < len; x++) {
+      let fx = x * inv * gridLen - 0.5;
+      if (fx < 0) fx = 0;
+      else if (fx > gMax) fx = gMax;
+      const x0 = fx | 0;
+      i0[x] = x0;
+      i1[x] = x0 < gMax ? x0 + 1 : gMax;
+      frac[x] = fx - x0;
+    }
+  }
+  return { i0, i1, frac };
+}
+
+function boxBlurFloat(src: Float32Array | Uint8Array, w: number, h: number, r: number): Float32Array {
   const tmp = new Float32Array(w * h);
   const dst = new Float32Array(w * h);
   const invWin = 1 / (2 * r + 1);
   const wMax = w - 1;
   const hMax = h - 1;
+  const xMidEnd = w - r - 1;
 
   for (let y = 0; y < h; y++) {
     const row = y * w;
     let sum = src[row] * (r + 1);
     for (let k = 1; k <= r; k++) sum += src[row + (k < wMax ? k : wMax)];
-    for (let x = 0; x < w; x++) {
-      tmp[row + x] = sum * invWin;
-      const ax = x + r + 1;
-      const sx = x - r;
-      sum += src[row + (ax < wMax ? ax : wMax)] - src[row + (sx > 0 ? sx : 0)];
+    if (w > 2 * r + 2) {
+      let x = 0;
+      for (; x <= r; x++) {
+        tmp[row + x] = sum * invWin;
+        sum += src[row + x + r + 1] - src[row];
+      }
+      for (; x < xMidEnd; x++) {
+        tmp[row + x] = sum * invWin;
+        sum += src[row + x + r + 1] - src[row + x - r];
+      }
+      const lastVal = src[row + wMax];
+      for (; x < w; x++) {
+        tmp[row + x] = sum * invWin;
+        const sx = x - r;
+        sum += lastVal - src[row + (sx > 0 ? sx : 0)];
+      }
+    } else {
+      for (let x = 0; x < w; x++) {
+        tmp[row + x] = sum * invWin;
+        const ax = x + r + 1;
+        const sx = x - r;
+        sum += src[row + (ax < wMax ? ax : wMax)] - src[row + (sx > 0 ? sx : 0)];
+      }
     }
   }
 
-  for (let x = 0; x < w; x++) {
-    let sum = tmp[x] * (r + 1);
-    for (let k = 1; k <= r; k++) sum += tmp[(k < hMax ? k : hMax) * w + x];
-    for (let y = 0; y < h; y++) {
-      dst[y * w + x] = sum * invWin;
-      const ay = y + r + 1;
-      const sy = y - r;
-      sum += tmp[(ay < hMax ? ay : hMax) * w + x] - tmp[(sy > 0 ? sy : 0) * w + x];
+  // Row-major running column sums: linear sequential memory access (avoids L1/L2 cache thrashing)
+  const colSums = new Float32Array(w);
+  const rPlus1 = r + 1;
+  for (let x = 0; x < w; x++) colSums[x] = tmp[x] * rPlus1;
+  for (let k = 1; k <= r; k++) {
+    const kRow = (k < hMax ? k : hMax) * w;
+    for (let x = 0; x < w; x++) colSums[x] += tmp[kRow + x];
+  }
+  for (let y = 0; y < h; y++) {
+    const outRow = y * w;
+    const ay = y + r + 1;
+    const sy = y - r;
+    const addRow = (ay < hMax ? ay : hMax) * w;
+    const subRow = (sy > 0 ? sy : 0) * w;
+    for (let x = 0; x < w; x++) {
+      const sVal = colSums[x];
+      dst[outRow + x] = sVal * invWin;
+      colSums[x] = sVal + tmp[addRow + x] - tmp[subRow + x];
     }
   }
 
@@ -1644,11 +1729,385 @@ function estimateInk(luma: Uint8Array): number {
   return 28;
 }
 
+/** Estimate edge softness per block. A sharp stroke changes slope abruptly.
+ * A slightly defocused stroke spreads the same transition over several pixels.
+ * Ignore nearly uniform patches, which mostly contain sensor noise. */
+function scanSoftness(luma: Uint8Array, w: number, h: number) {
+  const block = Math.max(56, Math.ceil(Math.max(w, h) / 24));
+  const cols = Math.ceil(w / block), rows = Math.ceil(h / block);
+  const values = new Float32Array(cols * rows);
+  for (let by = 0; by < rows; by++) {
+    for (let bx = 0; bx < cols; bx++) {
+      const endX = Math.min(w - 1, Math.floor((bx + 1) * w / cols));
+      const endY = Math.min(h - 1, Math.floor((by + 1) * h / rows));
+      const startX = Math.max(1, Math.floor(bx * w / cols));
+      const startY = Math.max(1, Math.floor(by * h / rows));
+      let edges = 0, gradientSum = 0, curvatureSum = 0, darkest = 255, lightest = 0;
+      for (let y = startY; y < endY; y += 2) {
+        for (let x = startX; x < endX; x += 2) {
+          const p = y * w + x;
+          const left = luma[p - 1], right = luma[p + 1], top = luma[p - w], bottom = luma[p + w];
+          const gradient = 0.5 * Math.max(Math.abs(left - right), Math.abs(top - bottom));
+          if (gradient < 11) continue;
+          gradientSum += gradient;
+          curvatureSum += Math.abs(left + right + top + bottom - 4 * luma[p]);
+          darkest = Math.min(darkest, luma[p]);
+          lightest = Math.max(lightest, luma[p]);
+          edges++;
+        }
+      }
+      if (edges >= 12 && lightest - darkest >= 55) {
+        values[by * cols + bx] = Math.max(0, Math.min(1, (1.55 - curvatureSum / gradientSum) / 0.75));
+      }
+    }
+  }
+  return { values, cols, rows };
+}
+
+interface FlatScanCache {
+  w: number;
+  h: number;
+  rawData: Uint8ClampedArray;
+  bgR: Float32Array;
+  bgG: Float32Array;
+  bgB: Float32Array;
+  gw: number;
+  gh: number;
+  // Filter-invariant Stage 1 + Stage 3 crease envelope cache for magic / bw / photocopy
+  stage1Data?: Uint8ClampedArray;
+  rawNormLum?: Uint8Array;
+  blurOptic?: Float32Array;
+  softness?: { values: Float32Array; cols: number; rows: number };
+  smoothFine?: Float32Array;
+  fw?: number;
+  fh?: number;
+}
+
+const flatScanCacheMap = new WeakMap<HTMLCanvasElement, FlatScanCache>();
+
+function getOrBuildFlatCache(flatCanvas: HTMLCanvasElement, w: number, h: number): FlatScanCache | null {
+  const existing = flatScanCacheMap.get(flatCanvas);
+  if (existing && existing.w === w && existing.h === h) {
+    return existing;
+  }
+  const srcCtx = flatCanvas.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx) return null;
+  const rawData = srcCtx.getImageData(0, 0, w, h).data;
+  const { bgR, bgG, bgB, gw, gh } = estimateRgbPaperBackground(rawData, w, h);
+  const entry: FlatScanCache = { w, h, rawData, bgR, bgG, bgB, gw, gh };
+  flatScanCacheMap.set(flatCanvas, entry);
+  return entry;
+}
+
+function ensureStage1Cache(cache: FlatScanCache): void {
+  if (cache.stage1Data && cache.rawNormLum && cache.blurOptic && cache.softness) return;
+  const { w, h, bgR, bgG, bgB, gw, gh } = cache;
+  const count = w * h;
+  const d = new Uint8ClampedArray(cache.rawData);
+
+  // Clean any thin outer desk/shadow fringe (<= 1.8% border) leaked by curved or folded paper edges,
+  // without ever touching neutral dark printed ink strokes that sit near the margin!
+  const borderBand = Math.min(28, Math.max(3, Math.round(Math.min(w, h) * 0.018)));
+  if (Math.min(w, h) >= 120) {
+    const isWarmDeskOrEdgeShadow = (idx: number, refLum: number, refWarm: number) => {
+      const r = d[idx];
+      const g = d[idx + 1];
+      const b = d[idx + 2];
+      const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const sat = mx > 12 ? (mx - mn) / mx : 0;
+      const sumRgb = r + g + b;
+      const warm = (r - b) / (sumRgb > 18 ? sumRgb : 18);
+      const lum = r * 0.299 + g * 0.587 + b * 0.114;
+      if (sat > 0.105 && warm - refWarm > 0.022) return true;
+      if (lum < refLum * 0.88 && (lum > refLum * 0.54 || sat >= 0.10)) return true;
+      return false;
+    };
+
+    const topDepth = new Int16Array(w);
+    const botDepth = new Int16Array(w);
+    for (let x = 0; x < w; x++) {
+      const refT = (Math.min(h - 1, borderBand + 4) * w + x) * 4;
+      const rTl = d[refT] * 0.299 + d[refT + 1] * 0.587 + d[refT + 2] * 0.114;
+      const rTw = (d[refT] - d[refT + 2]) / Math.max(18, d[refT] + d[refT + 1] + d[refT + 2]);
+      let kt = 0;
+      while (kt < borderBand && isWarmDeskOrEdgeShadow((kt * w + x) * 4, rTl, rTw)) kt++;
+      topDepth[x] = kt;
+
+      const refB = (Math.max(0, h - 1 - borderBand - 4) * w + x) * 4;
+      const rBl = d[refB] * 0.299 + d[refB + 1] * 0.587 + d[refB + 2] * 0.114;
+      const rBw = (d[refB] - d[refB + 2]) / Math.max(18, d[refB] + d[refB + 1] + d[refB + 2]);
+      let kb = 0;
+      while (kb < borderBand && isWarmDeskOrEdgeShadow(((h - 1 - kb) * w + x) * 4, rBl, rBw)) kb++;
+      botDepth[x] = kb;
+    }
+    for (let x = 0; x < w; x++) {
+      const xL = x > 6 ? x - 6 : 0;
+      const xR = x + 6 < w ? x + 6 : w - 1;
+      if (topDepth[x] > 0 && (topDepth[xL] > 0 || topDepth[xR] > 0)) {
+        const srcIdx = (Math.min(h - 1, topDepth[x] + 2) * w + x) * 4;
+        const sr = d[srcIdx], sg = d[srcIdx + 1], sb = d[srcIdx + 2];
+        for (let y = 0; y < topDepth[x]; y++) {
+          const dstIdx = (y * w + x) * 4;
+          d[dstIdx] = sr;
+          d[dstIdx + 1] = sg;
+          d[dstIdx + 2] = sb;
+        }
+      }
+      if (botDepth[x] > 0 && (botDepth[xL] > 0 || botDepth[xR] > 0)) {
+        const srcIdx = (Math.max(0, h - 1 - botDepth[x] - 2) * w + x) * 4;
+        const sr = d[srcIdx], sg = d[srcIdx + 1], sb = d[srcIdx + 2];
+        for (let y = 0; y < botDepth[x]; y++) {
+          const dstIdx = ((h - 1 - y) * w + x) * 4;
+          d[dstIdx] = sr;
+          d[dstIdx + 1] = sg;
+          d[dstIdx + 2] = sb;
+        }
+      }
+    }
+
+    const leftDepth = new Int16Array(h);
+    const rightDepth = new Int16Array(h);
+    for (let y = 0; y < h; y++) {
+      const refL = (y * w + Math.min(w - 1, borderBand + 4)) * 4;
+      const rLl = d[refL] * 0.299 + d[refL + 1] * 0.587 + d[refL + 2] * 0.114;
+      const rLw = (d[refL] - d[refL + 2]) / Math.max(18, d[refL] + d[refL + 1] + d[refL + 2]);
+      let kl = 0;
+      while (kl < borderBand && isWarmDeskOrEdgeShadow((y * w + kl) * 4, rLl, rLw)) kl++;
+      leftDepth[y] = kl;
+
+      const refR = (y * w + Math.max(0, w - 1 - borderBand - 4)) * 4;
+      const rRl = d[refR] * 0.299 + d[refR + 1] * 0.587 + d[refR + 2] * 0.114;
+      const rRw = (d[refR] - d[refR + 2]) / Math.max(18, d[refR] + d[refR + 1] + d[refR + 2]);
+      let kr = 0;
+      while (kr < borderBand && isWarmDeskOrEdgeShadow((y * w + (w - 1 - kr)) * 4, rRl, rRw)) kr++;
+      rightDepth[y] = kr;
+    }
+    for (let y = 0; y < h; y++) {
+      const yU = y > 6 ? y - 6 : 0;
+      const yD = y + 6 < h ? y + 6 : h - 1;
+      if (leftDepth[y] > 0 && (leftDepth[yU] > 0 || leftDepth[yD] > 0)) {
+        const srcIdx = (y * w + Math.min(w - 1, leftDepth[y] + 2)) * 4;
+        const sr = d[srcIdx], sg = d[srcIdx + 1], sb = d[srcIdx + 2];
+        for (let x = 0; x < leftDepth[y]; x++) {
+          const dstIdx = (y * w + x) * 4;
+          d[dstIdx] = sr;
+          d[dstIdx + 1] = sg;
+          d[dstIdx + 2] = sb;
+        }
+      }
+      if (rightDepth[y] > 0 && (rightDepth[yU] > 0 || rightDepth[yD] > 0)) {
+        const srcIdx = (y * w + Math.max(0, w - 1 - rightDepth[y] - 2)) * 4;
+        const sr = d[srcIdx], sg = d[srcIdx + 1], sb = d[srcIdx + 2];
+        for (let x = 0; x < rightDepth[y]; x++) {
+          const dstIdx = (y * w + (w - 1 - x)) * 4;
+          d[dstIdx] = sr;
+          d[dstIdx + 1] = sg;
+          d[dstIdx + 2] = sb;
+        }
+      }
+    }
+  }
+
+  // Stage 1: Coarse per-channel RGB illumination white-balance using precomputed bilinear lookups
+  const bgX = buildAxisLookup(w, gw, true);
+  const bgY = buildAxisLookup(h, gh, true);
+  const bx0 = bgX.i0, bx1 = bgX.i1, bxf = bgX.frac;
+  const by0 = bgY.i0, by1 = bgY.i1, byf = bgY.frac;
+  const rawNormLum = new Uint8Array(count);
+
+  for (let y = 0; y < h; y++) {
+    const ry0 = by0[y] * gw;
+    const ry1 = by1[y] * gw;
+    const dy = byf[y];
+    const dy1 = 1 - dy;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const p = row + x;
+      const i = p * 4;
+      const x0 = bx0[x];
+      const x1 = bx1[x];
+      const dx = bxf[x];
+      const dx1 = 1 - dx;
+      const k00 = ry0 + x0, k01 = ry0 + x1, k10 = ry1 + x0, k11 = ry1 + x1;
+      const w00 = dx1 * dy1, w01 = dx * dy1, w10 = dx1 * dy, w11 = dx * dy;
+      const rBg = bgR[k00] * w00 + bgR[k01] * w01 + bgR[k10] * w10 + bgR[k11] * w11;
+      const gBg = bgG[k00] * w00 + bgG[k01] * w01 + bgG[k10] * w10 + bgG[k11] * w11;
+      const bBg = bgB[k00] * w00 + bgB[k01] * w01 + bgB[k10] * w10 + bgB[k11] * w11;
+      const nr = (255 * d[i]) / rBg;
+      const ng = (255 * d[i + 1]) / gBg;
+      const nb = (255 * d[i + 2]) / bBg;
+      d[i] = nr;
+      d[i + 1] = ng;
+      d[i + 2] = nb;
+      rawNormLum[p] = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2] + 128) >>> 8;
+    }
+  }
+
+  const rOptic = Math.max(2, Math.min(4, Math.round(Math.max(w, h) / 780)));
+  const blurOptic = boxBlurFloat(rawNormLum, w, h, rOptic);
+  const softness = scanSoftness(rawNormLum, w, h);
+
+  // Build ink-protected fine crease envelope ONCE per warped page using sparse missing-cell frontier diffusion
+  const fineStep = Math.max(4, Math.round(Math.max(w, h) / 340));
+  const fw = Math.max(4, Math.ceil(w / fineStep));
+  const fh = Math.max(4, Math.ceil(h / fineStep));
+  const fn = fw * fh;
+  const cellMax = new Float32Array(fn);
+  const cellMin = new Float32Array(fn);
+  const wMax = w - 1;
+  const hMax = h - 1;
+
+  for (let fy = 0; fy < fh; fy++) {
+    const y0 = fy * fineStep, y1 = Math.min(h, y0 + fineStep);
+    const cRow = fy * fw;
+    for (let fx = 0; fx < fw; fx++) {
+      const x0 = fx * fineStep, x1 = Math.min(w, x0 + fineStep);
+      let mx = 0, mn = 255;
+      for (let y = y0; y < y1; y++) {
+        const row = y * w;
+        const above = (y > 0 ? y - 1 : 0) * w;
+        const below = (y < hMax ? y + 1 : hMax) * w;
+        for (let x = x0; x < x1; x++) {
+          const p = row + x;
+          const v = rawNormLum[p];
+          // Quick baseline optical sharpening check so defocused thin strokes stay below ink guard (< 136)
+          const near =
+            (rawNormLum[row + (x > 0 ? x - 1 : 0)] +
+              rawNormLum[row + (x < wMax ? x + 1 : wMax)] +
+              rawNormLum[above + x] +
+              rawNormLum[below + x]) *
+            0.25;
+          const fine = v - near;
+          const wide = v - blurOptic[p];
+          const shift =
+            fine > -4 && fine < 4 && wide > -6 && wide < 6
+              ? -fine * 0.45
+              : Math.max(-24, Math.min(18, fine * 0.5 + wide * 0.25));
+          const lv = v + shift;
+          if (lv > mx) mx = lv;
+          if (lv < mn) mn = lv;
+        }
+      }
+      cellMax[cRow + fx] = mx > 255 ? 255 : mx;
+      cellMin[cRow + fx] = mn < 0 ? 0 : mn;
+    }
+  }
+
+  const localCeil = morph1D(cellMax, fw, fh, 1, true);
+  const localFloor = morph1D(cellMin, fw, fh, 1, false);
+  const finePaper = new Float32Array(fn);
+  const hasPaper = new Uint8Array(fn);
+  let missingIdx = new Int32Array(fn);
+  let missingCount = 0;
+
+  for (let fy = 0; fy < fh; fy++) {
+    const y0 = fy * fineStep, y1 = Math.min(h, y0 + fineStep);
+    const cRow = fy * fw;
+    for (let fx = 0; fx < fw; fx++) {
+      const cIdx = cRow + fx;
+      if (localFloor[cIdx] < 136) {
+        missingIdx[missingCount++] = cIdx;
+        continue;
+      }
+      const ceil = localCeil[cIdx];
+      const minAccept = ceil - 32 > 146 ? ceil - 32 : 146;
+      const x0 = fx * fineStep, x1 = Math.min(w, x0 + fineStep);
+      let sum = 0, sumSq = 0, cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        const row = y * w;
+        for (let x = x0; x < x1; x++) {
+          const p = row + x;
+          const lv = rawNormLum[p];
+          if (lv < minAccept) continue;
+          const i = p * 4;
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
+          const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
+          if (mx - mn <= 32) {
+            sum += lv;
+            sumSq += lv * lv;
+            cnt++;
+          }
+        }
+      }
+      if (cnt >= 3) {
+        const mean = sum / cnt;
+        const variance = sumSq / cnt - mean * mean;
+        if (variance <= 210.25) {
+          finePaper[cIdx] = mean > 150 ? mean : 150;
+          hasPaper[cIdx] = 1;
+          continue;
+        }
+      }
+      missingIdx[missingCount++] = cIdx;
+    }
+  }
+
+  // Sparse frontier diffusion: ONLY visits cells that still lack a paper estimate (10-20x faster!)
+  let nextMissing = new Int32Array(missingCount);
+  const filledIdx = new Int32Array(missingCount);
+  const filledVal = new Float32Array(missingCount);
+  for (let pass = 0; pass < 12 && missingCount > 0; pass++) {
+    let nextCount = 0;
+    let filledCount = 0;
+    for (let m = 0; m < missingCount; m++) {
+      const cIdx = missingIdx[m];
+      const fy = (cIdx / fw) | 0;
+      const fx = cIdx - fy * fw;
+      const yMin = fy > 0 ? fy - 1 : 0;
+      const yMax = fy + 1 < fh ? fy + 1 : fh - 1;
+      const xMin = fx > 0 ? fx - 1 : 0;
+      const xMax = fx + 1 < fw ? fx + 1 : fw - 1;
+      let sVal = 0, sCnt = 0;
+      for (let ny = yMin; ny <= yMax; ny++) {
+        const nRow = ny * fw;
+        for (let nx = xMin; nx <= xMax; nx++) {
+          const nc = nRow + nx;
+          if (hasPaper[nc]) {
+            sVal += finePaper[nc];
+            sCnt++;
+          }
+        }
+      }
+      if (sCnt > 0) {
+        filledIdx[filledCount] = cIdx;
+        filledVal[filledCount] = sVal / sCnt;
+        filledCount++;
+      } else {
+        nextMissing[nextCount++] = cIdx;
+      }
+    }
+    for (let k = 0; k < filledCount; k++) {
+      const cIdx = filledIdx[k];
+      finePaper[cIdx] = filledVal[k];
+      hasPaper[cIdx] = 1;
+    }
+    const tmpM = missingIdx;
+    missingIdx = nextMissing;
+    nextMissing = tmpM;
+    missingCount = nextCount;
+  }
+  for (let m = 0; m < missingCount; m++) {
+    finePaper[missingIdx[m]] = 248;
+  }
+
+  cache.stage1Data = d;
+  cache.rawNormLum = rawNormLum;
+  cache.blurOptic = blurOptic;
+  cache.softness = softness;
+  cache.smoothFine = boxBlurFloat(finePaper, fw, fh, 1);
+  cache.fw = fw;
+  cache.fh = fh;
+}
+
 export function applyScanFilter(
   flatCanvas: HTMLCanvasElement,
   filter: ScanFilterId,
-  strength = 60
+  strength = 60,
+  tableAxes?: TableAxes
 ): HTMLCanvasElement {
+  if (filter === 'original' && tableAxes) return straightenTable(flatCanvas, tableAxes, SCAN_MAX_SIDE, SCAN_MAX_PIXELS);
   const w = flatCanvas.width;
   const h = flatCanvas.height;
   const out = document.createElement('canvas');
@@ -1662,362 +2121,221 @@ export function applyScanFilter(
     return out;
   }
 
-  const srcCtx = flatCanvas.getContext('2d', { willReadFrequently: true });
-  if (!srcCtx) return out;
+  const cache = getOrBuildFlatCache(flatCanvas, w, h);
+  if (!cache) return out;
 
-  const imgData = srcCtx.getImageData(0, 0, w, h);
+  const imgData = outCtx.createImageData(w, h);
   const d = imgData.data;
   const count = w * h;
   const s = Math.max(0.1, Math.min(1, strength / 100));
 
-  const { bgR, bgG, bgB, gw, gh } = estimateRgbPaperBackground(d, w, h);
-  const invW = 1 / Math.max(1, w - 1);
-  const invH = 1 / Math.max(1, h - 1);
-
   if (filter === 'magic' || filter === 'bw' || filter === 'photocopy') {
-    // Clean any thin outer desk/shadow fringe (<= 1.8% border) leaked by curved or folded paper edges,
-    // without ever touching neutral dark printed ink strokes that sit near the margin!
-    const borderBand = Math.min(28, Math.max(3, Math.round(Math.min(w, h) * 0.018)));
-    if (Math.min(w, h) >= 120) {
-      const isWarmDeskOrEdgeShadow = (idx: number, refLum: number, refWarm: number) => {
-        const r = d[idx];
-        const g = d[idx + 1];
-        const b = d[idx + 2];
-        const mx = Math.max(r, g, b);
-        const mn = Math.min(r, g, b);
-        const sat = mx > 12 ? (mx - mn) / mx : 0;
-        const warm = (r - b) / Math.max(18, r + g + b);
-        const lum = r * 0.299 + g * 0.587 + b * 0.114;
-        // Warm wooden/colored desk sliver on outer edge
-        if (sat > 0.105 && warm - refWarm > 0.022) return true;
-        // Soft outer paper-edge shadow (never dark neutral printed ink `lum < refLum * 0.54 && sat < 0.10`)
-        if (lum < refLum * 0.88 && (lum > refLum * 0.54 || sat >= 0.10)) return true;
-        return false;
-      };
+    ensureStage1Cache(cache);
+    const stage1 = cache.stage1Data!;
+    const rawNormLum = cache.rawNormLum!;
+    const blurOptic = cache.blurOptic!;
+    const softness = cache.softness!;
+    const smoothFine = cache.smoothFine!;
+    const fw = cache.fw!;
+    const fh = cache.fh!;
 
-      // Top & Bottom outer fringes (only clean continuous >=16px spans or warm desk)
-      const topDepth = new Int16Array(w);
-      const botDepth = new Int16Array(w);
-      for (let x = 0; x < w; x++) {
-        const refT = (Math.min(h - 1, borderBand + 4) * w + x) * 4;
-        const rTl = d[refT] * 0.299 + d[refT + 1] * 0.587 + d[refT + 2] * 0.114;
-        const rTw = (d[refT] - d[refT + 2]) / Math.max(18, d[refT] + d[refT + 1] + d[refT + 2]);
-        let kt = 0;
-        while (kt < borderBand && isWarmDeskOrEdgeShadow((kt * w + x) * 4, rTl, rTw)) kt++;
-        topDepth[x] = kt;
+    // Fused Stage 2 (Optical Deconvolution) + Stage 3 (Crease Flattening) in ONE single memory pass!
+    const sX = buildAxisLookup(w, softness.cols, true);
+    const sY = buildAxisLookup(h, softness.rows, true);
+    const sx0 = sX.i0, sx1 = sX.i1, sxf = sX.frac;
+    const sy0 = sY.i0, sy1 = sY.i1, syf = sY.frac;
+    const sCols = softness.cols;
+    const sVals = softness.values;
 
-        const refB = (Math.max(0, h - 1 - borderBand - 4) * w + x) * 4;
-        const rBl = d[refB] * 0.299 + d[refB + 1] * 0.587 + d[refB + 2] * 0.114;
-        const rBw = (d[refB] - d[refB + 2]) / Math.max(18, d[refB] + d[refB + 1] + d[refB + 2]);
-        let kb = 0;
-        while (kb < borderBand && isWarmDeskOrEdgeShadow(((h - 1 - kb) * w + x) * 4, rBl, rBw)) kb++;
-        botDepth[x] = kb;
-      }
-      for (let x = 0; x < w; x++) {
-        // Require neighbor continuity so isolated thin vertical strokes touching edge are untouched
-        const xL = Math.max(0, x - 6);
-        const xR = Math.min(w - 1, x + 6);
-        if (topDepth[x] > 0 && (topDepth[xL] > 0 || topDepth[xR] > 0)) {
-          const srcIdx = (Math.min(h - 1, topDepth[x] + 2) * w + x) * 4;
-          for (let y = 0; y < topDepth[x]; y++) {
-            const dstIdx = (y * w + x) * 4;
-            d[dstIdx] = d[srcIdx];
-            d[dstIdx + 1] = d[srcIdx + 1];
-            d[dstIdx + 2] = d[srcIdx + 2];
-          }
-        }
-        if (botDepth[x] > 0 && (botDepth[xL] > 0 || botDepth[xR] > 0)) {
-          const srcIdx = (Math.max(0, h - 1 - botDepth[x] - 2) * w + x) * 4;
-          for (let y = 0; y < botDepth[x]; y++) {
-            const dstIdx = ((h - 1 - y) * w + x) * 4;
-            d[dstIdx] = d[srcIdx];
-            d[dstIdx + 1] = d[srcIdx + 1];
-            d[dstIdx + 2] = d[srcIdx + 2];
-          }
-        }
-      }
+    const fX = buildAxisLookup(w, fw, true);
+    const fY = buildAxisLookup(h, fh, true);
+    const fx0 = fX.i0, fx1 = fX.i1, fxf = fX.frac;
+    const fy0 = fY.i0, fy1 = fY.i1, fyf = fY.frac;
 
-      // Left & Right outer fringes
-      const leftDepth = new Int16Array(h);
-      const rightDepth = new Int16Array(h);
-      for (let y = 0; y < h; y++) {
-        const refL = (y * w + Math.min(w - 1, borderBand + 4)) * 4;
-        const rLl = d[refL] * 0.299 + d[refL + 1] * 0.587 + d[refL + 2] * 0.114;
-        const rLw = (d[refL] - d[refL + 2]) / Math.max(18, d[refL] + d[refL + 1] + d[refL + 2]);
-        let kl = 0;
-        while (kl < borderBand && isWarmDeskOrEdgeShadow((y * w + kl) * 4, rLl, rLw)) kl++;
-        leftDepth[y] = kl;
-
-        const refR = (y * w + Math.max(0, w - 1 - borderBand - 4)) * 4;
-        const rRl = d[refR] * 0.299 + d[refR + 1] * 0.587 + d[refR + 2] * 0.114;
-        const rRw = (d[refR] - d[refR + 2]) / Math.max(18, d[refR] + d[refR + 1] + d[refR + 2]);
-        let kr = 0;
-        while (kr < borderBand && isWarmDeskOrEdgeShadow((y * w + (w - 1 - kr)) * 4, rRl, rRw)) kr++;
-        rightDepth[y] = kr;
-      }
-      for (let y = 0; y < h; y++) {
-        const yU = Math.max(0, y - 6);
-        const yD = Math.min(h - 1, y + 6);
-        if (leftDepth[y] > 0 && (leftDepth[yU] > 0 || leftDepth[yD] > 0)) {
-          const srcIdx = (y * w + Math.min(w - 1, leftDepth[y] + 2)) * 4;
-          for (let x = 0; x < leftDepth[y]; x++) {
-            const dstIdx = (y * w + x) * 4;
-            d[dstIdx] = d[srcIdx];
-            d[dstIdx + 1] = d[srcIdx + 1];
-            d[dstIdx + 2] = d[srcIdx + 2];
-          }
-        }
-        if (rightDepth[y] > 0 && (rightDepth[yU] > 0 || rightDepth[yD] > 0)) {
-          const srcIdx = (y * w + Math.max(0, w - 1 - rightDepth[y] - 2)) * 4;
-          for (let x = 0; x < rightDepth[y]; x++) {
-            const dstIdx = (y * w + (w - 1 - x)) * 4;
-            d[dstIdx] = d[srcIdx];
-            d[dstIdx + 1] = d[srcIdx + 1];
-            d[dstIdx + 2] = d[srcIdx + 2];
-          }
-        }
-      }
-    }
-
-    // Stage 1: Coarse per-channel RGB illumination white-balance (removes broad shadows & color casts)
-    const rawNormLum = new Float32Array(count);
-    for (let y = 0; y < h; y++) {
-      const v = (y + 0.5) / h;
-      for (let x = 0; x < w; x++) {
-        const p = y * w + x, i = p * 4;
-        const u = (x + 0.5) / w;
-        d[i] = 255 * d[i] / sampleBilinearGrid(bgR, gw, gh, u, v);
-        d[i + 1] = 255 * d[i + 1] / sampleBilinearGrid(bgG, gw, gh, u, v);
-        d[i + 2] = 255 * d[i + 2] / sampleBilinearGrid(bgB, gw, gh, u, v);
-        rawNormLum[p] = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-      }
-    }
-
-    // Stage 2: Resolution-Adaptive Optical PSF Deconvolution (runs BEFORE crease estimation!)
-    // - Restores slightly defocused/shaken thin strokes ("二维码", "95555") so they never fade out
-    // - Opens narrow white intra-character gaps inside dense glyphs ("线", "盟", QR modules) so they never clog
-    // - Tapers positive overshoot near paper white -> zero white ringing halos!
-    const rOptic = Math.max(2, Math.min(4, Math.round(Math.max(w, h) / 680)));
-    const blurFine = gaussian3x3(rawNormLum, w, h);
-    const blurOptic = boxBlurFloat(boxBlurFloat(rawNormLum, w, h, rOptic), w, h, rOptic);
     const luma = new Uint8Array(count);
-    const gainFine = 0.42 + 0.34 * s;
-    const gainOptic = 0.58 + 0.46 * s;
-
-    for (let p = 0; p < count; p++) {
-      const i = p * 4;
-      const v = rawNormLum[p];
-      const df = v - blurFine[p];
-      const dOpt = v - blurOptic[p];
-      let deconv: number;
-      if (Math.abs(df) < 3.2 && Math.abs(dOpt) < 4.2) {
-        // Gentle sensor-grain smoothing on flat paper
-        deconv = -0.45 * df;
-      } else {
-        const rawD = df * gainFine + dOpt * gainOptic;
-        if (rawD < 0) {
-          // Pull blurry/faint ink strokes crisply darker (capped smoothly to avoid stair-stepping)
-          deconv = Math.max(-54, rawD);
-        } else {
-          // Open narrow bright gaps inside dense characters/QR, while tapering near paper white to avoid halos
-          const haloGuard = v <= 205 ? 1.0 : Math.max(0.12, (242 - v) / 37);
-          deconv = Math.min(40, rawD * haloGuard);
-        }
-      }
-      const nv = clamp255(v + deconv);
-      const shift = nv - v;
-      d[i] = clamp255(d[i] + shift);
-      d[i + 1] = clamp255(d[i + 1] + shift);
-      d[i + 2] = clamp255(d[i + 2] + shift);
-      luma[p] = Math.round(nv);
-    }
-
-    // Stage 3: Ink-Protected Fine Crease Envelope (~4-6px cells) erases fold grooves & paper wrinkles
-    // while strictly skipping any cell near sharpened ink (`localFloor < 136` or `std > 14`)!
-    const fineStep = Math.max(4, Math.round(Math.max(w, h) / 340));
-    const fw = Math.max(4, Math.ceil(w / fineStep));
-    const fh = Math.max(4, Math.ceil(h / fineStep));
-    const fn = fw * fh;
-    const cellMax = new Float32Array(fn);
-    const cellMin = new Float32Array(fn);
-    for (let fy = 0; fy < fh; fy++) {
-      const y0 = fy * fineStep, y1 = Math.min(h, y0 + fineStep);
-      for (let fx = 0; fx < fw; fx++) {
-        const x0 = fx * fineStep, x1 = Math.min(w, x0 + fineStep);
-        let mx = 0, mn = 255;
-        for (let y = y0; y < y1; y++) {
-          const row = y * w;
-          for (let x = x0; x < x1; x++) {
-            const lv = luma[row + x];
-            if (lv > mx) mx = lv;
-            if (lv < mn) mn = lv;
-          }
-        }
-        const cIdx = fy * fw + fx;
-        cellMax[cIdx] = mx;
-        cellMin[cIdx] = mn;
-      }
-    }
-    const localCeil = morph1D(cellMax, fw, fh, 1, true);
-    const localFloor = morph1D(cellMin, fw, fh, 1, false);
-    const finePaper = new Float32Array(fn);
-    const hasPaper = new Uint8Array(fn);
-    for (let fy = 0; fy < fh; fy++) {
-      const y0 = fy * fineStep, y1 = Math.min(h, y0 + fineStep);
-      for (let fx = 0; fx < fw; fx++) {
-        const cIdx = fy * fw + fx;
-        if (localFloor[cIdx] < 136) continue;
-        const ceil = localCeil[cIdx];
-        const x0 = fx * fineStep, x1 = Math.min(w, x0 + fineStep);
-        let sum = 0, sumSq = 0, cnt = 0;
-        for (let y = y0; y < y1; y++) {
-          const row = y * w;
-          for (let x = x0; x < x1; x++) {
-            const p = row + x, i = p * 4;
-            const lv = luma[p];
-            const ch = Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
-            if (lv >= 146 && ceil - lv <= 32 && ch <= 32) {
-              sum += lv;
-              sumSq += lv * lv;
-              cnt++;
-            }
-          }
-        }
-        if (cnt >= 3) {
-          const mean = sum / cnt;
-          const std = Math.sqrt(Math.max(0, sumSq / cnt - mean * mean));
-          if (std <= 14.5) {
-            finePaper[cIdx] = Math.max(150, mean);
-            hasPaper[cIdx] = 1;
-          }
-        }
-      }
-    }
-    for (let pass = 0; pass < 12; pass++) {
-      let missing = false;
-      const nextVals = finePaper.slice();
-      const nextHas = hasPaper.slice();
-      for (let fy = 0; fy < fh; fy++) {
-        for (let fx = 0; fx < fw; fx++) {
-          const cIdx = fy * fw + fx;
-          if (hasPaper[cIdx]) continue;
-          let sVal = 0, sCnt = 0;
-          for (let dy = -1; dy <= 1; dy++) {
-            const ny = fy + dy;
-            if (ny < 0 || ny >= fh) continue;
-            for (let dx = -1; dx <= 1; dx++) {
-              const nx = fx + dx;
-              if (nx < 0 || nx >= fw) continue;
-              const nc = ny * fw + nx;
-              if (hasPaper[nc]) {
-                sVal += finePaper[nc];
-                sCnt++;
-              }
-            }
-          }
-          if (sCnt > 0) {
-            nextVals[cIdx] = sVal / sCnt;
-            nextHas[cIdx] = 1;
-          } else {
-            missing = true;
-          }
-        }
-      }
-      finePaper.set(nextVals);
-      hasPaper.set(nextHas);
-      if (!missing) break;
-    }
-    for (let cIdx = 0; cIdx < fn; cIdx++) {
-      if (!hasPaper[cIdx]) finePaper[cIdx] = 248;
-    }
-    const smoothFine = boxBlurFloat(finePaper, fw, fh, 1);
+    const examMode = filter === 'photocopy';
+    const baseFineGain = 0.15 + 0.26 * s;
+    const negClampBase = examMode ? -23 : -13;
+    const wMax = w - 1;
+    const hMax = h - 1;
 
     for (let y = 0; y < h; y++) {
-      const v = (y + 0.5) / h;
+      const row = y * w;
+      const above = (y > 0 ? y - 1 : 0) * w;
+      const below = (y < hMax ? y + 1 : hMax) * w;
+      const sry0 = sy0[y] * sCols;
+      const sry1 = sy1[y] * sCols;
+      const sdy = syf[y];
+      const sdy1 = 1 - sdy;
+      const fry0 = fy0[y] * fw;
+      const fry1 = fy1[y] * fw;
+      const fdy = fyf[y];
+      const fdy1 = 1 - fdy;
+
       for (let x = 0; x < w; x++) {
-        const p = y * w + x, i = p * 4;
-        const u = (x + 0.5) / w;
-        const fBg = sampleBilinearGrid(smoothFine, fw, fh, u, v);
-        const scaleF = 252 / Math.max(150, fBg);
-        d[i] = clamp255(d[i] * scaleF);
-        d[i + 1] = clamp255(d[i + 1] * scaleF);
-        d[i + 2] = clamp255(d[i + 2] * scaleF);
+        const p = row + x;
+        const i = p * 4;
+        const v = rawNormLum[p];
+        const near =
+          (rawNormLum[row + (x > 0 ? x - 1 : 0)] +
+            rawNormLum[row + (x < wMax ? x + 1 : wMax)] +
+            rawNormLum[above + x] +
+            rawNormLum[below + x]) *
+          0.25;
+        const fine = v - near;
+        const wide = v - blurOptic[p];
+        const sdx = sxf[x];
+        const sdx1 = 1 - sdx;
+        const sk0 = sx0[x], sk1 = sx1[x];
+        const soft =
+          ((sVals[sry0 + sk0] * sdx1 + sVals[sry0 + sk1] * sdx) * sdy1 +
+            (sVals[sry1 + sk0] * sdx1 + sVals[sry1 + sk1] * sdx) * sdy) *
+          s;
+        let shift: number;
+        if (fine > -4 && fine < 4 && wide > -6 && wide < 6) {
+          shift = -fine * 0.45;
+        } else {
+          const detail = fine * (baseFineGain + 1.2 * soft) + wide * (0.09 + 0.54 * soft);
+          const lo = negClampBase - 35 * soft;
+          const hi = 9 + 27 * soft;
+          shift = detail < lo ? lo : detail > hi ? hi : detail;
+        }
+
+        const fdx = fxf[x], fdx1 = 1 - fdx;
+        const fk0 = fx0[x], fk1 = fx1[x];
+        const fBg =
+          (smoothFine[fry0 + fk0] * fdx1 + smoothFine[fry0 + fk1] * fdx) * fdy1 +
+          (smoothFine[fry1 + fk0] * fdx1 + smoothFine[fry1 + fk1] * fdx) * fdy;
+        const scaleF = 252 / (fBg > 150 ? fBg : 150);
+
+        let r = stage1[i] + shift;
+        let g = stage1[i + 1] + shift;
+        let b = stage1[i + 2] + shift;
+        r = r <= 0 ? 0 : r >= 255 ? 255 : r;
+        g = g <= 0 ? 0 : g >= 255 ? 255 : g;
+        b = b <= 0 ? 0 : b >= 255 ? 255 : b;
+        d[i] = r * scaleF;
+        d[i + 1] = g * scaleF;
+        d[i + 2] = b * scaleF;
+        d[i + 3] = 255;
         luma[p] = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2] + 128) >>> 8;
       }
     }
 
     // Stage 4: Adaptive Local-Ink Calibration + Smooth Fractional-Coverage Tone Mapping
-    // Equalizes slight focus/blur variations across left vs right sides of handheld phone scans!
     const ink = estimateInk(luma);
     const exam = filter === 'photocopy';
     const baseBlack = Math.min(exam ? 138 : 110, ink * (0.60 + 0.44 * s) + (exam ? 24 : 5) * s);
-    const white = 236 - (exam ? 22 : 14) * s;
+    const white = 251 - (exam ? 23 : 11) * s;
 
-    // Coarse local darkest-stroke grid (~36px cells) detects slightly softer text regions
     const inkStep = Math.max(16, Math.round(Math.max(w, h) / 52));
     const iw = Math.max(2, Math.ceil(w / inkStep));
     const ih = Math.max(2, Math.ceil(h / inkStep));
     const inkGrid = new Float32Array(iw * ih);
     for (let iy = 0; iy < ih; iy++) {
       const y0 = iy * inkStep, y1 = Math.min(h, y0 + inkStep);
+      const iRow = iy * iw;
       for (let ix = 0; ix < iw; ix++) {
         const x0 = ix * inkStep, x1 = Math.min(w, x0 + inkStep);
         let mn = 255;
         for (let y = y0; y < y1; y += 2) {
           const row = y * w;
           for (let x = x0; x < x1; x += 2) {
-            if (luma[row + x] < mn) mn = luma[row + x];
+            const lv = luma[row + x];
+            if (lv < mn) mn = lv;
           }
         }
-        inkGrid[iy * iw + ix] = mn;
+        inkGrid[iRow + ix] = mn;
       }
     }
     const localDarkest = boxBlurFloat(morph1D(inkGrid, iw, ih, 1, false), iw, ih, 1);
     const curveAmt = exam ? 0.68 : 0.16 + 0.18 * s;
     const gammaExp = 1 + (exam ? 0.46 : 0.24) * s;
+    const tone = new Uint8ClampedArray(1025);
+    for (let i = 0; i < 1025; i++) {
+      const t = i * (1 / 1024);
+      const coverage = t + curveAmt * (t * t * (3 - 2 * t) - t);
+      tone[i] = 255 * Math.pow(coverage, gammaExp);
+    }
+
+    const iX = buildAxisLookup(w, iw, true);
+    const iY = buildAxisLookup(h, ih, true);
+    const ix0 = iX.i0, ix1 = iX.i1, ixf = iX.frac;
+    const iy0 = iY.i0, iy1 = iY.i1, iyf = iY.frac;
+    const maxLiftCap = exam ? 142 : 118;
+    const liftWeight = exam ? 0.75 : 0.32;
+    const isMagic = filter === 'magic';
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
-      const vNorm = (y + 0.5) / h;
+      const ry0 = iy0[y] * iw;
+      const ry1 = iy1[y] * iw;
+      const dy = iyf[y];
+      const dy1 = 1 - dy;
       for (let x = 0; x < w; x++) {
         const p = row + x, i = p * 4, v = luma[p];
-        const uNorm = (x + 0.5) / w;
-        const regMin = sampleBilinearGrid(localDarkest, iw, ih, uNorm, vNorm);
-        // If this text block has slightly softer stroke cores (e.g. regMin ~ 75..135), lift black point gently
-        const localBlack =
-          regMin <= 145
-            ? Math.max(baseBlack, Math.min(exam ? 142 : 124, regMin * 0.85 + 18))
-            : baseBlack;
+        const x0 = ix0[x], x1 = ix1[x], dx = ixf[x], dx1 = 1 - dx;
+        const regMin =
+          (localDarkest[ry0 + x0] * dx1 + localDarkest[ry0 + x1] * dx) * dy1 +
+          (localDarkest[ry1 + x0] * dx1 + localDarkest[ry1 + x1] * dx) * dy;
+        let confidence = (160 - regMin) * 0.025;
+        if (confidence < 0) confidence = 0;
+        else if (confidence > 1) confidence = 1;
+        let targetB = regMin * 0.85 + 18;
+        if (targetB > maxLiftCap) targetB = maxLiftCap;
+        const darkLift = targetB > baseBlack ? targetB - baseBlack : 0;
+        const localBlack = baseBlack + darkLift * confidence * liftWeight;
 
-        const t = Math.max(0, Math.min(1, (v - localBlack) / Math.max(40, white - localBlack)));
-        const coverage = t + curveAmt * (t * t * (3 - 2 * t) - t);
-        const value = Math.round(255 * Math.pow(coverage, gammaExp));
+        const span = white - localBlack;
+        let t = (v - localBlack) / (span > 40 ? span : 40);
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const value = tone[(t * 1024 + 0.5) | 0];
 
-        const maxC = Math.max(d[i], d[i + 1], d[i + 2]);
-        const minC = Math.min(d[i], d[i + 1], d[i + 2]);
-        const chroma = maxC - minC;
-        const sat = maxC > 10 ? chroma / maxC : 0;
-        const color =
-          filter === 'magic' && sat > 0.18
-            ? Math.min(1, Math.max(0, (chroma - 28) / 38))
-            : 0;
-        for (let c = 0; c < 3; c++) {
-          d[i + c] = value + color * (d[i + c] - v + (v - value) * 0.55);
+        if (!isMagic) {
+          d[i] = value;
+          d[i + 1] = value;
+          d[i + 2] = value;
+        } else {
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+          const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+          const chroma = maxC - minC;
+          if (chroma > 28 && maxC > 10 && chroma > maxC * 0.18) {
+            let color = (chroma - 28) * (1 / 38);
+            if (color > 1) color = 1;
+            const liftDiff = (v - value) * 0.55 - v;
+            d[i] = value + color * (r + liftDiff);
+            d[i + 1] = value + color * (g + liftDiff);
+            d[i + 2] = value + color * (b + liftDiff);
+          } else {
+            d[i] = value;
+            d[i + 1] = value;
+            d[i + 2] = value;
+          }
         }
       }
     }
   } else if (filter === 'gray') {
+    const { rawData, bgR, bgG, bgB, gw, gh } = cache;
+    const bgX = buildAxisLookup(w, gw, false);
+    const bgY = buildAxisLookup(h, gh, false);
+    const bx0 = bgX.i0, bx1 = bgX.i1, bxf = bgX.frac;
+    const by0 = bgY.i0, by1 = bgY.i1, byf = bgY.frac;
     const normLum = new Float32Array(count);
     for (let y = 0; y < h; y++) {
       const row = y * w;
-      const vNorm = y * invH;
+      const ry0 = by0[y] * gw, ry1 = by1[y] * gw;
+      const dy = byf[y], dy1 = 1 - dy;
       for (let x = 0; x < w; x++) {
         const p = row + x;
         const idx = p * 4;
-        const uNorm = x * invW;
-        const r = clamp255((d[idx] / sampleBilinearGrid(bgR, gw, gh, uNorm, vNorm)) * 254);
-        const g = clamp255((d[idx + 1] / sampleBilinearGrid(bgG, gw, gh, uNorm, vNorm)) * 254);
-        const b = clamp255((d[idx + 2] / sampleBilinearGrid(bgB, gw, gh, uNorm, vNorm)) * 254);
+        const x0 = bx0[x], x1 = bx1[x], dx = bxf[x], dx1 = 1 - dx;
+        const k00 = ry0 + x0, k01 = ry0 + x1, k10 = ry1 + x0, k11 = ry1 + x1;
+        const w00 = dx1 * dy1, w01 = dx * dy1, w10 = dx1 * dy, w11 = dx * dy;
+        const r = clamp255((rawData[idx] / (bgR[k00] * w00 + bgR[k01] * w01 + bgR[k10] * w10 + bgR[k11] * w11)) * 254);
+        const g = clamp255((rawData[idx + 1] / (bgG[k00] * w00 + bgG[k01] * w01 + bgG[k10] * w10 + bgG[k11] * w11)) * 254);
+        const b = clamp255((rawData[idx + 2] / (bgB[k00] * w00 + bgB[k01] * w01 + bgB[k10] * w10 + bgB[k11] * w11)) * 254);
         normLum[p] = r * 0.299 + g * 0.587 + b * 0.114;
       }
     }
@@ -2028,19 +2346,32 @@ export function applyScanFilter(
     const invSpan = 1 / Math.max(40, whitePt - blackPt);
     const gamma = 1.18 + s * 0.65;
     const usmAmt = 0.8 + s * 0.75;
+    const grayLut = new Uint8ClampedArray(1025);
+    for (let i = 0; i < 1025; i++) {
+      const t = i * (1 / 1024);
+      grayLut[i] = t >= 0.985 ? 255 : Math.pow(t, gamma) * 255;
+    }
 
     for (let p = 0; p < count; p++) {
       const idx = p * 4;
       const v = clamp255(normLum[p] + (normLum[p] - fineBlur[p]) * usmAmt);
-      const t = Math.max(0, Math.min(1, (v - blackPt) * invSpan));
-      const c = t >= 0.985 ? 255 : clamp255(Math.pow(t, gamma) * 255);
+      let t = (v - blackPt) * invSpan;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const c = grayLut[(t * 1024 + 0.5) | 0];
       d[idx] = c;
       d[idx + 1] = c;
       d[idx + 2] = c;
+      d[idx + 3] = 255;
     }
   } else if (filter === 'lighten') {
-    // Gentle shadow removal + clarity sharpening while preserving natural color photos/charts
+    const { rawData, bgR, bgG, bgB, gw, gh } = cache;
+    const bgX = buildAxisLookup(w, gw, false);
+    const bgY = buildAxisLookup(h, gh, false);
+    const bx0 = bgX.i0, bx1 = bgX.i1, bxf = bgX.frac;
+    const by0 = bgY.i0, by1 = bgY.i1, byf = bgY.frac;
     const blend = 0.55 + s * 0.35;
+    const invBlend = 1 - blend;
     const normLum = new Float32Array(count);
     const outR = new Float32Array(count);
     const outG = new Float32Array(count);
@@ -2048,18 +2379,25 @@ export function applyScanFilter(
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
-      const vNorm = y * invH;
+      const ry0 = by0[y] * gw, ry1 = by1[y] * gw;
+      const dy = byf[y], dy1 = 1 - dy;
       for (let x = 0; x < w; x++) {
         const p = row + x;
         const idx = p * 4;
-        const uNorm = x * invW;
-        const nr = clamp255((d[idx] / sampleBilinearGrid(bgR, gw, gh, uNorm, vNorm)) * 255);
-        const ng = clamp255((d[idx + 1] / sampleBilinearGrid(bgG, gw, gh, uNorm, vNorm)) * 255);
-        const nb = clamp255((d[idx + 2] / sampleBilinearGrid(bgB, gw, gh, uNorm, vNorm)) * 255);
-        outR[p] = d[idx] * (1 - blend) + nr * blend;
-        outG[p] = d[idx + 1] * (1 - blend) + ng * blend;
-        outB[p] = d[idx + 2] * (1 - blend) + nb * blend;
-        normLum[p] = outR[p] * 0.299 + outG[p] * 0.587 + outB[p] * 0.114;
+        const x0 = bx0[x], x1 = bx1[x], dx = bxf[x], dx1 = 1 - dx;
+        const k00 = ry0 + x0, k01 = ry0 + x1, k10 = ry1 + x0, k11 = ry1 + x1;
+        const w00 = dx1 * dy1, w01 = dx * dy1, w10 = dx1 * dy, w11 = dx * dy;
+        const sr = rawData[idx], sg = rawData[idx + 1], sb = rawData[idx + 2];
+        const nr = clamp255((sr / (bgR[k00] * w00 + bgR[k01] * w01 + bgR[k10] * w10 + bgR[k11] * w11)) * 255);
+        const ng = clamp255((sg / (bgG[k00] * w00 + bgG[k01] * w01 + bgG[k10] * w10 + bgG[k11] * w11)) * 255);
+        const nb = clamp255((sb / (bgB[k00] * w00 + bgB[k01] * w01 + bgB[k10] * w10 + bgB[k11] * w11)) * 255);
+        const r = sr * invBlend + nr * blend;
+        const g = sg * invBlend + ng * blend;
+        const b = sb * invBlend + nb * blend;
+        outR[p] = r;
+        outG[p] = g;
+        outB[p] = b;
+        normLum[p] = r * 0.299 + g * 0.587 + b * 0.114;
       }
     }
     const fineBlur = gaussian3x3(normLum, w, h);
@@ -2067,13 +2405,19 @@ export function applyScanFilter(
     for (let p = 0; p < count; p++) {
       const idx = p * 4;
       const delta = (normLum[p] - fineBlur[p]) * usmAmt;
-      d[idx] = clamp255(outR[p] + delta);
-      d[idx + 1] = clamp255(outG[p] + delta);
-      d[idx + 2] = clamp255(outB[p] + delta);
+      d[idx] = outR[p] + delta;
+      d[idx + 1] = outG[p] + delta;
+      d[idx + 2] = outB[p] + delta;
+      d[idx + 3] = 255;
     }
   }
 
   outCtx.putImageData(imgData, 0, 0);
+  if (tableAxes) {
+    const aligned = straightenTable(out, tableAxes, SCAN_MAX_SIDE, SCAN_MAX_PIXELS);
+    out.width = out.height = 0;
+    return aligned;
+  }
   return out;
 }
 
@@ -2081,7 +2425,7 @@ export function rotateCanvas90(source: HTMLCanvasElement, clockwise = true): HTM
   const out = document.createElement('canvas');
   out.width = source.height;
   out.height = source.width;
-  const ctx = out.getContext('2d', { willReadFrequently: true });
+  const ctx = out.getContext('2d');
   if (!ctx) return out;
   ctx.translate(out.width / 2, out.height / 2);
   ctx.rotate(clockwise ? Math.PI / 2 : -Math.PI / 2);

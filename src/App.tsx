@@ -81,7 +81,7 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Global ⌘K / Ctrl+K shortcut for Command Palette
+  // Global ⌘K / Ctrl+K shortcut for Command Palette + prevent stray file drops from navigating window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -89,8 +89,19 @@ export default function App() {
         setPaletteOpen((prev) => !prev);
       }
     };
+    const preventStrayDrop = (e: DragEvent) => {
+      if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('dragover', preventStrayDrop);
+    window.addEventListener('drop', preventStrayDrop);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('dragover', preventStrayDrop);
+      window.removeEventListener('drop', preventStrayDrop);
+    };
   }, []);
 
   // Electron desktop integrations: Open-With / drag onto icon + Download Complete toast
@@ -228,7 +239,9 @@ export default function App() {
 
   const visibleTools = useMemo(() => {
     if (category === 'all') return orderedTools;
-    return orderedTools.filter((tool) => tool.category === category);
+    return orderedTools.filter(
+      (tool) => tool.category === category || tool.secondaryCategories?.includes(category)
+    );
   }, [category, orderedTools]);
 
   const visibleToolIds = useMemo(() => visibleTools.map((tool) => tool.id), [visibleTools]);
@@ -236,10 +249,18 @@ export default function App() {
   const counts = useMemo(
     () => ({
       all: TOOLS_REGISTRY.length,
-      image: TOOLS_REGISTRY.filter((x) => x.category === 'image').length,
-      video: TOOLS_REGISTRY.filter((x) => x.category === 'video').length,
-      pdf: TOOLS_REGISTRY.filter((x) => x.category === 'pdf').length,
-      dev: TOOLS_REGISTRY.filter((x) => x.category === 'dev').length,
+      image: TOOLS_REGISTRY.filter(
+        (x) => x.category === 'image' || x.secondaryCategories?.includes('image')
+      ).length,
+      video: TOOLS_REGISTRY.filter(
+        (x) => x.category === 'video' || x.secondaryCategories?.includes('video')
+      ).length,
+      pdf: TOOLS_REGISTRY.filter(
+        (x) => x.category === 'pdf' || x.secondaryCategories?.includes('pdf')
+      ).length,
+      dev: TOOLS_REGISTRY.filter(
+        (x) => x.category === 'dev' || x.secondaryCategories?.includes('dev')
+      ).length,
     }),
     []
   );

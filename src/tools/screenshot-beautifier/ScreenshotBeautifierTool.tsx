@@ -139,8 +139,12 @@ export default function ScreenshotBeautifierTool({
         }
       }
 
-      canvas.width = Math.max(1, canvasW);
-      canvas.height = Math.max(1, canvasH);
+      const rw = Math.max(1, canvasW);
+      const rh = Math.max(1, canvasH);
+      if (canvas.width !== rw || canvas.height !== rh) {
+        canvas.width = rw;
+        canvas.height = rh;
+      }
 
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
@@ -278,10 +282,16 @@ export default function ScreenshotBeautifierTool({
     [aspect, bgId, frameStyle, imageEl, insetFrame, padding, radius, shadow, windowTitle]
   );
 
-  // Live preview render
+  // Live preview render (capped at <= 1000px & rAF-coalesced for 60 FPS slider response; export stays full/2x!)
   useEffect(() => {
     if (!previewCanvasRef.current || !imageEl) return;
-    renderToCanvas(previewCanvasRef.current, 1);
+    const rafId = requestAnimationFrame(() => {
+      const c = previewCanvasRef.current;
+      if (!c || !imageEl) return;
+      const previewScale = Math.min(1, 1000 / Math.max(1, imageEl.naturalWidth, imageEl.naturalHeight));
+      renderToCanvas(c, previewScale);
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [imageEl, renderToCanvas]);
 
   const exportHighResBlob = async (): Promise<Blob | null> => {

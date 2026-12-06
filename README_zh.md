@@ -43,12 +43,14 @@
 
 ---
 
-## 内置 21 大本地全能神器
+## 内置 24 大本地全能神器
 
 | 分组 | 工具名称 | 本地底层引擎 | 核心能力 |
 | :--- | :--- | :--- | :--- |
 | **图片处理** | **专业图片压缩** | `upng-js` + `browser-image-compression` + Canvas | PNG 真实调色板量化、WebP/JPEG 转换、尺寸缩放、左右分屏画质对比滑块、批量打包 ZIP |
+| **全能互转** | **全能格式转换（图片/音频/电子书）** | 纯手写 BMP/GIF89a/ICO + 纯手写 EPUB 3 / MOBI 6 + Canvas + 原生/`FFmpeg.wasm` | 三合一批量格式互转工作台：7 种图片输出（`JPG/PNG/WebP/BMP/ICO/GIF/AVIF`）+ 7 种音频输出（`MP3/WAV/FLAC/M4A/OGG/OPUS/AAC`）+ 电子书互转（`TXT/EPUB/MOBI/AZW3/HTML/MD`，自动识别 GBK/UTF-8 编码零乱码与智能分章目录） |
 | **图片处理** | **本地 AI 批量抠图** | `@imgly/background-removal` (ONNX) | 支持多图批量排队抠图 + 一键预缓存离线模型、棋盘格预览、纯色/渐变背景替换、ZIP 打包与一键转入下游工具 |
+| **图片处理** | **图片智能去水印** | Web Worker 多尺度 PatchMatch + Criminisi 结构优先 + 泊松光影无缝融合 + 逆向透明扣字 | 自动识别豆包/小红书/抖音等半透明及彩色字迹保底图、一键清除满屏斜纹水印，支持局部还原笔、换纹理重试、1–3× 放大抓手拖拽、毫秒级撤销重做与分屏对比 |
 | **图片处理** | **证件照制作 & 排版打印** | 本地 AI 抠图 + Canvas + 二分法控体积 | 一寸/小一寸/二寸/护照/考公/签证全规格，红蓝渐变白灰换底，精准限制 `≤50/100/200KB`，一键生成 6 寸 300DPI 冲印排版照 |
 | **图片处理** | **图片万能处理 & 拼长图** | HTML5 Canvas 2D + JSZip | 四合一工作室：批量格式互转缩放（ZIP）、社交比例裁剪旋转翻转、多图拼长图与九宫格切图（ZIP）、身份证防盗斜纹水印 |
 | **图片处理** | **照片隐私 EXIF/GPS 抹除** | `exifr` + 纯二进制剥离引擎 | 检测隐藏的 GPS 定位坐标与相机参数，JPEG/PNG 100% 无损二进制剥离并二次校验 0 残留 |
@@ -66,6 +68,7 @@
 | **PDF 处理** | **PDF 体积压缩** | `pdf-lib` + `pdfjs-dist` | 轻度（150 DPI）/ 均衡（120 DPI）/ 极限（96 DPI）重编码压缩，智能对比自动保留更小体积 |
 | **PDF 处理** | **PDF 防盗水印 & 转图片** | `pdf-lib` + `pdfjs-dist` + Canvas | 基于高分辨率透明 Canvas 图层合成，完美支持任意中文/日韩文/Emoji 斜纹水印，并支持逐页导出高清 PNG/JPG |
 | **PDF 处理** | **PDF 电子签名与加密** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | 手写/打字/透明 PNG 公章自由拖拽盖章，支持 RC4 128-bit 密码加密与打印/复制权限控制 |
+| **文档提取** | **万能文件提取转 Markdown** | 纯手写 OOXML (`DOCX/XLSX/PPTX`) + `pdfjs-dist` + `PaddleOCR v4` + 电子书引擎 | 上传 PDF（支持扫描件本地 OCR 兜底）/ DOCX / XLSX / PPTX / EPUB / MOBI / HTML / CSV / JSON / TXT / 图片，纯本地提取结构化文本并导出或一键合并为标准 `.md`（支持 YAML Frontmatter 与实时排版预览） |
 | **OCR & 开发** | **本地截图 OCR 识字** | `PaddleOCR v4`（ONNX 神经网络）+ `pdfjs-dist` | 内置 DBNet 文本检测 + SVTR 识别与框选区域识字，无惧游戏界面/深色背景/复杂插画，中英高精度离线提取 |
 | **OCR & 开发** | **全平台图标 & SVG 压缩** | 二进制 ICO 编码 + `svgo/browser` | 一键打包 Windows 多尺寸 `.ico` + macOS + PWA + Android 5 套图标，内置浏览器端 SVGO 压缩 |
 

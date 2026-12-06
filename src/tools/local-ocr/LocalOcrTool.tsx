@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Crop,
   Download,
   FileText,
+  Loader2,
   RefreshCw,
   ScanText,
   Sparkles,
@@ -17,7 +18,94 @@ import { runPaddleOcrOnCanvas, type OcrBoxLine } from '../../lib/ocr';
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles } from '../../hooks/useInitialFiles';
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+};
+
+function ensureImageTypedBlob(file: File): Blob {
+  if (file.type && file.type.startsWith('image/')) return file;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  const guessed = IMAGE_MIME_BY_EXT[ext];
+  return guessed ? file.slice(0, file.size, guessed) : file;
+}
+
+async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+  const typedBlob = ensureImageTypedBlob(file);
+  const maxSide =
+    typeof window !== 'undefined' && window.innerWidth <= 768 ? 2200 : 3600;
+
+  const paintToCanvas = (source: CanvasImageSource, w: number, h: number) => {
+    const scale = Math.max(w, h) > maxSide ? maxSide / Math.max(w, h) : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await Promise.race([
+        createImageBitmap(typedBlob),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Image decode timeout')), 10000)
+        ),
+      ]);
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return paintToCanvas(bitmap, bitmap.width, bitmap.height);
+      }
+    } catch {
+      // Fallback to HTMLImageElement below (handles Android WebView edge formats)
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  return new Promise<HTMLCanvasElement>((resolve, reject) => {
+    const url = URL.createObjectURL(typedBlob);
+    const img = new Image();
+    const timer = setTimeout(() => {
+      URL.revokeObjectURL(url);
+      reject(new Error('图片解码超时，请换一张 JPG/PNG/WebP 图片重试'));
+    }, 12000);
+    img.onload = () => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) {
+        reject(new Error('无法读取该图片尺寸，请检查图片是否损坏'));
+        return;
+      }
+      try {
+        resolve(paintToCanvas(img, w, h));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      reject(new Error('当前浏览器/系统不支持解码该图片格式，建议先转换为 PNG/JPG 后识别'));
+    };
+    img.src = url;
+  });
+}
 
 type OcrEngineMode = 'ppocr-v4' | 'tesseract-jpn';
 
@@ -40,6 +128,7 @@ export default function LocalOcrTool({
   const [cropMode, setCropMode] = useState<boolean>(false);
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
 
+  const [imageLoading, setImageLoading] = useState(false);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusLabel, setStatusLabel] = useState('');
@@ -51,8 +140,20 @@ export default function LocalOcrTool({
 
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const resultPanelRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
   const isDraggingCropRef = useRef(false);
   const cropStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const releaseBaseCanvas = useCallback(() => {
+    if (baseCanvasRef.current) {
+      baseCanvasRef.current.width = 0;
+      baseCanvasRef.current.height = 0;
+      baseCanvasRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => releaseBaseCanvas(), [releaseBaseCanvas]);
 
   const paintPreview = useCallback(
     (lines: OcrBoxLine[], activeCrop: CropRect | null) => {
@@ -120,12 +221,15 @@ export default function LocalOcrTool({
     async (incoming: File[]) => {
       const f = incoming[0];
       if (!f) return;
+      const seq = ++loadSeqRef.current;
+      releaseBaseCanvas();
       setError(null);
       setExtractedText('');
       setDetectedLines([]);
       setCropRect(null);
       setCropMode(false);
       setProgress(0);
+      setImageLoading(true);
 
       const pdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
       setFile(f);
@@ -136,25 +240,32 @@ export default function LocalOcrTool({
         if (pdf) {
           const bytes = new Uint8Array(await f.arrayBuffer());
           const doc = await openPdfForRender(bytes);
-          const rendered = await renderPdfPageToCanvas(doc, 1, 2);
-          await doc.destroy();
-          canvas = rendered.canvas;
+          try {
+            const rendered = await renderPdfPageToCanvas(doc, 1, 1.8, 2200);
+            canvas = rendered.canvas;
+          } finally {
+            await doc.destroy();
+          }
         } else {
-          const bitmap = await createImageBitmap(f);
-          canvas = document.createElement('canvas');
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-          const ctx = canvas.getContext('2d')!;
-          ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
+          canvas = await decodeImageFileToCanvas(f);
+        }
+        if (seq !== loadSeqRef.current) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return;
         }
         baseCanvasRef.current = canvas;
         requestAnimationFrame(() => paintPreview([], null));
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setImageLoading(false);
+        }
       }
     },
-    [paintPreview]
+    [paintPreview, releaseBaseCanvas]
   );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
@@ -238,19 +349,33 @@ export default function LocalOcrTool({
   };
 
   const runOcr = async () => {
-    if (!file || !baseCanvasRef.current) return;
+    if (!file || running || imageLoading) return;
+    if (!baseCanvasRef.current) {
+      setError(
+        locale === 'zh'
+          ? '图片尚未解析完成或格式不受支持，请点击右上角重置并重新上传 JPG/PNG/WebP 图片。'
+          : 'Image could not be decoded. Please reset and upload a JPG/PNG/WebP image.'
+      );
+      return;
+    }
+
     setRunning(true);
     setError(null);
     setDetectedLines([]);
     setProgress(4);
+    setStatusLabel(
+      locale === 'zh' ? '正在启动本地离线识别引擎...' : 'Starting local OCR engine...'
+    );
+    // Guarantee the browser paints the active spinner & progress bar before ONNX/WASM runs (prevents perceived freeze on Android)
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
 
     try {
       if (engineMode === 'ppocr-v4') {
-        const stageText = (stage: string) => {
+        const stageText = (stage: string, detail?: string) => {
           if (stage === 'downloading') {
             return locale === 'zh'
-              ? '首次加载 PaddleOCR v4 神经网络模型（~15 MB，缓存后断网可用）...'
-              : 'Loading PaddleOCR v4 neural models (~15 MB, cached once for offline use)...';
+              ? '加载本地 PaddleOCR v4 模型（首次需数秒，离线可用）...'
+              : 'Loading PaddleOCR v4 models (~15 MB, cached for offline use)...';
           }
           if (stage === 'initializing') {
             return locale === 'zh' ? '正在初始化本地 ONNX 推理引擎...' : 'Initializing ONNX Runtime...';
@@ -258,44 +383,77 @@ export default function LocalOcrTool({
           if (stage === 'detecting') {
             return locale === 'zh' ? '正在检测图片中的文字区域 (DBNet)...' : 'Detecting text regions (DBNet)...';
           }
-          return locale === 'zh' ? '正在高精度识别中英文文字 (SVTR)...' : 'Recognizing text lines (SVTR)...';
+          return locale === 'zh'
+            ? `正在高精度识别中英文文字${detail ? ` (${detail} 行)` : ' (SVTR)'}...`
+            : `Recognizing text lines${detail ? ` (${detail})` : ' (SVTR)'}...`;
         };
 
         if (isPdf) {
           const bytes = new Uint8Array(await file.arrayBuffer());
           const doc = await openPdfForRender(bytes);
-          const maxPages = Math.min(doc.numPages, 15);
-          const allTextChunks: string[] = [];
-          let page1Lines: OcrBoxLine[] = [];
+          try {
+            const maxPages = Math.min(doc.numPages, 15);
+            const allTextChunks: string[] = [];
+            let page1Lines: OcrBoxLine[] = [];
 
-          for (let p = 1; p <= maxPages; p++) {
-            const { canvas } = await renderPdfPageToCanvas(doc, p, 2);
-            const res = await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st) => {
-              const overall = Math.round(((p - 1 + pct / 100) / maxPages) * 100);
-              setProgress(Math.max(5, Math.min(99, overall)));
-              setStatusLabel(`${stageText(st)} (${p}/${maxPages})`);
-            });
-            if (p === 1) page1Lines = res.lines;
-            if (res.text) {
-              allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
+            for (let p = 1; p <= maxPages; p++) {
+              const { canvas } = await renderPdfPageToCanvas(doc, p, 1.8, 1800);
+              try {
+                const res = await runPaddleOcrOnCanvas(
+                  canvas,
+                  minConfidence / 100,
+                  (pct, st, detail) => {
+                    const overall = Math.round(((p - 1 + pct / 100) / maxPages) * 100);
+                    setProgress(Math.max(5, Math.min(99, overall)));
+                    setStatusLabel(`${stageText(st, detail)} · 第 ${p}/${maxPages} 页`);
+                  }
+                );
+                if (p === 1) page1Lines = res.lines;
+                if (res.text) {
+                  allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
+                }
+              } finally {
+                canvas.width = 0;
+                canvas.height = 0;
+              }
             }
+            setDetectedLines(page1Lines);
+            setExtractedText(allTextChunks.join('\n\n'));
+          } finally {
+            await doc.destroy();
           }
-          await doc.destroy();
-          setDetectedLines(page1Lines);
-          setExtractedText(allTextChunks.join('\n\n'));
         } else {
           const { canvas, offsetX, offsetY } = getActiveImageCanvas();
-          const res = await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st) => {
-            setProgress(pct);
-            setStatusLabel(stageText(st));
-          });
-          // Shift detected boxes back into full-image coordinates when cropped
-          const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
-            ...line,
-            box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
-          }));
-          setDetectedLines(shiftedLines);
-          setExtractedText(res.text);
+          const isTempCrop = canvas !== baseCanvasRef.current;
+          try {
+            const res = await runPaddleOcrOnCanvas(
+              canvas,
+              minConfidence / 100,
+              (pct, st, detail) => {
+                setProgress(pct);
+                setStatusLabel(stageText(st, detail));
+              }
+            );
+            // Shift detected boxes back into full-image coordinates when cropped
+            const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
+              ...line,
+              box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
+            }));
+            setDetectedLines(shiftedLines);
+            setExtractedText(res.text);
+            if (!res.text) {
+              setError(
+                locale === 'zh'
+                  ? '未检测到清晰文字，可尝试调低“过滤杂讯置信度阈值”或先框选文字区域重试。'
+                  : 'No readable text detected. Try lowering the confidence threshold or selecting the text region.'
+              );
+            }
+          } finally {
+            if (isTempCrop) {
+              canvas.width = 0;
+              canvas.height = 0;
+            }
+          }
         }
         setProgress(100);
       } else {
@@ -311,14 +469,25 @@ export default function LocalOcrTool({
             }
           },
         });
+        const { canvas } = getActiveImageCanvas();
+        const isTempCrop = canvas !== baseCanvasRef.current;
         try {
-          const { canvas } = getActiveImageCanvas();
           const { data } = await worker.recognize(canvas);
           setExtractedText((data.text || '').trim());
           setProgress(100);
         } finally {
+          if (isTempCrop) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
           await worker.terminate();
         }
+      }
+
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setTimeout(() => {
+          resultPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -356,9 +525,19 @@ export default function LocalOcrTool({
     );
   };
 
+  const txtBlob = useMemo(
+    () =>
+      extractedText
+        ? new Blob([extractedText], { type: 'text/plain;charset=utf-8' })
+        : null,
+    [extractedText]
+  );
+
   const handleReset = () => {
-    baseCanvasRef.current = null;
+    loadSeqRef.current++;
+    releaseBaseCanvas();
     setFile(null);
+    setImageLoading(false);
     setDetectedLines([]);
     setExtractedText('');
     setCropRect(null);
@@ -371,7 +550,7 @@ export default function LocalOcrTool({
     return (
       <div className="mx-auto max-w-3xl">
         <FileDropArea
-          accept="image/png,image/jpeg,image/webp,application/pdf,.pdf"
+          accept="image/*,application/pdf,.pdf,.avif,.webp,.bmp"
           onFiles={(f) => void loadFiles(f)}
           title={
             locale === 'zh'
@@ -456,7 +635,13 @@ export default function LocalOcrTool({
             </p>
           )}
 
-          <div className="flex min-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.07] bg-well-light p-2 dark:border-white/[0.07] dark:bg-well-dark">
+          <div className="relative flex min-h-[260px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.07] bg-well-light p-2 dark:border-white/[0.07] dark:bg-well-dark">
+            {imageLoading && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-well-light/85 text-xs font-medium text-slate-600 dark:bg-well-dark/85 dark:text-slate-300">
+                <Loader2 className="h-5 w-5 animate-spin text-blue-500" />
+                <span>{locale === 'zh' ? '正在解析图片...' : 'Decoding image...'}</span>
+              </div>
+            )}
             <canvas
               ref={previewCanvasRef}
               onPointerDown={handlePointerDown}
@@ -529,19 +714,31 @@ export default function LocalOcrTool({
 
           <button
             type="button"
-            disabled={running}
+            disabled={running || imageLoading}
             onClick={() => void runOcr()}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-opacity hover:bg-blue-700 disabled:opacity-65"
           >
-            <ScanText className="h-4 w-4" />
+            {running || imageLoading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ScanText className="h-4 w-4" />
+            )}
             <span>
-              {cropRect
+              {imageLoading
                 ? locale === 'zh'
-                  ? '识别框选区域文字'
-                  : 'Extract Selected Area'
-                : locale === 'zh'
-                  ? '开始本地高精度识字'
-                  : 'Extract Text Locally'}
+                  ? '正在解析图片...'
+                  : 'Decoding image...'
+                : running
+                  ? locale === 'zh'
+                    ? `本地识字中 ${progress}%...`
+                    : `Extracting ${progress}%...`
+                  : cropRect
+                    ? locale === 'zh'
+                      ? '识别框选区域文字'
+                      : 'Extract Selected Area'
+                    : locale === 'zh'
+                      ? '开始本地高精度识字'
+                      : 'Extract Text Locally'}
             </span>
           </button>
 
@@ -560,7 +757,7 @@ export default function LocalOcrTool({
       </div>
 
       {/* Right Extracted Text & Confidence Lines */}
-      <div className="space-y-4 lg:col-span-6">
+      <div ref={resultPanelRef} className="space-y-4 lg:col-span-6">
         <div className="zd-panel flex h-full flex-col p-4 sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -575,7 +772,7 @@ export default function LocalOcrTool({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={!extractedText}
@@ -603,6 +800,14 @@ export default function LocalOcrTool({
                 <Download className="h-3.5 w-3.5" />
                 <span>.TXT</span>
               </button>
+              {txtBlob && file && (
+                <MobileSaveToVaultButton
+                  sourceToolId="local-ocr"
+                  blob={txtBlob}
+                  filename={`${getBaseName(file.name)}-ocr.txt`}
+                  compact
+                />
+              )}
             </div>
           </div>
 
@@ -650,7 +855,7 @@ export default function LocalOcrTool({
               <Sparkles className="mb-2.5 h-7 w-7 text-slate-400" />
               <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 {locale === 'zh'
-                  ? '点击左侧「开始本地高精度识字」，自动框出文字区域并精准提取'
+                  ? '点击「开始本地高精度识字」，自动框出文字区域并精准提取'
                   : 'Click "Extract Text Locally" to detect bounding boxes and extract text'}
               </p>
             </div>

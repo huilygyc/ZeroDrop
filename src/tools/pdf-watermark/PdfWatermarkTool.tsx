@@ -126,8 +126,10 @@ export default function PdfWatermarkTool({
     const out = previewCanvasRef.current;
     if (!base || !out) return;
 
-    out.width = base.width;
-    out.height = base.height;
+    if (out.width !== base.width || out.height !== base.height) {
+      out.width = base.width;
+      out.height = base.height;
+    }
     const ctx = out.getContext('2d');
     if (!ctx) return;
 
@@ -146,6 +148,9 @@ export default function PdfWatermarkTool({
     drawDiagonalWatermarkOnContext(ctx, out.width, out.height, config, 1.35);
   }, [angle, color, fontSize, opacity, spacing, wmText]);
 
+  const paintCompositePreviewRef = useRef(paintCompositePreview);
+  paintCompositePreviewRef.current = paintCompositePreview;
+
   useEffect(() => {
     if (!rawBytes || activeTab !== 'watermark') return;
     let cancelled = false;
@@ -157,7 +162,7 @@ export default function PdfWatermarkTool({
         await doc.destroy();
         if (cancelled) return;
         basePageCanvasRef.current = canvas;
-        paintCompositePreview();
+        paintCompositePreviewRef.current();
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
@@ -169,13 +174,15 @@ export default function PdfWatermarkTool({
     return () => {
       cancelled = true;
     };
-  }, [rawBytes, previewPageNum, activeTab, paintCompositePreview]);
+  }, [rawBytes, previewPageNum, activeTab]);
 
-  // Real-time instant watermark overlay redraw when sliders/text change
+  // Real-time instant watermark overlay redraw when sliders/text change (rAF-coalesced)
   useEffect(() => {
-    if (activeTab === 'watermark') {
+    if (activeTab !== 'watermark') return;
+    const rafId = requestAnimationFrame(() => {
       paintCompositePreview();
-    }
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [activeTab, paintCompositePreview]);
 
   const handleApplyWatermark = async () => {

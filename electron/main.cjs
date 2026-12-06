@@ -1,5 +1,5 @@
-const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
-const { spawn, execFileSync } = require('node:child_process');
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -8,6 +8,164 @@ const path = require('node:path');
 // Prevent Chromium / Skia GPU 2D-canvas black screen & driver hangs on large image editors
 // (keeps full hardware acceleration for page compositing, video playback, and UI animations)
 app.commandLine.appendSwitch('disable-accelerated-2d-canvas');
+
+function normalizeWinPath(p) {
+  return String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function appendCrashLog(entry) {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'crash.log');
+    const line = `[${new Date().toISOString()}] ${entry}\n`;
+    fs.appendFileSync(logPath, line, 'utf8');
+  } catch {
+    // ignore log failures
+  }
+}
+
+/**
+ * Self-heals Windows shortcuts and Uninstall Registry entries if the user manually moved
+ * the ZeroDrop installation directory to another folder or drive.
+ * Runs asynchronously in the background after window creation (0ms startup impact).
+ */
+function healMovedWindowsInstall() {
+  if (!app.isPackaged || process.platform !== 'win32') return;
+
+  const exePath = process.execPath;
+  const currentDir = path.dirname(exePath);
+  const uninstallerPath = path.join(currentDir, 'Uninstall ZeroDrop.exe');
+  // Only run for NSIS-installed copies (skip single-file Portable temp extraction)
+  if (!fs.existsSync(uninstallerPath)) return;
+
+  // 1. Repair stale Desktop & Start Menu shortcuts (updates BOTH Target and WorkingDirectory!)
+  try {
+    const shortcutCandidates = [
+      path.join(app.getPath('desktop'), 'ZeroDrop.lnk'),
+      path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'ZeroDrop.lnk'),
+    ];
+    for (const lnkPath of shortcutCandidates) {
+      if (!fs.existsSync(lnkPath)) continue;
+      try {
+        const info = shell.readShortcutLink(lnkPath);
+        if (
+          normalizeWinPath(info.target) !== normalizeWinPath(exePath) ||
+          normalizeWinPath(info.cwd) !== normalizeWinPath(currentDir)
+        ) {
+          shell.writeShortcutLink(lnkPath, 'update', {
+            target: exePath,
+            cwd: currentDir,
+            icon: exePath,
+            iconIndex: 0,
+          });
+        }
+      } catch {
+        // ignore individual shortcut read/write failures
+      }
+    }
+  } catch {
+    // ignore shortcut repair errors
+  }
+
+  // 2. Repair Windows Uninstall & InstallLocation Registry keys so Settings/Control Panel/Start Menu uninstall works!
+  const runReg = (args) =>
+    new Promise((resolve) => {
+      execFile('reg.exe', args, { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+        resolve({ ok: !err, stdout: String(stdout || '') });
+      });
+    });
+
+  void (async () => {
+    try {
+      const searchRes = await runReg([
+        'query',
+        'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+        '/s',
+        '/f',
+        'Uninstall ZeroDrop.exe',
+        '/d',
+      ]);
+      if (!searchRes.ok || !searchRes.stdout) return;
+
+      const lines = searchRes.stdout.split(/\r?\n/);
+      let matchedKey = '';
+      let currentUninstallStr = '';
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (line.startsWith('HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\')) {
+          matchedKey = line;
+        } else if (matchedKey && /^UninstallString\s+REG_/i.test(line)) {
+          currentUninstallStr = line.replace(/^UninstallString\s+REG_\S+\s+/i, '').trim();
+          break;
+        }
+      }
+      if (!matchedKey) return;
+
+      const quotedMatch = currentUninstallStr.match(/^"([^"]+)"/);
+      const oldUninstExe = quotedMatch ? quotedMatch[1] : currentUninstallStr.split(/\s+/)[0];
+      if (normalizeWinPath(oldUninstExe) === normalizeWinPath(uninstallerPath)) {
+        return; // Already up to date!
+      }
+
+      const modeFlag = /\/allusers/i.test(currentUninstallStr) ? '/allusers' : '/currentuser';
+      const uninstallRegKey = matchedKey.replace(/^HKEY_CURRENT_USER\\/i, 'HKCU\\');
+      const guidKeyName = uninstallRegKey.split('\\').pop();
+
+      await runReg([
+        'add',
+        uninstallRegKey,
+        '/v',
+        'UninstallString',
+        '/t',
+        'REG_SZ',
+        '/d',
+        `"${uninstallerPath}" ${modeFlag}`,
+        '/f',
+      ]);
+      await runReg([
+        'add',
+        uninstallRegKey,
+        '/v',
+        'QuietUninstallString',
+        '/t',
+        'REG_SZ',
+        '/d',
+        `"${uninstallerPath}" ${modeFlag} /S`,
+        '/f',
+      ]);
+      await runReg([
+        'add',
+        uninstallRegKey,
+        '/v',
+        'DisplayIcon',
+        '/t',
+        'REG_SZ',
+        '/d',
+        `${exePath},0`,
+        '/f',
+      ]);
+
+      if (guidKeyName) {
+        const installRegKey = `HKCU\\Software\\${guidKeyName}`;
+        const checkInstallKey = await runReg(['query', installRegKey, '/v', 'InstallLocation']);
+        if (checkInstallKey.ok) {
+          await runReg([
+            'add',
+            installRegKey,
+            '/v',
+            'InstallLocation',
+            '/t',
+            'REG_SZ',
+            '/d',
+            currentDir,
+            '/f',
+          ]);
+        }
+      }
+    } catch {
+      // ignore registry self-heal failures silently
+    }
+  })();
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -266,11 +424,17 @@ function startLocalServer() {
         const resolved = path.resolve(distDir, `.${pathname}`);
 
         let targetFile = resolved;
-        if (
+        const missingOrDir =
           !resolved.startsWith(distDir) ||
           !fs.existsSync(resolved) ||
-          fs.statSync(resolved).isDirectory()
-        ) {
+          fs.statSync(resolved).isDirectory();
+        if (missingOrDir) {
+          // Never serve index.html as JS/CSS/WASM for missing static assets (return 404 for clear diagnostics)
+          if (pathname.startsWith('/assets/') || /\.[a-z0-9]{2,6}$/i.test(pathname)) {
+            res.writeHead(404);
+            res.end('Not Found');
+            return;
+          }
           targetFile = path.join(distDir, 'index.html');
         }
 
@@ -509,7 +673,10 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      // ZeroDrop strictly loads local bundled UI from 127.0.0.1 and blocks all external navigation;
+      // disabling Chromium's restricted Windows AppContainer sandbox prevents renderer crashes
+      // (STATUS_ACCESS_DENIED) if the user moves the installation folder to a custom-ACL directory.
+      sandbox: false,
       additionalArguments: [
         `--zerodrop-ffmpeg=${hasBundledFFmpeg() ? '1' : '0'}`,
         `--zerodrop-native-ffmpeg=${nativeFFmpegOk ? '1' : '0'}`,
@@ -528,15 +695,61 @@ async function createWindow() {
   mainWindow.once('ready-to-show', revealWindow);
   setTimeout(revealWindow, 3000);
 
-  // Recover gracefully if Chromium renderer ever exits unexpectedly instead of leaving a black window
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
-      setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          void mainWindow.loadURL(targetUrl);
-        }
-      }, 300);
+  let lastKnownUrl = targetUrl;
+  let recentCrashTimes = [];
+  const allowedOrigin = new URL(targetUrl).origin;
+
+  mainWindow.webContents.on('did-navigate', (_event, url) => {
+    if (url.startsWith(allowedOrigin)) lastKnownUrl = url;
+  });
+  mainWindow.webContents.on('did-navigate-in-page', (_event, url) => {
+    if (url.startsWith(allowedOrigin)) lastKnownUrl = url;
+  });
+
+  // Prevent accidental file drops outside dropzones from navigating away from the app
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith(allowedOrigin)) {
+      event.preventDefault();
     }
+  });
+
+  // Recover gracefully if Chromium renderer ever exits unexpectedly — stay on the active tool,
+  // log diagnostics, and alert clearly if repeated crashes occur instead of silently looping back to Home!
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit' || !mainWindow || mainWindow.isDestroyed()) return;
+    appendCrashLog(
+      `render-process-gone reason=${details.reason} exitCode=${details.exitCode} url=${lastKnownUrl} exec=${process.execPath} cwd=${process.cwd()}`
+    );
+    const now = Date.now();
+    recentCrashTimes = recentCrashTimes.filter((t) => now - t < 15000);
+    recentCrashTimes.push(now);
+
+    if (recentCrashTimes.length >= 2) {
+      void dialog
+        .showMessageBox(mainWindow, {
+          type: 'warning',
+          title: 'ZeroDrop 运行环境异常',
+          message: '渲染进程意外中止，未能继续当前操作',
+          detail:
+            `原因：${details.reason} (code ${details.exitCode})\n` +
+            `如果曾手动移动过软件安装目录，请重新运行安装包覆盖安装，或将目录恢复后重试。`,
+          buttons: ['重新加载当前页面', '返回首页'],
+          defaultId: 0,
+        })
+        .then(({ response }) => {
+          recentCrashTimes = [];
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            void mainWindow.loadURL(response === 0 ? lastKnownUrl : targetUrl);
+          }
+        });
+      return;
+    }
+
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadURL(lastKnownUrl);
+      }
+    }, 300);
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -611,10 +824,21 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    // Always normalize cwd to the actual executable directory so a stale desktop shortcut
+    // pointing at a deleted old folder can never break native Windows file pickers or COM calls.
+    if (app.isPackaged) {
+      try {
+        process.chdir(path.dirname(process.execPath));
+      } catch {
+        // ignore chdir errors
+      }
+    }
+
     desktopSettings = readDesktopSettings();
     registerIpcHandlers();
     buildAppMenu();
     void createWindow();
+    healMovedWindowsInstall();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {

@@ -43,12 +43,14 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 
 ---
 
-## Built-in Tools (21 Essential Local Utilities)
+## Built-in Tools (24 Essential Local Utilities)
 
 | Category | Tool | Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Image** | **Image Compressor** | `upng-js` + `browser-image-compression` + Canvas | Real PNG palette quantization, WebP/JPEG conversion, resize limits, interactive Before/After split slider, batch ZIP download |
+| **Universal** | **Universal Format Converter (Image / Audio / E-Book)** | Pure-TS BMP/GIF89a/ICO + Pure-TS EPUB 3 / MOBI 6 + Canvas + Native/`FFmpeg.wasm` | Dedicated 3-in-1 batch converter: 7 image formats (`JPG/PNG/WebP/BMP/ICO/GIF/AVIF`), 7 audio formats (`MP3/WAV/FLAC/M4A/OGG/OPUS/AAC`), and 5 e-book formats (`TXT/EPUB/MOBI/AZW3/HTML/MD` with auto GBK/UTF-8 & smart chapters) |
 | **Image** | **AI Background Remover (Batch)** | `@imgly/background-removal` (ONNX) | Batch queue on-device cutout, 1-click offline model preloading, checkerboard preview, solid/gradient backgrounds, ZIP export & 1-click handoff |
+| **Image** | **Smart Watermark Remover** | Off-Thread Web Worker PatchMatch + Criminisi Priority + Poisson Seamless Blend + Inverse-Alpha | Auto-detects light/dark/colored translucent watermarks preserving background details, 1-click full-image tiled sweep, local Restore Brush, Retry texture seed, 1–3× zoom pan & split compare |
 | **Image** | **ID Photo & Print Layout** | Local AI Cutout + Canvas + Binary-Search JPG | Standard 1-inch / 2-inch / Passport / Visa presets, red/blue/gradient/white bg, target KB size cap (`≤50/100/200KB`), 4×6" 300 DPI printable sheet with cut lines |
 | **Image** | **Image Studio & Long Stitch** | HTML5 Canvas 2D + JSZip | 4-in-1 studio: batch format convert & resize (ZIP), social aspect crop & rotate/flip, long image stitch & 9-grid slice (ZIP), anti-theft ID card diagonal watermark |
 | **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG with independent 0-tag re-verification |
@@ -66,6 +68,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **PDF** | **PDF Compressor** | `pdf-lib` + `pdfjs-dist` | Light (150 DPI), Balanced (120 DPI), and Extreme (96 DPI) re-encoding with automatic lossless fallback |
 | **PDF** | **PDF Watermark & To Images** | `pdf-lib` + `pdfjs-dist` + Canvas | Diagonal tiled watermarks supporting full CJK & Emoji via crisp transparent PNG layers + HD PNG/JPG page export to ZIP |
 | **PDF** | **PDF Sign & Password Protect** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | Hand-drawn/typed/PNG stamp signatures dragged directly onto PDF pages + standard RC4 128-bit password encryption |
+| **Docs & AI** | **Universal File to Markdown (`.md`)** | Pure-TS OOXML (`DOCX/XLSX/PPTX`) + `pdfjs-dist` + `PaddleOCR v4` + E-Book Parser | Extract clean structured Markdown (`.md`) from PDF (with scanned OCR fallback), Word, Excel, PowerPoint, EPUB/MOBI, HTML, CSV, JSON, TXT & images — editable preview, YAML frontmatter, batch ZIP or 1-file merge |
 | **OCR & Dev** | **Local OCR Text Extractor** | `PaddleOCR v4` (`esearch-ocr` + ONNX) + `pdfjs-dist` | Neural text detection & recognition with bounding boxes & region crop — accurately reads game UIs, dark screenshots, CN/EN text & PDFs |
 | **OCR & Dev** | **App Icons & SVG Optimizer** | Binary ICO Encoder + `svgo/browser` | Generate multi-size `.ico`, macOS, PWA & 5-density Android icons in one ZIP + real browser-side SVGO vector optimization |
 

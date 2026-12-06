@@ -32,7 +32,7 @@ const accentStyles: Record<ToolDefinition['accent'], string> = {
   cyan: 'bg-cyan-500/10 text-cyan-600 dark:bg-cyan-500/15 dark:text-cyan-400',
 };
 
-export function ToolCard({
+export const ToolCard = React.memo(function ToolCard({
   tool,
   onSelect,
   editMode = false,
@@ -181,4 +181,4 @@ export function ToolCard({
       </div>
     </button>
   );
-}
+});

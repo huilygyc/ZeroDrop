@@ -20,6 +20,8 @@ export interface LocalizedText {
 export interface ToolDefinition {
   id: string;
   category: ToolCategory;
+  /** Optional extra category tabs where this dual-purpose tool should also appear */
+  secondaryCategories?: ToolCategory[];
   icon: LucideIcon;
   /** Short accent token for subtle icon tinting */
   accent: 'blue' | 'emerald' | 'violet' | 'amber' | 'rose' | 'cyan';

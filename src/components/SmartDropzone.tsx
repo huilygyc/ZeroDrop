@@ -52,15 +52,31 @@ export function SmartDropzone({
     }
   }, [externalFiles, onConsumeExternalFiles]);
 
-  // Generate instant thumbnail if primary dropped file is an image
+  // Generate instant thumbnail if primary dropped file is an image (including octet-stream AVIF/WebP!)
   useEffect(() => {
     if (droppedFiles.length === 0) {
       setPreviewThumb(null);
       return;
     }
     const primary = droppedFiles[0];
-    if (primary.type.startsWith('image/')) {
-      const url = URL.createObjectURL(primary);
+    const ext = getFileExtension(primary.name);
+    const imgExts: Record<string, string> = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      avif: 'image/avif',
+      bmp: 'image/bmp',
+      gif: 'image/gif',
+      svg: 'image/svg+xml',
+      ico: 'image/x-icon',
+    };
+    if (primary.type.startsWith('image/') || ext in imgExts) {
+      const blob =
+        !primary.type || primary.type === 'application/octet-stream'
+          ? new Blob([primary], { type: imgExts[ext] || 'image/png' })
+          : primary;
+      const url = URL.createObjectURL(blob);
       setPreviewThumb(url);
       return () => URL.revokeObjectURL(url);
     }
@@ -201,7 +217,7 @@ export function SmartDropzone({
         ref={inputRef}
         type="file"
         multiple
-        accept="image/*,.svg,video/*,audio/*,application/pdf,.pdf"
+        accept="image/*,.avif,.svg,.ico,video/*,audio/*,application/pdf,.pdf,.txt,.epub,.mobi,.azw3,.docx,.xlsx,.pptx,.html,.htm,.md,.csv,.tsv,.json,.xml"
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
           handleFiles(files);

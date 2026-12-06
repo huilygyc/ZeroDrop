@@ -424,76 +424,85 @@ export default function IdPhotoTool({
   useEffect(() => {
     if (!activePortrait) return;
 
-    if (viewTab === 'single') {
-      const canvas = previewCanvasRef.current;
-      if (!canvas) return;
-      const rendered = renderSingleIdCanvas(
-        activePortrait,
-        preset,
-        bgId,
-        customColor,
-        zoom,
-        offsetX,
-        offsetY,
-        brightness,
-        1.5
-      );
-      canvas.width = rendered.width;
-      canvas.height = rendered.height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-      ctx.drawImage(rendered, 0, 0);
-      rendered.width = 0;
-      rendered.height = 0;
+    const rafId = requestAnimationFrame(() => {
+      if (viewTab === 'single') {
+        const canvas = previewCanvasRef.current;
+        if (!canvas) return;
+        const rendered = renderSingleIdCanvas(
+          activePortrait,
+          preset,
+          bgId,
+          customColor,
+          zoom,
+          offsetX,
+          offsetY,
+          brightness,
+          1.25
+        );
+        if (canvas.width !== rendered.width || canvas.height !== rendered.height) {
+          canvas.width = rendered.width;
+          canvas.height = rendered.height;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(rendered, 0, 0);
+        rendered.width = 0;
+        rendered.height = 0;
 
-      // Subtle translucent head & shoulder guide (editor-only)
-      if (showGuide) {
-        const w = canvas.width;
-        const h = canvas.height;
-        ctx.save();
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-        ctx.lineWidth = Math.max(2, w / 220);
-        ctx.setLineDash([8, 6]);
-        // Head oval
-        ctx.beginPath();
-        ctx.ellipse(w * 0.5, h * 0.4, w * 0.24, h * 0.21, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        // Shoulder arc
-        ctx.beginPath();
-        ctx.arc(w * 0.5, h * 1.04, w * 0.46, Math.PI * 1.15, Math.PI * 1.85);
-        ctx.stroke();
-        // Eye level horizontal guide
-        ctx.strokeStyle = 'rgba(59, 130, 246, 0.65)';
-        ctx.beginPath();
-        ctx.moveTo(w * 0.14, h * 0.39);
-        ctx.lineTo(w * 0.86, h * 0.39);
-        ctx.stroke();
-        ctx.restore();
+        // Subtle translucent head & shoulder guide (editor-only)
+        if (showGuide) {
+          const w = canvas.width;
+          const h = canvas.height;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = Math.max(2, w / 220);
+          ctx.setLineDash([8, 6]);
+          // Head oval
+          ctx.beginPath();
+          ctx.ellipse(w * 0.5, h * 0.4, w * 0.24, h * 0.21, 0, 0, Math.PI * 2);
+          ctx.stroke();
+          // Shoulder arc
+          ctx.beginPath();
+          ctx.arc(w * 0.5, h * 1.04, w * 0.46, Math.PI * 1.15, Math.PI * 1.85);
+          ctx.stroke();
+          // Eye level horizontal guide
+          ctx.strokeStyle = 'rgba(59, 130, 246, 0.65)';
+          ctx.beginPath();
+          ctx.moveTo(w * 0.14, h * 0.39);
+          ctx.lineTo(w * 0.86, h * 0.39);
+          ctx.stroke();
+          ctx.restore();
+        }
+      } else {
+        const sCanvas = sheetCanvasRef.current;
+        if (!sCanvas) return;
+        const single = renderSingleIdCanvas(
+          activePortrait,
+          preset,
+          bgId,
+          customColor,
+          zoom,
+          offsetX,
+          offsetY,
+          brightness,
+          0.75
+        );
+        const { canvas: sheet } = renderSixInchPrintSheet(single, preset, showCutGuides);
+        const pw = Math.round(sheet.width * 0.6);
+        const ph = Math.round(sheet.height * 0.6);
+        if (sCanvas.width !== pw || sCanvas.height !== ph) {
+          sCanvas.width = pw;
+          sCanvas.height = ph;
+        }
+        const ctx = sCanvas.getContext('2d');
+        if (ctx) ctx.drawImage(sheet, 0, 0, pw, ph);
+        single.width = 0;
+        single.height = 0;
+        sheet.width = 0;
+        sheet.height = 0;
       }
-    } else {
-      const sCanvas = sheetCanvasRef.current;
-      if (!sCanvas) return;
-      const single = renderSingleIdCanvas(
-        activePortrait,
-        preset,
-        bgId,
-        customColor,
-        zoom,
-        offsetX,
-        offsetY,
-        brightness,
-        1
-      );
-      const { canvas: sheet } = renderSixInchPrintSheet(single, preset, showCutGuides);
-      sCanvas.width = sheet.width;
-      sCanvas.height = sheet.height;
-      const ctx = sCanvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) ctx.drawImage(sheet, 0, 0);
-      single.width = 0;
-      single.height = 0;
-      sheet.width = 0;
-      sheet.height = 0;
-    }
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [
     activePortrait,
     preset,

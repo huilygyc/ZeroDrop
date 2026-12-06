@@ -63,7 +63,7 @@ export function Header({
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.isDesktop);
   const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
-  const currentVersion = desktopBridge?.appVersion || '1.3.0';
+  const currentVersion = desktopBridge?.appVersion || '1.4.0';
 
   const isMac =
     typeof navigator !== 'undefined' &&
@@ -144,7 +144,7 @@ export function Header({
   return (
     <header
       style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
-      className="sticky top-0 z-40 w-full border-b border-slate-900/[0.07] bg-canvas-light/85 backdrop-blur-xl dark:border-white/[0.07] dark:bg-canvas-dark/85"
+      className="sticky top-0 z-40 w-full border-b border-slate-900/[0.07] bg-canvas-light/95 dark:border-white/[0.07] dark:bg-canvas-dark/95 sm:backdrop-blur-sm"
     >
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
         {/* Left: Brand */}

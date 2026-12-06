@@ -23,24 +23,46 @@ export function BeforeAfterSlider({
   className = '',
 }: BeforeAfterSliderProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const beforeLayerRef = useRef<HTMLDivElement>(null);
+  const dividerRef = useRef<HTMLDivElement>(null);
+  const posRef = useRef(50);
+  const draggingRef = useRef(false);
+  const rafRef = useRef<number | null>(null);
   const [position, setPosition] = useState(50);
-  const [isDragging, setIsDragging] = useState(false);
 
-  const updateFromClientX = useCallback((clientX: number) => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setPosition(Math.max(2, Math.min(98, pct)));
+  const applyPosDom = useCallback((pct: number) => {
+    const clamped = Math.max(2, Math.min(98, pct));
+    posRef.current = clamped;
+    if (beforeLayerRef.current) {
+      beforeLayerRef.current.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
+    }
+    if (dividerRef.current) {
+      dividerRef.current.style.left = `${clamped}%`;
+    }
   }, []);
+
+  const updateFromClientX = useCallback(
+    (clientX: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        applyPosDom(pct);
+      });
+    },
+    [applyPosDom]
+  );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDragging(true);
+    draggingRef.current = true;
     updateFromClientX(e.clientX);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
+    if (!draggingRef.current) return;
     updateFromClientX(e.clientX);
   };
 
@@ -48,16 +70,21 @@ export function BeforeAfterSlider({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    setIsDragging(false);
+    draggingRef.current = false;
+    setPosition(posRef.current);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      setPosition((p) => Math.max(2, p - 4));
+      const next = Math.max(2, posRef.current - 4);
+      applyPosDom(next);
+      setPosition(next);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      setPosition((p) => Math.min(98, p + 4));
+      const next = Math.min(98, posRef.current + 4);
+      applyPosDom(next);
+      setPosition(next);
     }
   };
 
@@ -89,6 +116,7 @@ export function BeforeAfterSlider({
 
       {/* Before (Original) Layer — Clipped from the right to position% */}
       <div
+        ref={beforeLayerRef}
         className="pointer-events-none absolute inset-0"
         style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}
       >
@@ -102,23 +130,24 @@ export function BeforeAfterSlider({
 
       {/* Divider Line & Tactile Handle */}
       <div
+        ref={dividerRef}
         className="pointer-events-none absolute bottom-0 top-0 z-10 w-[2px] -translate-x-1/2 bg-white shadow-[0_0_12px_rgba(0,0,0,0.45)]"
         style={{ left: `${position}%` }}
       >
-        <div className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-slate-900/15 bg-white text-slate-900 shadow-lg transition-transform duration-100 dark:border-white/20 dark:bg-[#13151A] dark:text-white">
+        <div className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-slate-900/15 bg-white text-slate-900 shadow-lg dark:border-white/20 dark:bg-[#13151A] dark:text-white">
           <MoveHorizontal className="h-4 w-4" />
         </div>
       </div>
 
       {/* Labels */}
-      <div className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-1.5 rounded-lg bg-[#0F1115]/75 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md">
+      <div className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-1.5 rounded-lg bg-[#0F1115]/85 px-2.5 py-1 text-[11px] font-medium text-white">
         <span>{beforeLabel}</span>
         {beforeSublabel && (
           <span className="font-mono text-slate-300 tabular-nums">{beforeSublabel}</span>
         )}
       </div>
 
-      <div className="pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-1.5 rounded-lg bg-emerald-600/90 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md">
+      <div className="pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-1.5 rounded-lg bg-emerald-600/95 px-2.5 py-1 text-[11px] font-medium text-white">
         <span>{afterLabel}</span>
         {afterSublabel && (
           <span className="font-mono text-emerald-100 tabular-nums">{afterSublabel}</span>

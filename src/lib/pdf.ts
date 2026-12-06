@@ -19,28 +19,63 @@ export async function openPdfForRender(bytes: ArrayBuffer | Uint8Array): Promise
 export async function renderPdfPageToCanvas(
   pdfDoc: pdfjsLib.PDFDocumentProxy,
   pageNumber: number,
-  scale: number
+  scale: number,
+  maxSidePx?: number
 ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number }> {
   const page = await pdfDoc.getPage(pageNumber);
-  const viewport = page.getViewport({ scale });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
+  try {
+    let effScale = scale;
+    if (maxSidePx && maxSidePx > 0) {
+      const baseVp = page.getViewport({ scale: 1 });
+      const longest = Math.max(1, baseVp.width, baseVp.height);
+      if (longest * effScale > maxSidePx) {
+        effScale = maxSidePx / longest;
+      }
+    }
+    const viewport = page.getViewport({ scale: Math.max(0.05, effScale) });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D context unavailable');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-  // Ensure opaque white page background
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+    // Ensure opaque white page background
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  await page.render({
-    canvasContext: ctx,
-    viewport,
-  }).promise;
+    await page.render({
+      canvasContext: ctx,
+      viewport,
+    }).promise;
 
-  page.cleanup();
-  return { canvas, width: canvas.width, height: canvas.height };
+    return { canvas, width: canvas.width, height: canvas.height };
+  } finally {
+    page.cleanup();
+  }
+}
+
+/**
+ * Renders a memory-safe, dimension-capped JPEG Blob thumbnail and immediately releases GPU canvas RAM.
+ */
+export async function renderPdfThumbnailBlob(
+  pdfDoc: pdfjsLib.PDFDocumentProxy,
+  pageNumber: number,
+  maxSidePx = 280
+): Promise<Blob> {
+  const { canvas } = await renderPdfPageToCanvas(pdfDoc, pageNumber, 0.45, maxSidePx);
+  try {
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Thumbnail encode failed'))),
+        'image/jpeg',
+        0.76
+      );
+    });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export interface DiagonalWatermarkConfig {

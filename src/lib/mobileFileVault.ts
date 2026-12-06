@@ -234,16 +234,37 @@ export async function listMobileVaultFiles(): Promise<MobileVaultItem[]> {
 }
 
 export async function getMobileVaultSummary(): Promise<MobileVaultSummary> {
-  const items = await listMobileVaultFiles();
-  let totalBytes = 0;
-  const recentThumbs: string[] = [];
-  for (const item of items) {
-    totalBytes += item.size || 0;
-    if (item.thumbDataUrl && recentThumbs.length < 3) {
-      recentThumbs.push(item.thumbDataUrl);
-    }
+  try {
+    const db = await openDb();
+    const summary = await new Promise<MobileVaultSummary>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const index = store.index('createdAt');
+      let count = 0;
+      let totalBytes = 0;
+      const recentThumbs: string[] = [];
+      const req = index.openCursor(null, 'prev');
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve({ count, totalBytes, recentThumbs });
+          return;
+        }
+        const item = cursor.value as MobileVaultItem;
+        count++;
+        totalBytes += item.size || 0;
+        if (item.thumbDataUrl && recentThumbs.length < 3) {
+          recentThumbs.push(item.thumbDataUrl);
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error || new Error('Failed to summarize mobile vault'));
+    });
+    db.close();
+    return summary;
+  } catch {
+    return { count: 0, totalBytes: 0, recentThumbs: [] };
   }
-  return { count: items.length, totalBytes, recentThumbs };
 }
 
 export async function renameMobileVaultFile(id: string, nextName: string): Promise<void> {

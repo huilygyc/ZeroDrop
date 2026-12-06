@@ -1,9 +1,12 @@
 import { lazy } from 'react';
 import {
   AppWindow,
+  ArrowLeftRight,
   AudioLines,
   Clapperboard,
+  Eraser,
   EyeOff,
+  FileCode2,
   FileDown,
   FileImage,
   FileStack,
@@ -26,6 +29,7 @@ import type { ToolDefinition } from '../types/tool';
 import { getFileExtension } from '../lib/format';
 
 const ImageCompressorTool = lazy(() => import('./image-compressor/ImageCompressorTool'));
+const FormatConverterTool = lazy(() => import('./format-converter/FormatConverterTool'));
 const AiBgRemoverTool = lazy(() => import('./ai-bg-remover/AiBgRemoverTool'));
 const IdPhotoTool = lazy(() => import('./id-photo/IdPhotoTool'));
 const ImageStudioTool = lazy(() => import('./image-studio/ImageStudioTool'));
@@ -33,6 +37,7 @@ const ScreenshotBeautifierTool = lazy(
   () => import('./screenshot-beautifier/ScreenshotBeautifierTool')
 );
 const PrivacyBlurTool = lazy(() => import('./privacy-blur/PrivacyBlurTool'));
+const WatermarkRemoverTool = lazy(() => import('./watermark-remover/WatermarkRemoverTool'));
 const ExifScrubberTool = lazy(() => import('./exif-scrubber/ExifScrubberTool'));
 
 const VideoCompressorTool = lazy(() => import('./video-compressor/VideoCompressorTool'));
@@ -48,6 +53,7 @@ const ImagesToPdfTool = lazy(() => import('./images-to-pdf/ImagesToPdfTool'));
 const PdfSignProtectTool = lazy(() => import('./pdf-sign-protect/PdfSignProtectTool'));
 const DocScannerTool = lazy(() => import('./doc-scanner/DocScannerTool'));
 const InvoiceLayoutTool = lazy(() => import('./invoice-layout/InvoiceLayoutTool'));
+const FileToMarkdownTool = lazy(() => import('./file-to-markdown/FileToMarkdownTool'));
 
 const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
 const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
@@ -76,6 +82,57 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: ImageCompressorTool,
   },
   {
+    id: 'format-converter',
+    category: 'image',
+    secondaryCategories: ['video', 'pdf'],
+    icon: ArrowLeftRight,
+    accent: 'cyan',
+    acceptedMimeTypes: [
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/avif',
+      'image/bmp',
+      'image/gif',
+      'image/svg+xml',
+      'image/x-icon',
+      'audio/*',
+      'application/epub+zip',
+      'application/x-mobipocket-ebook',
+      'text/plain',
+      'text/html',
+      'text/markdown',
+    ],
+    acceptedExtensions: [
+      'png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'gif', 'svg', 'ico',
+      'mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma', 'aiff', 'aif', 'amr', 'mka',
+      'txt', 'epub', 'mobi', 'azw', 'azw3', 'prc', 'html', 'htm', 'md', 'markdown',
+    ],
+    formatBadges: ['图片互转', '音频互转', '电子书'],
+    dropPriority: 97,
+    name: { en: 'Universal Format Converter', zh: '全能格式转换（图片/音频/电子书）' },
+    shortAction: { en: 'Convert Image / Audio / E-Book', zh: '图片 / 音频 / 电子书互转' },
+    description: {
+      en: 'Batch convert images (7 formats), audio (7 formats) & e-books (TXT/EPUB/MOBI/AZW3/HTML/MD) locally with smart chapters.',
+      zh: '一站式本地批量转换：7 种图片互转 + 7 种音频互转 + TXT/EPUB/MOBI/AZW3/HTML/MD 电子书互转与智能分章。',
+    },
+    keywords: {
+      en: [
+        'convert', 'converter', 'format', 'image', 'audio', 'ebook', 'book', 'kindle', 'batch',
+        'jpg', 'png', 'webp', 'bmp', 'ico', 'gif', 'avif', 'svg',
+        'mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma',
+        'txt', 'epub', 'mobi', 'azw', 'azw3', 'html', 'md',
+      ],
+      zh: [
+        '格式转换', '转格式', '图片转换', '音频转换', '电子书', '电子书转换', '小说', '批量转换', '互转',
+        'jpg', 'png', 'webp', 'bmp', 'ico', 'gif', 'avif', 'svg',
+        'mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma',
+        'txt', 'epub', 'mobi', 'azw', 'azw3', 'kindle', '微信读书', '分章', '乱码',
+      ],
+    },
+    component: FormatConverterTool,
+  },
+  {
     id: 'ai-bg-remover',
     category: 'image',
     icon: Scissors,
@@ -95,6 +152,27 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
       zh: ['抠图', '去背景', '透明', '批量', '证件照', 'ai', '人像'],
     },
     component: AiBgRemoverTool,
+  },
+  {
+    id: 'watermark-remover',
+    category: 'image',
+    icon: Eraser,
+    accent: 'rose',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/avif', 'image/bmp'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp'],
+    formatBadges: ['PATCHMATCH', '去水印'],
+    dropPriority: 94,
+    name: { en: 'Smart Watermark Remover', zh: '图片智能去水印' },
+    shortAction: { en: 'Remove Watermark', zh: '智能去水印' },
+    description: {
+      en: 'Brush or box-erase logos, timestamps, objects & translucent text watermarks locally via multi-scale PatchMatch.',
+      zh: '画笔涂抹与框选无痕消除角标 Logo、日期文字、杂物及半透明文字水印，纯本地多尺度纹理修补。',
+    },
+    keywords: {
+      en: ['watermark', 'remove', 'eraser', 'inpaint', 'clean', 'retouch', 'object', 'logo', 'text', 'magic eraser'],
+      zh: ['去水印', '消除笔', '擦除', '去字', '去角标', '去杂物', '去路人', '修图', '水印', '无痕', 'p图', '日期'],
+    },
+    component: WatermarkRemoverTool,
   },
   {
     id: 'id-photo',
@@ -458,6 +536,57 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: PdfSignProtectTool,
   },
 
+  {
+    id: 'file-to-markdown',
+    category: 'pdf',
+    secondaryCategories: ['dev'],
+    icon: FileCode2,
+    accent: 'emerald',
+    acceptedMimeTypes: [
+      'application/pdf',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      'application/epub+zip',
+      'application/x-mobipocket-ebook',
+      'text/plain',
+      'text/html',
+      'text/csv',
+      'text/tab-separated-values',
+      'text/markdown',
+      'application/json',
+      'application/xml',
+      'text/xml',
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+    ],
+    acceptedExtensions: [
+      'pdf', 'docx', 'xlsx', 'pptx', 'epub', 'mobi', 'azw', 'azw3', 'prc',
+      'txt', 'html', 'htm', 'csv', 'tsv', 'json', 'xml', 'rtf', 'md', 'markdown',
+      'yaml', 'yml', 'sql', 'log', 'js', 'ts', 'tsx', 'py', 'java', 'go', 'rs', 'css',
+      'png', 'jpg', 'jpeg', 'webp', 'bmp', 'avif',
+    ],
+    formatBadges: ['DOCX/PDF', 'EPUB/XLSX', '→ .MD'],
+    dropPriority: 92,
+    name: { en: 'Universal File to Markdown', zh: '万能文件提取转 Markdown' },
+    shortAction: { en: 'Extract to Markdown (.md)', zh: '提取文本生成 .MD' },
+    description: {
+      en: 'Extract clean Markdown (.md) from PDF (with OCR fallback), DOCX, XLSX, PPTX, EPUB, MOBI, HTML, CSV, JSON & images.',
+      zh: '上传 PDF/Word/Excel/PPT/电子书/HTML/CSV/JSON/TXT/图片，纯本地提取结构化文本并导出或合并为标准 .md（适配 Obsidian/AI 知识库）。',
+    },
+    keywords: {
+      en: [
+        'markdown', 'md', 'extract', 'text', 'docx', 'word', 'xlsx', 'excel', 'pptx', 'ppt',
+        'pdf to md', 'epub', 'mobi', 'csv', 'html', 'json', 'obsidian', 'notion', 'rag', 'ai',
+      ],
+      zh: [
+        'markdown', 'md', '提取文本', '转md', '生成md', '文档提取', 'word', 'docx', 'excel', 'xlsx',
+        'ppt', 'pptx', 'pdf转md', '电子书', '表格', '知识库', 'obsidian', 'notion', 'ai', '纯文本',
+      ],
+    },
+    component: FileToMarkdownTool,
+  },
   // D. OCR & Developer Tools (2)
   {
     id: 'local-ocr',
@@ -511,17 +640,18 @@ function fileMatchesTool(file: File, tool: ToolDefinition): boolean {
   const mime = (file.type || '').toLowerCase();
   const ext = getFileExtension(file.name);
 
-  // Special case: .svg files prioritize Dev Asset Kit
+  // Special case: .svg files match Dev Asset Kit and Format Converter (SVG -> PNG/JPG/WebP/ICO/GIF/BMP)
   if (ext === 'svg' || mime === 'image/svg+xml') {
-    return tool.id === 'dev-assets';
+    return tool.id === 'dev-assets' || tool.id === 'format-converter';
   }
 
-  // Audio-only files prioritize Audio Studio
+  // Audio-only files match Audio Studio and Format Converter
   if (
-    (mime.startsWith('audio/') || ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(ext)) &&
-    tool.category === 'video'
+    (mime.startsWith('audio/') ||
+      ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma', 'aiff', 'aif', 'amr', 'mka'].includes(ext)) &&
+    (tool.category === 'video' || tool.id === 'format-converter')
   ) {
-    return tool.id === 'audio-studio';
+    return tool.id === 'audio-studio' || tool.id === 'format-converter';
   }
 
   if (mime) {
@@ -543,12 +673,24 @@ function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: 
   const ext = getFileExtension(file.name);
   const isPdf = mime === 'application/pdf' || ext === 'pdf';
   const isSvg = mime === 'image/svg+xml' || ext === 'svg';
+  const isImage =
+    mime.startsWith('image/') ||
+    ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'gif', 'ico'].includes(ext);
+  const isEbook = ['epub', 'mobi', 'azw', 'azw3', 'prc', 'txt'].includes(ext);
+  const isOfficeDoc = ['docx', 'xlsx', 'pptx', 'csv', 'tsv', 'json', 'xml', 'rtf'].includes(ext);
 
   let score = tool.dropPriority;
-  if (!isPdf && !isSvg) {
+  if (isEbook) {
+    if (tool.id === 'format-converter') score = 100;
+    else if (tool.id === 'file-to-markdown') score = 96;
+  } else if (isOfficeDoc) {
+    if (tool.id === 'file-to-markdown') score = 100;
+  } else if (isImage && !isSvg) {
     // Normal photos & screenshots: prioritize everyday image tools before specialized PDF/icon tools
-    if (tool.id === 'ai-bg-remover') score = 96;
+    if (tool.id === 'format-converter') score = 97;
+    else if (tool.id === 'ai-bg-remover') score = 96;
     else if (tool.id === 'image-studio') score = 95;
+    else if (tool.id === 'watermark-remover') score = 94;
     else if (tool.id === 'privacy-blur') score = 93;
     else if (tool.id === 'id-photo') score = 90;
     else if (tool.id === 'doc-scanner') score = 88;
@@ -556,10 +698,12 @@ function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: 
     else if (tool.id === 'screenshot-beautifier') score = 84;
     else if (tool.id === 'exif-scrubber') score = 80;
     else if (tool.id === 'images-to-pdf') score = 76;
+    else if (tool.id === 'file-to-markdown') score = 72;
     else if (tool.id === 'invoice-layout') score = 68;
     else if (tool.id === 'dev-assets') score = 62;
-  } else if (isPdf && tool.id === 'invoice-layout') {
-    score = 96;
+  } else if (isPdf) {
+    if (tool.id === 'invoice-layout') score = 96;
+    else if (tool.id === 'file-to-markdown') score = 88;
   }
 
   if (pinnedIds?.has(tool.id)) {

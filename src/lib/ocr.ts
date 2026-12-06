@@ -26,6 +26,41 @@ export interface OcrRunResult {
 type OcrInstance = Awaited<ReturnType<typeof import('esearch-ocr')['init']>>;
 let cachedOcrInstance: OcrInstance | null = null;
 let initPromise: Promise<OcrInstance> | null = null;
+let ocrQueue: Promise<unknown> = Promise.resolve();
+
+interface ActiveProgressHook {
+  onDet?: () => void;
+  onRec?: (idx: number, total: number) => void;
+}
+let activeProgressHook: ActiveProgressHook | null = null;
+
+const yieldToUi = (ms = 0) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+function isMobileViewport(): boolean {
+  if (Capacitor.isNativePlatform()) return true;
+  if (typeof window !== 'undefined' && window.innerWidth <= 768) return true;
+  return false;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fetchModelAsset(
   filename: string,
@@ -41,12 +76,13 @@ async function fetchModelAsset(
       isLocalHost);
   const localBase = hasLocalBundled ? `${window.location.origin}/ocr` : null;
 
-  // Also check dev-time /ocr path if local server serves it
+  // Prefer bundled local /ocr assets first (zero network required in Android APK / Electron / local dev)
   const bases = [...(localBase ? [localBase] : []), ...OCR_CDN_BASES];
 
+  // Skip Cache API check if we're already serving bundled local /ocr assets (avoids slow WebView SQLite cache I/O)
   const cacheSupported = typeof caches !== 'undefined';
   const cacheKey = `https://zerodrop.local/ppocr-v4/${OCR_MODEL_VERSION}/${filename}`;
-  if (cacheSupported) {
+  if (!localBase && cacheSupported) {
     try {
       const cache = await caches.open(OCR_CACHE_NAME);
       const cached = await cache.match(cacheKey);
@@ -63,8 +99,14 @@ async function fetchModelAsset(
   let lastError: unknown = null;
   for (const base of bases) {
     const url = `${base}/${filename}`;
+    const isSameOrigin =
+      typeof window !== 'undefined' && url.startsWith(window.location.origin);
     try {
-      const resp = await fetch(url, { mode: 'cors' });
+      const resp = await fetchWithTimeout(
+        url,
+        isSameOrigin ? undefined : { mode: 'cors' },
+        isSameOrigin ? 12000 : 15000
+      );
       if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
 
       const contentLength = Number(resp.headers.get('content-length') || 0);
@@ -94,7 +136,8 @@ async function fetchModelAsset(
         onFraction?.(1);
       }
 
-      if (cacheSupported) {
+      // Only persist remote CDN downloads into Cache API; bundled /ocr/ is already offline on disk
+      if (!isSameOrigin && cacheSupported) {
         try {
           const cache = await caches.open(OCR_CACHE_NAME);
           await cache.put(cacheKey, new Response(bytes as BlobPart));
@@ -109,10 +152,14 @@ async function fetchModelAsset(
     }
   }
 
+  const detail =
+    lastError instanceof Error
+      ? lastError.name === 'AbortError'
+        ? 'Request timed out (15s)'
+        : lastError.message
+      : String(lastError);
   throw new Error(
-    `Failed to load PaddleOCR model (${filename}). Details: ${
-      lastError instanceof Error ? lastError.message : String(lastError)
-    }`
+    `OCR 模型加载失败 (${filename})，请检查网络后重试或使用离线桌面/安装包版本。详情: ${detail}`
   );
 }
 
@@ -131,6 +178,8 @@ export async function loadPaddleOcr(
 
   initPromise = (async () => {
     onProgress?.(5, 'downloading');
+    await yieldToUi(16);
+
     let detFrac = 0;
     let recFrac = 0;
     let dicFrac = 0;
@@ -158,6 +207,8 @@ export async function loadPaddleOcr(
     ]);
 
     onProgress?.(90, 'initializing');
+    // Let the UI paint "initializing" before synchronous WASM compilation & session setup
+    await yieldToUi(40);
 
     // Configure single-threaded WASM (no SharedArrayBuffer / COOP+COEP headers needed)
     ortMod.env.wasm.numThreads = 1;
@@ -170,6 +221,17 @@ export async function loadPaddleOcr(
     const detArrayBuffer = detBytes.slice().buffer;
     const recArrayBuffer = recBytes.slice().buffer;
 
+    // Use standard DOM <canvas> factory instead of OffscreenCanvas so older/vendor Android WebViews never crash or hang
+    const createSafeCanvas = (w: number, h: number) => {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w));
+      c.height = Math.max(1, Math.round(h));
+      return c;
+    };
+    esearchOcr.setOCREnv({
+      canvas: createSafeCanvas as unknown as (w: number, h: number) => OffscreenCanvas,
+    });
+
     const instance = await esearchOcr.init({
       ort: ortMod as unknown as Parameters<typeof esearchOcr.init>[0]['ort'],
       ortOption: {
@@ -178,12 +240,23 @@ export async function loadPaddleOcr(
       det: {
         input: detArrayBuffer,
         ratio: 1,
+        on: async () => {
+          activeProgressHook?.onDet?.();
+          await yieldToUi(16);
+        },
       },
       rec: {
         input: recArrayBuffer,
         decodeDic,
         imgh: 48,
         optimize: { space: true },
+        on: async (index: number, _result: unknown, total: number) => {
+          activeProgressHook?.onRec?.(index, total);
+          // Yield to UI thread regularly so mobile WebView progress bar ticks smoothly and never triggers ANR
+          if (isMobileViewport() || index % 2 === 1) {
+            await yieldToUi(0);
+          }
+        },
       },
     });
 
@@ -201,68 +274,94 @@ export async function loadPaddleOcr(
 
 /**
  * Runs PaddleOCR PP-OCRv4 neural text detection + recognition on an HTMLCanvasElement.
- * Automatically upscales small screenshots so fine UI/game fonts remain crisp for DBNet & SVTR.
+ * Automatically upscales small screenshots and caps giant mobile photos so DBNet + SVTR stay fast and never freeze UI.
  */
 export async function runPaddleOcrOnCanvas(
   sourceCanvas: HTMLCanvasElement,
   minConfidence = 0.45,
-  onProgress?: (percent: number, stage: string) => void
+  onProgress?: (percent: number, stage: string, detail?: string) => void
 ): Promise<OcrRunResult> {
-  const ocrEngine = await loadPaddleOcr((pct, stage) => {
-    onProgress?.(Math.round(pct * 0.55), stage);
-  });
+  const runTask = async (): Promise<OcrRunResult> => {
+    const ocrEngine = await loadPaddleOcr((pct, stage) => {
+      onProgress?.(Math.round(pct * 0.55), stage);
+    });
 
-  onProgress?.(60, 'detecting');
+    onProgress?.(58, 'detecting');
+    // Guarantee the UI renders progress state before DBNet neural inference begins
+    await yieldToUi(40);
 
-  // Normalize resolution: upscale tiny crops (height < 360) and gently cap giant 4K scans
-  const maxDim = Math.max(sourceCanvas.width, sourceCanvas.height);
-  const minDim = Math.min(sourceCanvas.width, sourceCanvas.height);
-  let scale = 1;
-  if (minDim < 320) {
-    scale = Math.min(2.5, 480 / Math.max(1, minDim));
-  } else if (maxDim > 2000) {
-    scale = 2000 / maxDim;
-  }
+    const mobile = isMobileViewport();
+    // Cap giant camera/desktop scans so Android WebView CPU finishes in seconds instead of hanging/OOM
+    const maxCap = mobile ? 1280 : 1680;
+    const maxDim = Math.max(sourceCanvas.width, sourceCanvas.height);
+    const minDim = Math.min(sourceCanvas.width, sourceCanvas.height);
+    let scale = 1;
+    if (minDim < 320) {
+      scale = Math.min(2.5, 480 / Math.max(1, minDim));
+    } else if (maxDim > maxCap) {
+      scale = maxCap / maxDim;
+    }
 
-  const workCanvas = document.createElement('canvas');
-  workCanvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
-  workCanvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
-  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!wCtx) throw new Error('Canvas 2D context unavailable');
-  wCtx.imageSmoothingEnabled = true;
-  wCtx.imageSmoothingQuality = 'high';
-  wCtx.drawImage(sourceCanvas, 0, 0, workCanvas.width, workCanvas.height);
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
+    workCanvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
 
-  onProgress?.(75, 'recognizing');
+    try {
+      const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+      if (!wCtx) throw new Error('Canvas 2D context unavailable');
+      wCtx.imageSmoothingEnabled = true;
+      wCtx.imageSmoothingQuality = 'high';
+      wCtx.drawImage(sourceCanvas, 0, 0, workCanvas.width, workCanvas.height);
 
-  const rawResult = await ocrEngine.ocr(workCanvas);
-  const srcItems = rawResult.src || [];
+      activeProgressHook = {
+        onDet: () => {
+          onProgress?.(68, 'recognizing');
+        },
+        onRec: (idx: number, total: number) => {
+          const safeTotal = Math.max(1, total || 1);
+          const pct = Math.min(98, 68 + Math.round(((idx + 1) / safeTotal) * 30));
+          onProgress?.(pct, 'recognizing', `${idx + 1}/${safeTotal}`);
+        },
+      };
 
-  // Map bounding boxes back to original sourceCanvas pixel coordinates & filter low-confidence noise
-  const lines: OcrBoxLine[] = srcItems
-    .filter((item) => item.text && item.text.trim().length > 0 && item.mean >= minConfidence)
-    .map((item) => ({
-      text: item.text.trim(),
-      confidence: item.mean,
-      box: item.box.map(([x, y]) => [x / scale, y / scale]) as OcrBoxLine['box'],
-    }));
+      const rawResult = await ocrEngine.ocr(workCanvas);
+      const srcItems = rawResult.src || [];
 
-  // Sort cleanly in natural reading order (top-to-bottom rows, left-to-right within row)
-  lines.sort((a, b) => {
-    const ay = (a.box[0][1] + a.box[2][1]) / 2;
-    const by = (b.box[0][1] + b.box[2][1]) / 2;
-    const rowTol = Math.max(12, Math.abs(a.box[2][1] - a.box[0][1]) * 0.6);
-    if (Math.abs(ay - by) > rowTol) return ay - by;
-    return a.box[0][0] - b.box[0][0];
-  });
+      // Map bounding boxes back to original sourceCanvas pixel coordinates & filter low-confidence noise
+      const lines: OcrBoxLine[] = srcItems
+        .filter((item) => item.text && item.text.trim().length > 0 && item.mean >= minConfidence)
+        .map((item) => ({
+          text: item.text.trim(),
+          confidence: item.mean,
+          box: item.box.map(([x, y]) => [x / scale, y / scale]) as OcrBoxLine['box'],
+        }));
 
-  // Prefer smart paragraph layout if available, else join sorted lines cleanly
-  const text = lines.map((l) => l.text).join('\n');
+      // Sort cleanly in natural reading order (top-to-bottom rows, left-to-right within row)
+      lines.sort((a, b) => {
+        const ay = (a.box[0][1] + a.box[2][1]) / 2;
+        const by = (b.box[0][1] + b.box[2][1]) / 2;
+        const rowTol = Math.max(12, Math.abs(a.box[2][1] - a.box[0][1]) * 0.6);
+        if (Math.abs(ay - by) > rowTol) return ay - by;
+        return a.box[0][0] - b.box[0][0];
+      });
 
-  onProgress?.(100, 'done');
-  return {
-    lines,
-    text,
-    engine: 'pp-ocrv4',
+      const text = lines.map((l) => l.text).join('\n');
+
+      onProgress?.(100, 'done');
+      return {
+        lines,
+        text,
+        engine: 'pp-ocrv4',
+      };
+    } finally {
+      activeProgressHook = null;
+      workCanvas.width = 0;
+      workCanvas.height = 0;
+    }
   };
+
+  // Serialize OCR runs so singleton activeProgressHook and ONNX sessions never race
+  const next = ocrQueue.then(runTask, runTask);
+  ocrQueue = next.catch(() => undefined);
+  return next;
 }
