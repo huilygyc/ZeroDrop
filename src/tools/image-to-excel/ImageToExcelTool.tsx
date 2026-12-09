@@ -25,12 +25,14 @@ import { useLanguage } from '../../i18n/LanguageContext';
 import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
 import { runPaddleOcrOnCanvas, supportsWasmSimd, warmupPaddleOcr, type OcrBoxLine } from '../../lib/ocr';
 import {
+  autoRectifyTableCanvas,
   buildCsvBlob,
   buildTsvText,
   buildXlsxBlob,
   colIndexToLetters,
   createBorderErasedCanvas,
   detectTableGridLines,
+  enhancePaperContrastForOcr,
   reconstructTableFromOcr,
   type TableGridLines,
 } from '../../lib/imageToExcel';
@@ -169,6 +171,8 @@ export default function ImageToExcelTool({
   const [minConfidence, setMinConfidence] = useState(30);
   const [colGapSensitivity, setColGapSensitivity] = useState(1.0);
   const [useDetectedBorders, setUseDetectedBorders] = useState(true);
+  const [autoDeskew, setAutoDeskew] = useState(true);
+  const [wasAutoRectified, setWasAutoRectified] = useState(false);
 
   // Table Data & Export Options
   const [snapshot, setSnapshot] = useState<RecognitionSnapshot | null>(null);
@@ -186,19 +190,29 @@ export default function ImageToExcelTool({
   const [copiedTsv, setCopiedTsv] = useState(false);
 
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rectifiedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const resultPanelRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
   const isDraggingCropRef = useRef(false);
   const cropStartRef = useRef<{ x: number; y: number } | null>(null);
 
+  const releaseRectifiedCanvas = useCallback(() => {
+    if (rectifiedCanvasRef.current) {
+      rectifiedCanvasRef.current.width = 0;
+      rectifiedCanvasRef.current.height = 0;
+      rectifiedCanvasRef.current = null;
+    }
+  }, []);
+
   const releaseBaseCanvas = useCallback(() => {
+    releaseRectifiedCanvas();
     if (baseCanvasRef.current) {
       baseCanvasRef.current.width = 0;
       baseCanvasRef.current.height = 0;
       baseCanvasRef.current = null;
     }
-  }, []);
+  }, [releaseRectifiedCanvas]);
 
   useEffect(() => () => releaseBaseCanvas(), [releaseBaseCanvas]);
 
@@ -208,25 +222,30 @@ export default function ImageToExcelTool({
       cDivs: number[],
       rDivs: number[],
       activeCrop: CropRect | null,
-      drawOverlay: boolean
+      drawOverlay: boolean,
+      inCropMode: boolean
     ) => {
-      const base = baseCanvasRef.current;
+      const displaySource =
+        !inCropMode && rectifiedCanvasRef.current
+          ? rectifiedCanvasRef.current
+          : baseCanvasRef.current;
       const out = previewCanvasRef.current;
-      if (!base || !out) return;
+      if (!displaySource || !out) return;
 
-      out.width = base.width;
-      out.height = base.height;
+      out.width = displaySource.width;
+      out.height = displaySource.height;
       const ctx = out.getContext('2d');
       if (!ctx) return;
 
       ctx.clearRect(0, 0, out.width, out.height);
-      ctx.drawImage(base, 0, 0);
+      ctx.drawImage(displaySource, 0, 0);
 
       const strokeBase = Math.max(2, Math.round(Math.max(out.width, out.height) / 400));
+      const showingRectified = !inCropMode && Boolean(rectifiedCanvasRef.current);
 
-      if (drawOverlay && snap) {
-        const ox = snap.offsetX;
-        const oy = snap.offsetY;
+      if (drawOverlay && snap && (!inCropMode || !rectifiedCanvasRef.current)) {
+        const ox = showingRectified ? 0 : snap.offsetX;
+        const oy = showingRectified ? 0 : snap.offsetY;
 
         // Draw reconstructed table column/row dividers
         ctx.save();
@@ -291,8 +310,8 @@ export default function ImageToExcelTool({
   );
 
   useEffect(() => {
-    paintPreview(snapshot, colDividers, rowDividers, cropRect, showOverlay);
-  }, [snapshot, colDividers, rowDividers, cropRect, showOverlay, paintPreview]);
+    paintPreview(snapshot, colDividers, rowDividers, cropRect, showOverlay, cropMode);
+  }, [snapshot, colDividers, rowDividers, cropRect, showOverlay, cropMode, paintPreview]);
 
   // Real-time re-clustering when user adjusts Column Gap Sensitivity or Border Alignment
   const applyReconstruction = useCallback(
@@ -330,6 +349,7 @@ export default function ImageToExcelTool({
       setColDividers([]);
       setRowDividers([]);
       setHasDetectedBorders(false);
+      setWasAutoRectified(false);
       setIsManuallyEdited(false);
       setUsedCompatEngine(false);
       setElapsedMs(null);
@@ -370,7 +390,7 @@ export default function ImageToExcelTool({
           return;
         }
         baseCanvasRef.current = canvas;
-        requestAnimationFrame(() => paintPreview(null, [], [], null, showOverlay));
+        requestAnimationFrame(() => paintPreview(null, [], [], null, showOverlay, false));
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -488,21 +508,37 @@ export default function ImageToExcelTool({
     setRunning(true);
     setError(null);
     setUsedCompatEngine(false);
+    setWasAutoRectified(false);
     setElapsedMs(null);
     setProgress(4);
     const t0 = performance.now();
     setStatusLabel(
-      locale === 'zh' ? '正在分析表格边框线条...' : 'Analyzing table grid lines...'
+      locale === 'zh' ? '正在检测表格倾斜角度与边框线条...' : 'Checking table perspective & grid lines...'
     );
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
 
-    const { canvas, offsetX, offsetY } = getActiveImageCanvas();
-    const isTempCrop = canvas !== baseCanvasRef.current;
+    const { canvas: activeCanvas, offsetX, offsetY } = getActiveImageCanvas();
+    const isTempCrop = activeCanvas !== baseCanvasRef.current;
+    releaseRectifiedCanvas();
 
     try {
-      // 1. Fast pure-TS visual grid line detection (< 15ms)
-      const gridLines = detectTableGridLines(canvas);
-      setProgress(10);
+      // 1. Auto-rectify skewed/trapezoidal photographed paper tables (0° digital screenshots are untouched!)
+      let workCanvas: HTMLCanvasElement = activeCanvas;
+      let rectifiedFlag = false;
+      if (autoDeskew) {
+        const rectRes = autoRectifyTableCanvas(activeCanvas);
+        if (rectRes.rectified) {
+          workCanvas = rectRes.canvas;
+          rectifiedCanvasRef.current = rectRes.canvas;
+          rectifiedFlag = true;
+          setWasAutoRectified(true);
+          setCropMode(false);
+        }
+      }
+
+      // 2. Fast pure-TS adaptive visual grid line detection on upright table
+      const gridLines = detectTableGridLines(workCanvas);
+      setProgress(12);
 
       const stageText = (stage: string, detail?: string) => {
         if (stage === 'compat-fallback') {
@@ -526,15 +562,21 @@ export default function ImageToExcelTool({
           : `Recognizing cell text${detail ? ` (${detail})` : ''}...`;
       };
 
-      // 2. Prepare OCR-optimized canvas:
-      // - On Android 7-9 non-SIMD fallback (Tesseract), erase solid grid lines so Tesseract doesn't mistake borders for "|", "[", "]"
-      // - On modern SIMD devices, Turbo PP-OCRv4 runs directly at crisp native/1280px resolution (zero wasteful upscaling!)
+      // 3. Prepare OCR-optimized canvas:
+      // - Enhance dim photographed paper contrast (auto-skips bright digital screenshots & dark UIs)
+      // - On Android 7-9 non-SIMD fallback (Tesseract), erase solid grid lines so borders aren't read as "|" / "["
       const isNonSimd = !supportsWasmSimd();
-      let ocrCanvas: HTMLCanvasElement = canvas;
+      const contrastRes = enhancePaperContrastForOcr(workCanvas);
+      let ocrCanvas: HTMLCanvasElement = contrastRes.canvas;
+      let tempBorderErased: HTMLCanvasElement | null = null;
 
       if (isNonSimd && (gridLines.horizontal.length > 0 || gridLines.vertical.length > 0)) {
-        ocrCanvas = createBorderErasedCanvas(canvas, gridLines);
+        tempBorderErased = createBorderErasedCanvas(ocrCanvas, gridLines);
+        ocrCanvas = tempBorderErased;
       }
+
+      const isMobile = typeof window !== 'undefined' && window.innerWidth <= 768;
+      const isDenseTable = gridLines.horizontal.length >= 12 || gridLines.vertical.length >= 7;
 
       let res: Awaited<ReturnType<typeof runPaddleOcrOnCanvas>>;
       try {
@@ -542,15 +584,24 @@ export default function ImageToExcelTool({
           ocrCanvas,
           minConfidence / 100,
           (pct, st, detail) => {
-            setProgress(Math.max(10, Math.min(96, Math.round(10 + pct * 0.86))));
+            setProgress(Math.max(12, Math.min(96, Math.round(12 + pct * 0.84))));
             setStatusLabel(stageText(st, detail));
           },
-          { tesseractPsm: '6' }
+          {
+            tesseractPsm: '6',
+            maxDetSide: isMobile ? 1280 : isDenseTable ? 1664 : 1408,
+            targetMinDetSide: isDenseTable ? (isMobile ? 1152 : 1408) : undefined,
+            splitGridLines: useDetectedBorders ? gridLines : undefined,
+          }
         );
       } finally {
-        if (ocrCanvas !== canvas) {
-          ocrCanvas.width = 0;
-          ocrCanvas.height = 0;
+        if (tempBorderErased) {
+          tempBorderErased.width = 0;
+          tempBorderErased.height = 0;
+        }
+        if (contrastRes.enhanced && contrastRes.canvas !== workCanvas) {
+          contrastRes.canvas.width = 0;
+          contrastRes.canvas.height = 0;
         }
       }
 
@@ -563,10 +614,10 @@ export default function ImageToExcelTool({
       const nextSnap: RecognitionSnapshot = {
         lines: res.lines,
         gridLines,
-        imgW: canvas.width,
-        imgH: canvas.height,
-        offsetX,
-        offsetY,
+        imgW: workCanvas.width,
+        imgH: workCanvas.height,
+        offsetX: rectifiedFlag ? 0 : offsetX,
+        offsetY: rectifiedFlag ? 0 : offsetY,
       };
       setSnapshot(nextSnap);
       applyReconstruction(nextSnap, colGapSensitivity, useDetectedBorders);
@@ -588,8 +639,8 @@ export default function ImageToExcelTool({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (isTempCrop) {
-        canvas.width = 0;
-        canvas.height = 0;
+        activeCanvas.width = 0;
+        activeCanvas.height = 0;
       }
       setRunning(false);
     }
@@ -722,6 +773,7 @@ export default function ImageToExcelTool({
     setColDividers([]);
     setRowDividers([]);
     setHasDetectedBorders(false);
+    setWasAutoRectified(false);
     setIsManuallyEdited(false);
     setUsedCompatEngine(false);
     setElapsedMs(null);
@@ -958,28 +1010,47 @@ export default function ImageToExcelTool({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={useDetectedBorders}
-                  disabled={running}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setUseDetectedBorders(checked);
-                    if (snapshot && isManuallyEdited) {
-                      applyReconstruction(snapshot, colGapSensitivity, checked);
-                    }
-                  }}
-                  className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                />
-                <span>{locale === 'zh' ? '优先对齐检测到的表格框线' : 'Snap to visual borders'}</span>
-              </label>
-              {hasDetectedBorders && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
-                  <Grid2x2Check className="h-3 w-3" />
-                  {locale === 'zh' ? '已识别框线' : 'Grid detected'}
-                </span>
-              )}
+              <div className="flex flex-col gap-1.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={autoDeskew}
+                    disabled={running}
+                    onChange={(e) => setAutoDeskew(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>{locale === 'zh' ? '自动透视拉正歪斜拍照表格' : 'Auto-deskew photographed tables'}</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={useDetectedBorders}
+                    disabled={running}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setUseDetectedBorders(checked);
+                      if (snapshot && isManuallyEdited) {
+                        applyReconstruction(snapshot, colGapSensitivity, checked);
+                      }
+                    }}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>{locale === 'zh' ? '优先对齐检测到的表格框线' : 'Snap to visual borders'}</span>
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {wasAutoRectified && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    {locale === 'zh' ? '已自动拉正' : 'Deskewed'}
+                  </span>
+                )}
+                {hasDetectedBorders && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                    <Grid2x2Check className="h-3 w-3" />
+                    {locale === 'zh' ? '已识别框线' : 'Grid detected'}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div>

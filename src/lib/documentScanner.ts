@@ -1210,60 +1210,210 @@ export function refineQuadOnImageData(
   return isConvexQuad(quad) && hasReasonableAngles(quad) ? quad : coarseCorners;
 }
 
-/** Test an automatic crop on both sides of each proposed paper edge. A form's
- * printed border has the same paper several pixels inside and outside it. */
-function hasPaperBoundary(quad: QuadCorners, pixels: Uint8ClampedArray, w: number, h: number): boolean {
-  const gap = Math.max(3, Math.min(w, h) * 0.014);
-  let visible = 0, supported = 0;
-  for (let side = 0; side < 4; side++) {
-    const a = quad[side], b = quad[(side + 1) % 4];
-    const dx = (b.x - a.x) * w, dy = (b.y - a.y) * h;
-    const length = Math.max(1, Math.hypot(dx, dy));
-    const nx = -dy / length, ny = dx / length;
-    let checked = 0, matches = 0;
-    for (let k = 2; k <= 22; k++) {
-      const x = a.x * w + dx * k / 24, y = a.y * h + dy * k / 24;
-      if (x < 2 * gap * Math.abs(nx) + 1 || x >= w - 2 * gap * Math.abs(nx) - 1 ||
-          y < 2 * gap * Math.abs(ny) + 1 || y >= h - 2 * gap * Math.abs(ny) - 1) continue;
-      checked++;
-      const at = (offset: number) =>
-        4 * (Math.round(y + offset * ny) * w + Math.round(x + offset * nx));
-      const i1 = at(gap), o1 = at(-gap), i2 = at(2 * gap), o2 = at(-2 * gap);
-      let step = 0;
-      for (let c = 0; c < 3; c++) {
-        const near = pixels[i1 + c] - pixels[o1 + c], far = pixels[i2 + c] - pixels[o2 + c];
-        if (near * far > 0) step += Math.min(Math.abs(near), Math.abs(far));
-      }
-      if (step >= 36) matches++;
-    }
-    if (checked < 10) continue; // A photo edge can coincide with the sheet.
-    visible++;
-    if (matches >= 0.55 * checked) supported++;
-  }
-  return supported >= Math.max(1, Math.ceil(visible * 0.65));
+export function isFullFrameQuad(quad: QuadCorners): boolean {
+  return (
+    Math.abs(quad[0].x) < 1e-4 &&
+    Math.abs(quad[0].y) < 1e-4 &&
+    Math.abs(quad[1].x - 1) < 1e-4 &&
+    Math.abs(quad[1].y) < 1e-4 &&
+    Math.abs(quad[2].x - 1) < 1e-4 &&
+    Math.abs(quad[2].y - 1) < 1e-4 &&
+    Math.abs(quad[3].x) < 1e-4 &&
+    Math.abs(quad[3].y - 1) < 1e-4
+  );
 }
 
-/** Refine only automatic corners. A manually placed corner remains authoritative. */
-export function detectDocumentCorners(source: HTMLCanvasElement, fallback = FULL_FRAME_CORNERS): QuadCorners {
-  const coarse = detectDocumentCornersDetailed(source, 280);
-  if (!coarse.found && fallback === FULL_FRAME_CORNERS) return fallback;
-  const scale = Math.min(1, 960 / Math.max(source.width, source.height));
+/**
+ * Validates that a detected quadrilateral sits on a genuine physical paper boundary
+ * rather than an internal printed table/form box inside a full-frame sheet of paper.
+ *
+ * Uses 3-point tangent max-luma sampling to ignore dark printed text near margins,
+ * recognizes subtle light-desk contrast, chromaticity/warmth shifts, and asymmetric
+ * paper-edge drop shadows (white paper on white/sunlit desk or stacked sheets), and
+ * never rejects quads whose edges closely hug the photo frame (`visible === 0`).
+ */
+export function isValidPaperBoundary(
+  quad: QuadCorners,
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number
+): boolean {
+  const minDim = Math.min(w, h);
+  if (minDim < 32) return true;
+
+  // Compensate slightly for refineQuadOnImageData's ~0.4% inward trim so outside probes
+  // stay clear of curled paper lips while remaining well beyond 1-2px printed ink rules.
+  const offNearIn = Math.max(2, Math.round(minDim * 0.009));
+  const offNearOut = Math.max(3, Math.round(minDim * 0.014));
+  const offFarIn = Math.max(4, Math.round(minDim * 0.02));
+  const offFarOut = Math.max(5, Math.round(minDim * 0.026));
+  const tangStep = Math.max(1, Math.round(minDim * 0.005));
+
+  const samplePaperAt = (cx: number, cy: number, tx: number, ty: number) => {
+    let bestR = 0;
+    let bestG = 0;
+    let bestB = 0;
+    let bestLum = -1;
+    for (let s = -1; s <= 1; s++) {
+      const px = Math.max(0, Math.min(w - 1, Math.round(cx + s * tangStep * tx)));
+      const py = Math.max(0, Math.min(h - 1, Math.round(cy + s * tangStep * ty)));
+      const idx = (py * w + px) * 4;
+      const r = pixels[idx];
+      const g = pixels[idx + 1];
+      const b = pixels[idx + 2];
+      const lum = r * 0.299 + g * 0.587 + b * 0.114;
+      if (lum > bestLum) {
+        bestLum = lum;
+        bestR = r;
+        bestG = g;
+        bestB = b;
+      }
+    }
+    const mx = bestR > bestG ? (bestR > bestB ? bestR : bestB) : bestG > bestB ? bestG : bestB;
+    const mn = bestR < bestG ? (bestR < bestB ? bestR : bestB) : bestG < bestB ? bestG : bestB;
+    const sat = mx > 12 ? (mx - mn) / mx : 0;
+    const sum = bestR + bestG + bestB;
+    const warm = (bestR - bestB) / (sum > 18 ? sum : 18);
+    return { r: bestR, g: bestG, b: bestB, lum: bestLum, sat, warm };
+  };
+
+  let visible = 0;
+  let supported = 0;
+
+  for (let side = 0; side < 4; side++) {
+    const a = quad[side];
+    const b = quad[(side + 1) % 4];
+    const dx = (b.x - a.x) * w;
+    const dy = (b.y - a.y) * h;
+    const length = Math.max(1, Math.hypot(dx, dy));
+    // Clockwise [TL, TR, BR, BL]: (nx, ny) points INWARD into the paper, (tx, ty) along edge
+    const tx = dx / length;
+    const ty = dy / length;
+    const nx = -dy / length;
+    const ny = dx / length;
+
+    const padX = offFarOut * Math.abs(nx) + tangStep * Math.abs(tx) + 1;
+    const padY = offFarOut * Math.abs(ny) + tangStep * Math.abs(ty) + 1;
+
+    let checked = 0;
+    let matches = 0;
+    for (let k = 2; k <= 22; k++) {
+      const x = a.x * w + (dx * k) / 24;
+      const y = a.y * h + (dy * k) / 24;
+      if (x < padX || x >= w - padX || y < padY || y >= h - padY) continue;
+      checked++;
+
+      const in1 = samplePaperAt(x + offNearIn * nx, y + offNearIn * ny, tx, ty);
+      const in2 = samplePaperAt(x + offFarIn * nx, y + offFarIn * ny, tx, ty);
+      const out1 = samplePaperAt(x - offNearOut * nx, y - offNearOut * ny, tx, ty);
+      const out2 = samplePaperAt(x - offFarOut * nx, y - offFarOut * ny, tx, ty);
+
+      if (in1.lum < 60 && in2.lum < 60) continue;
+
+      const lumDropNear = in1.lum - out1.lum;
+      const lumDropFar = in2.lum - out2.lum;
+      const rgbDiffNear =
+        Math.abs(in1.r - out1.r) + Math.abs(in1.g - out1.g) + Math.abs(in1.b - out1.b);
+      const rgbDiffFar =
+        Math.abs(in2.r - out2.r) + Math.abs(in2.g - out2.g) + Math.abs(in2.b - out2.b);
+
+      const warmDiffFar = Math.abs(in2.warm - out2.warm);
+      const satJumpFar = out2.sat - in2.sat;
+      const chromaScore = Math.max(0, satJumpFar) * 280 + warmDiffFar * 450;
+
+      // Guard against locking onto a shaded grey table header/box inside white paper:
+      // if the outside strip is notably brighter AND neutral white paper, reject as color step.
+      const brighterWhitePaperOutside =
+        out2.lum > in2.lum + 8 && out2.sat < 0.095 && Math.abs(out2.warm) < 0.035;
+
+      const sustainedLumDrop = lumDropNear >= 7 && lumDropFar >= 7;
+      const sustainedRgbStep = rgbDiffNear >= 20 && rgbDiffFar >= 20 && !brighterWhitePaperOutside;
+      const chromaStep = chromaScore >= 11 && !brighterWhitePaperOutside;
+      // Physical paper edge cast drop shadow (works for white paper on sunlit/white desk or stacked sheets)
+      const edgeDropShadow = lumDropNear >= 12 && in1.lum >= 110;
+
+      if (sustainedLumDrop || sustainedRgbStep || chromaStep || edgeDropShadow) {
+        matches++;
+      }
+    }
+
+    if (checked < 8) continue; // Edge hugs the photo border.
+    visible++;
+    if (matches >= 0.45 * checked) supported++;
+  }
+
+  // If all 4 edges closely hug the photo border, it cannot be an internal printed frame.
+  if (visible === 0) return true;
+  return supported >= Math.max(1, Math.ceil(visible * 0.5));
+}
+
+export interface DetectDocumentCornersOptions {
+  /** Relax internal-border suppression (used when user explicitly clicks Auto Detect). */
+  relaxed?: boolean;
+}
+
+/**
+ * High-accuracy document corner detection with status flag.
+ * Tries 280px then 200px (matching live-preview scale), refines on 960px pixels,
+ * validates against internal printed table frames, and refines live-camera fallback if needed.
+ */
+export function detectDocumentCornersWithStatus(
+  source: HTMLCanvasElement,
+  fallback: QuadCorners = FULL_FRAME_CORNERS,
+  options: DetectDocumentCornersOptions = {}
+): { corners: QuadCorners; found: boolean } {
+  const { relaxed = false } = options;
+  let coarse = detectDocumentCornersDetailed(source, 280);
+  if (!coarse.found) {
+    // Parity fallback with 200px live-camera probe scale
+    coarse = detectDocumentCornersDetailed(source, 200);
+  }
+  const hasUsableFallback = !isFullFrameQuad(fallback);
+  if (!coarse.found && !hasUsableFallback) {
+    return { corners: FULL_FRAME_CORNERS, found: false };
+  }
+
+  const scale = Math.min(1, 960 / Math.max(1, source.width, source.height));
   const probe = document.createElement('canvas');
   const w = (probe.width = Math.max(1, Math.round(source.width * scale)));
   const h = (probe.height = Math.max(1, Math.round(source.height * scale)));
   const ctx = probe.getContext('2d', { willReadFrequently: true });
-  if (!ctx || Math.min(w, h) < 48) return fallback;
+  if (!ctx || Math.min(w, h) < 48) {
+    return hasUsableFallback
+      ? { corners: fallback, found: true }
+      : { corners: FULL_FRAME_CORNERS, found: false };
+  }
   ctx.drawImage(source, 0, 0, w, h);
   const pixels = ctx.getImageData(0, 0, w, h).data;
   probe.width = probe.height = 0;
+
   if (coarse.found) {
     const refined = refineQuadOnImageData(coarse.corners, pixels, w, h, 0.0042);
-    if (hasPaperBoundary(refined, pixels, w, h)) return refined;
+    if (relaxed || isValidPaperBoundary(refined, pixels, w, h)) {
+      return { corners: refined, found: true };
+    }
   }
-  // A live preview can also lock onto an internal table. Verify it before
-  // committing the crop when the still image contradicts the preview.
-  return fallback !== FULL_FRAME_CORNERS && hasPaperBoundary(fallback, pixels, w, h)
-    ? fallback : FULL_FRAME_CORNERS;
+
+  if (hasUsableFallback) {
+    const refinedFallback = refineQuadOnImageData(fallback, pixels, w, h, 0.0042);
+    if (relaxed || isValidPaperBoundary(refinedFallback, pixels, w, h)) {
+      return { corners: refinedFallback, found: true };
+    }
+    if (isValidPaperBoundary(fallback, pixels, w, h)) {
+      return { corners: fallback, found: true };
+    }
+  }
+
+  return { corners: FULL_FRAME_CORNERS, found: false };
+}
+
+/** Refine only automatic corners. A manually placed corner remains authoritative. */
+export function detectDocumentCorners(
+  source: HTMLCanvasElement,
+  fallback: QuadCorners = FULL_FRAME_CORNERS,
+  options?: DetectDocumentCornersOptions
+): QuadCorners {
+  return detectDocumentCornersWithStatus(source, fallback, options).corners;
 }
 
 /** Computes mean absolute luminance difference (0..255) between two tiny grayscale thumbnails for page-turn detection */
@@ -1384,10 +1534,17 @@ export function warpPerspectiveDocument(
       dstH = dstW / ratio;
     }
   }
-  // Keep native detail and bound peak memory on a phone. Enlarging a low-res
-  // photo before enhancement only magnifies sensor noise.
-  const scale = Math.min(1, maxOutputSide / Math.max(1, dstW, dstH),
-    Math.sqrt(SCAN_MAX_PIXELS / Math.max(1, dstW * dstH)));
+  // Keep native detail and bound peak memory on a phone. When a slip or cropped region
+  // is moderately small (420..1450px long side), apply a gentle Catmull-Rom bicubic lift
+  // (up to 1.45x, capped at 1600px) so Stage 2 optical deconvolution renders crisp glyph edges.
+  const rawLong = Math.max(1, dstW, dstH);
+  const upscaleBoost =
+    rawLong >= 420 && rawLong < 1450 ? Math.min(1.45, 1600 / rawLong) : 1;
+  const scale = Math.min(
+    upscaleBoost,
+    maxOutputSide / rawLong,
+    Math.sqrt(SCAN_MAX_PIXELS / Math.max(1, dstW * dstH))
+  );
   dstW = Math.max(1, Math.round(dstW * scale));
   dstH = Math.max(1, Math.round(dstH * scale));
 
@@ -1944,8 +2101,8 @@ function ensureStage1Cache(cache: FlatScanCache): void {
     }
   }
 
-  const rOptic = Math.max(2, Math.min(4, Math.round(Math.max(w, h) / 780)));
-  const blurOptic = boxBlurFloat(rawNormLum, w, h, rOptic);
+  const rOptic = Math.max(2, Math.min(4, Math.round(Math.max(w, h) / 680)));
+  const blurOptic = boxBlurFloat(boxBlurFloat(rawNormLum, w, h, rOptic), w, h, rOptic);
   const softness = scanSoftness(rawNormLum, w, h);
 
   // Build ink-protected fine crease envelope ONCE per warped page using sparse missing-cell frontier diffusion
@@ -1981,9 +2138,9 @@ function ensureStage1Cache(cache: FlatScanCache): void {
           const fine = v - near;
           const wide = v - blurOptic[p];
           const shift =
-            fine > -4 && fine < 4 && wide > -6 && wide < 6
+            fine > -3.2 && fine < 3.2 && wide > -4.2 && wide < 4.2
               ? -fine * 0.45
-              : Math.max(-24, Math.min(18, fine * 0.5 + wide * 0.25));
+              : Math.max(-42, Math.min(28, fine * 0.65 + wide * 0.65));
           const lv = v + shift;
           if (lv > mx) mx = lv;
           if (lv < mn) mn = lv;
@@ -2154,8 +2311,10 @@ export function applyScanFilter(
 
     const luma = new Uint8Array(count);
     const examMode = filter === 'photocopy';
-    const baseFineGain = 0.15 + 0.26 * s;
-    const negClampBase = examMode ? -23 : -13;
+    // Restore studio-crisp baseline optical deconvolution (v1.3.1 strength) + softness adaptive boost
+    const baseFineGain = 0.42 + 0.34 * s;
+    const baseWideGain = 0.48 + 0.42 * s;
+    const negClampBase = examMode ? -56 : -48;
     const wMax = w - 1;
     const hMax = h - 1;
 
@@ -2192,13 +2351,20 @@ export function applyScanFilter(
             (sVals[sry1 + sk0] * sdx1 + sVals[sry1 + sk1] * sdx) * sdy) *
           s;
         let shift: number;
-        if (fine > -4 && fine < 4 && wide > -6 && wide < 6) {
+        if (fine > -3.2 && fine < 3.2 && wide > -4.2 && wide < 4.2) {
+          // Gentle sensor-grain smoothing on flat paper
           shift = -fine * 0.45;
         } else {
-          const detail = fine * (baseFineGain + 1.2 * soft) + wide * (0.09 + 0.54 * soft);
-          const lo = negClampBase - 35 * soft;
-          const hi = 9 + 27 * soft;
-          shift = detail < lo ? lo : detail > hi ? hi : detail;
+          const detail = fine * (baseFineGain + 0.55 * soft) + wide * (baseWideGain + 0.4 * soft);
+          if (detail < 0) {
+            const lo = negClampBase - 16 * soft;
+            shift = detail < lo ? lo : detail;
+          } else {
+            // Open narrow white intra-character gaps while tapering near paper white to avoid halos
+            const haloGuard = v <= 205 ? 1.0 : Math.max(0.12, (242 - v) / 37);
+            const hi = (32 + 12 * soft) * haloGuard;
+            shift = detail > hi ? hi : detail;
+          }
         }
 
         const fdx = fxf[x], fdx1 = 1 - fdx;
@@ -2225,8 +2391,8 @@ export function applyScanFilter(
     // Stage 4: Adaptive Local-Ink Calibration + Smooth Fractional-Coverage Tone Mapping
     const ink = estimateInk(luma);
     const exam = filter === 'photocopy';
-    const baseBlack = Math.min(exam ? 138 : 110, ink * (0.60 + 0.44 * s) + (exam ? 24 : 5) * s);
-    const white = 251 - (exam ? 23 : 11) * s;
+    const baseBlack = Math.min(exam ? 138 : 112, ink * (0.62 + 0.44 * s) + (exam ? 24 : 8) * s);
+    const white = 238 - (exam ? 22 : 14) * s;
 
     const inkStep = Math.max(16, Math.round(Math.max(w, h) / 52));
     const iw = Math.max(2, Math.ceil(w / inkStep));
@@ -2262,8 +2428,8 @@ export function applyScanFilter(
     const iY = buildAxisLookup(h, ih, true);
     const ix0 = iX.i0, ix1 = iX.i1, ixf = iX.frac;
     const iy0 = iY.i0, iy1 = iY.i1, iyf = iY.frac;
-    const maxLiftCap = exam ? 142 : 118;
-    const liftWeight = exam ? 0.75 : 0.32;
+    const maxLiftCap = exam ? 142 : 124;
+    const liftWeight = exam ? 0.88 : 0.72;
     const isMagic = filter === 'magic';
 
     for (let y = 0; y < h; y++) {

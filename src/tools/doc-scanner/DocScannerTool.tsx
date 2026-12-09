@@ -45,7 +45,10 @@ import {
   computeThumbMotion,
   detectDocumentCorners,
   detectDocumentCornersDetailed,
+  detectDocumentCornersWithStatus,
   FULL_FRAME_CORNERS,
+  isFullFrameQuad,
+  isValidPaperBoundary,
   refineQuadOnImageData,
   rotateCanvas90,
   rotateCorners90CW,
@@ -86,6 +89,7 @@ function ScanPagePreview({ page, locale }: { page: ScannedPage; locale: string }
     const host = surface.current;
     if (!host) return;
     canvas.style.width = zoomed ? `${canvas.width / (window.devicePixelRatio || 1)}px` : '100%';
+    canvas.style.height = zoomed ? `${canvas.height / (window.devicePixelRatio || 1)}px` : 'auto';
     canvas.className = zoomed ? 'block max-w-none' : 'block max-h-[70vh] object-contain';
     canvas.setAttribute('role', 'img');
     canvas.setAttribute('aria-label', page.name);
@@ -462,6 +466,114 @@ function nextFrame(): Promise<void> {
   });
 }
 
+/** Fast (~1ms) 140px exposure & Laplacian edge-sharpness probe used to compare
+ * Android ImageCapture stills against the frozen live video frame. */
+function probeCanvasQuality(source: HTMLCanvasElement): {
+  meanLum: number;
+  p85Lum: number;
+  sharpness: number;
+} {
+  const maxSide = 140;
+  const scale = Math.min(1, maxSide / Math.max(1, source.width, source.height));
+  const w = Math.max(16, Math.round(source.width * scale));
+  const h = Math.max(16, Math.round(source.height * scale));
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { meanLum: 128, p85Lum: 180, sharpness: 1 };
+  ctx.drawImage(source, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h).data;
+  c.width = c.height = 0;
+
+  const n = w * h;
+  const lum = new Uint8Array(n);
+  const hist = new Int32Array(256);
+  let sumLum = 0;
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const lv = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2] + 128) >>> 8;
+    lum[p] = lv;
+    hist[lv]++;
+    sumLum += lv;
+  }
+
+  let acc = 0;
+  let p85Lum = 180;
+  const target85 = n * 0.85;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= target85) {
+      p85Lum = v;
+      break;
+    }
+  }
+
+  let lapSum = 0;
+  let lapCnt = 0;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const p = row + x;
+      const lap = Math.abs(
+        lum[p - 1] + lum[p + 1] + lum[p - w] + lum[p + w] - 4 * lum[p]
+      );
+      if (lap > 10) {
+        lapSum += lap;
+        lapCnt++;
+      }
+    }
+  }
+  const sharpness = lapCnt > 12 ? lapSum / lapCnt : 0;
+  return { meanLum: sumLum / Math.max(1, n), p85Lum, sharpness };
+}
+
+/** Non-destructive display brightness lift for dim raw captures in the 4-corner crop preview. */
+function brightenCropDisplayCanvas(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const hist = new Int32Array(256);
+  const totalPx = w * h;
+  const step = totalPx > 300_000 ? 6 : 2;
+  let samples = 0;
+  for (let p = 0; p < totalPx; p += step) {
+    const i = p * 4;
+    const lv = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2] + 128) >>> 8;
+    hist[lv]++;
+    samples++;
+  }
+  let acc = 0;
+  let p85 = 215;
+  const target85 = samples * 0.85;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= target85) {
+      p85 = v;
+      break;
+    }
+  }
+  // Only brighten genuinely dim photos (e.g. indoor under-exposed Android still captures)
+  if (p85 >= 204 || p85 < 40) return;
+
+  const gain = Math.min(1.42, 220 / p85);
+  const gamma = Math.max(0.82, 1 - (gain - 1) * 0.38);
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    // Gentle highlight-preserving gamma + gain curve (keeps white paper bright without clipping text)
+    const lifted = Math.pow(v / 255, gamma) * 255 * (0.72 + 0.28 * gain);
+    lut[v] = lifted >= 255 ? 255 : lifted <= 0 ? 0 : Math.round(lifted);
+  }
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] = lut[d[i]];
+    d[i + 1] = lut[d[i + 1]];
+    d[i + 2] = lut[d[i + 2]];
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 function defaultDocTitle(locale: 'en' | 'zh'): string {
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -597,6 +709,8 @@ export default function DocScannerTool({
   const draggingCornerRef = useRef<number | null>(null);
   const cropBaseRef = useRef<{ raw: HTMLCanvasElement; scaled: HTMLCanvasElement } | null>(null);
   const cropRafRef = useRef<number | null>(null);
+  const [autoDetectHint, setAutoDetectHint] = useState<{ found: boolean; text: string } | null>(null);
+  const autoDetectHintTimerRef = useRef<number | null>(null);
 
   // CamScanner-style Wide-FOV Live Camera state (default: manual shutter + single page; user toggles batch/auto on demand!)
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -741,7 +855,7 @@ export default function DocScannerTool({
         setActiveDocTitle(defaultDocTitle(locale));
       }
       const detected = explicitCorners ?? detectDocumentCorners(rawCanvas);
-      const tableAxes = detected === FULL_FRAME_CORNERS ? estimateTableAxes(rawCanvas) : undefined;
+      const tableAxes = isFullFrameQuad(detected) ? estimateTableAxes(rawCanvas) : undefined;
       const chosenFilter: ScanFilterId = filterOverride || preferredPresetRef.current;
       const defaultStrength = chosenFilter === 'bw' || chosenFilter === 'photocopy' ? 68 : 65;
 
@@ -1127,11 +1241,15 @@ export default function DocScannerTool({
     if (!selectedPage) return;
     setOcrText(savedNotes[selectedPage.id] ?? null);
     setSliderStrength(selectedPage.strength);
+    setAutoDetectHint(null);
   }, [selectedPage, savedNotes]);
 
   useUnmountCleanup(() => {
     if (strengthDebounceRef.current !== null) {
       window.clearTimeout(strengthDebounceRef.current);
+    }
+    if (autoDetectHintTimerRef.current !== null) {
+      window.clearTimeout(autoDetectHintTimerRef.current);
     }
     if (cropRafRef.current !== null) {
       cancelAnimationFrame(cropRafRef.current);
@@ -1171,19 +1289,68 @@ export default function DocScannerTool({
         let fullCanvas = frame;
         const track = stream.getVideoTracks()[0];
         const ImageCaptureCtor = (window as unknown as {
-          ImageCapture?: new (t: MediaStreamTrack) => { takePhoto: () => Promise<Blob> };
+          ImageCapture?: new (t: MediaStreamTrack) => {
+            getPhotoCapabilities?: () => Promise<{
+              imageWidth?: { min: number; max: number };
+              imageHeight?: { min: number; max: number };
+            }>;
+            takePhoto: (settings?: { imageWidth?: number; imageHeight?: number }) => Promise<Blob>;
+          };
         }).ImageCapture;
         if (track?.readyState === 'live' && ImageCaptureCtor) {
           try {
+            const ic = new ImageCaptureCtor(track);
+            let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
+            if (typeof ic.getPhotoCapabilities === 'function') {
+              try {
+                const caps = await Promise.race([
+                  ic.getPhotoCapabilities(),
+                  new Promise<null>((res) => window.setTimeout(() => res(null), 500)),
+                ]);
+                if (caps?.imageWidth?.max && caps?.imageHeight?.max) {
+                  photoSettings = {
+                    imageWidth: Math.max(caps.imageWidth.min, Math.min(3600, caps.imageWidth.max)),
+                    imageHeight: Math.max(caps.imageHeight.min, Math.min(3600, caps.imageHeight.max)),
+                  };
+                }
+              } catch {
+                // ignore unsupported capabilities query
+              }
+            }
+            const capturePhoto = () =>
+              photoSettings
+                ? ic.takePhoto(photoSettings).catch(() => ic.takePhoto())
+                : ic.takePhoto();
             const photo = await Promise.race([
-              new ImageCaptureCtor(track).takePhoto(),
+              capturePhoto(),
               new Promise<never>((_, reject) => {
                 timer = window.setTimeout(() => reject(new Error('Photo timeout')), 3500);
               }),
             ]);
             if (streamRef.current !== stream) return;
             const still = await blobOrFileToCanvas(photo);
-            if (Math.max(still.width, still.height) >= Math.max(frame.width, frame.height) * 0.9) {
+            const frameLong = Math.max(frame.width, frame.height);
+            const stillLong = Math.max(still.width, still.height);
+            const sameOrientation =
+              (still.width >= still.height) === (frame.width >= frame.height);
+            const frameQ = probeCanvasQuality(frame);
+            const stillQ = probeCanvasQuality(still);
+            const notSeverelyDark = stillQ.p85Lum >= 85 || stillQ.meanLum >= frameQ.meanLum * 0.55;
+            const notMotionBlurred =
+              frameQ.sharpness <= 1 ||
+              stillQ.sharpness >= frameQ.sharpness * 0.62 ||
+              stillLong >= frameLong * 1.45;
+            // On Android phones where live preview is tight 4:3 landscape but takePhoto() jumps
+            // to a zoomed-out 3:4 portrait full sensor (shrinking the paper to ~55% width & darkening it),
+            // only accept the opposite-orientation still if its short side still beats the preview's
+            // long side with comparable sharpness; otherwise keep the crisp, bright, exact-FOV frame!
+            const useStill = sameOrientation
+              ? stillLong >= frameLong * 0.95 && notSeverelyDark && notMotionBlurred
+              : (frameLong < 1100 && stillLong >= frameLong * 1.15 && notSeverelyDark) ||
+                (Math.min(still.width, still.height) >= frameLong * 1.35 &&
+                  stillQ.sharpness >= frameQ.sharpness * 0.72 &&
+                  notSeverelyDark);
+            if (useStill) {
               fullCanvas = still;
             } else {
               still.width = still.height = 0;
@@ -1193,9 +1360,14 @@ export default function DocScannerTool({
           }
         }
         if (streamRef.current !== stream) return;
-        // Still capture can change the field of view or EXIF orientation.
-        // Preview coordinates are valid only for the frozen video fallback.
-        const fallback = fullCanvas === frame ? lockedCorners : undefined;
+        // Preserve live-locked corners as fallback whenever the still shares the preview's FOV aspect
+        // (detectDocumentCorners will still re-detect fresh & refine on the full-res still pixels first).
+        const sameAspect =
+          Math.abs(
+            fullCanvas.width / Math.max(1, fullCanvas.height) -
+              frame.width / Math.max(1, frame.height)
+          ) < 0.08;
+        const fallback = fullCanvas === frame || sameAspect ? lockedCorners : undefined;
         const cornersToUse = detectDocumentCorners(fullCanvas, fallback);
         if (fullCanvas !== frame) frame.width = frame.height = 0;
         capturedThumbRef.current = thumb;
@@ -1480,23 +1652,28 @@ export default function DocScannerTool({
       prevThumbRef.current = currThumb;
 
       const det = detectDocumentCornersDetailed(probe, 200);
-      const refinedCorners = det.found
-        ? refineQuadOnImageData(det.corners, pCtx.getImageData(0, 0, pw, ph).data, pw, ph, 0.0032)
-        : det.corners;
+      const probePixels = det.found ? pCtx.getImageData(0, 0, pw, ph).data : null;
+      const rawRefined =
+        det.found && probePixels
+          ? refineQuadOnImageData(det.corners, probePixels, pw, ph, 0.0032)
+          : det.corners;
+      const foundValid =
+        det.found && probePixels !== null && isValidPaperBoundary(rawRefined, probePixels, pw, ph);
+      const refinedCorners = foundValid ? rawRefined : det.corners;
       const now = performance.now();
 
       let progressPct = 0;
 
       if (waitTurnRef.current) {
         const diffFromCaptured = computeThumbMotion(capturedThumbRef.current, currThumb);
-        if (diffFromCaptured > 16 || !det.found) {
+        if (diffFromCaptured > 16 || !foundValid) {
           waitTurnRef.current = false;
           stableStartMsRef.current = null;
-          setCameraStatus(det.found ? 'tracking' : 'searching');
+          setCameraStatus(foundValid ? 'tracking' : 'searching');
         } else {
           setCameraStatus('wait-turn');
         }
-      } else if (det.found) {
+      } else if (foundValid) {
         missedFrames = 0;
         const smoothed = smoothedCornersRef.current
           ? lerpCorners(smoothedCornersRef.current, refinedCorners, 0.4)
@@ -1555,7 +1732,7 @@ export default function DocScannerTool({
         oCtx.clearRect(0, 0, cw, ch);
 
         const drawQuad = smoothedCornersRef.current;
-        if (drawQuad && (det.found || missedFrames < 4)) {
+        if (drawQuad && (foundValid || missedFrames < 4)) {
           const containScale = Math.min(cw / vid.videoWidth, ch / vid.videoHeight);
           const dispW = vid.videoWidth * containScale;
           const dispH = vid.videoHeight * containScale;
@@ -1646,18 +1823,19 @@ export default function DocScannerTool({
           base.scaled.width = 0;
           base.scaled.height = 0;
         }
-        const maxSide = isMobile ? 840 : 1080;
+        const maxSide = isMobile ? 1680 : 1920;
         const scale = Math.min(1, maxSide / Math.max(1, raw.width, raw.height));
         const sw = Math.max(1, Math.round(raw.width * scale));
         const sh = Math.max(1, Math.round(raw.height * scale));
         const scaled = document.createElement('canvas');
         scaled.width = sw;
         scaled.height = sh;
-        const sCtx = scaled.getContext('2d');
+        const sCtx = scaled.getContext('2d', { willReadFrequently: true });
         if (sCtx) {
           sCtx.imageSmoothingEnabled = true;
-          sCtx.imageSmoothingQuality = 'medium';
+          sCtx.imageSmoothingQuality = 'high';
           sCtx.drawImage(raw, 0, 0, sw, sh);
+          brightenCropDisplayCanvas(scaled);
         }
         base = { raw, scaled };
         cropBaseRef.current = base;
@@ -1676,7 +1854,7 @@ export default function DocScannerTool({
 
       const pts = corners.map((c) => ({ x: c.x * w, y: c.y * h }));
       ctx.save();
-      ctx.fillStyle = 'rgba(11, 12, 15, 0.48)';
+      ctx.fillStyle = 'rgba(11, 12, 15, 0.30)';
       ctx.beginPath();
       ctx.rect(0, 0, w, h);
       ctx.moveTo(pts[0].x, pts[0].y);
@@ -1833,7 +2011,9 @@ export default function DocScannerTool({
     setProcessingPage(true);
     await nextFrame();
     try {
-      const tableAxes = finalCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
+      const tableAxes = isFullFrameQuad(finalCorners)
+        ? selectedPage.tableAxes ?? estimateTableAxes(selectedPage.rawCanvas)
+        : undefined;
       const flatCanvas = getFlat(selectedPage.rawCanvas, finalCorners);
       const enhancedCanvas = applyScanFilter(
         flatCanvas,
@@ -3210,11 +3390,38 @@ export default function DocScannerTool({
                           <button
                             type="button"
                             onClick={() => {
-                              const next = detectDocumentCorners(selectedPage.rawCanvas);
+                              const strictRes = detectDocumentCornersWithStatus(
+                                selectedPage.rawCanvas
+                              );
+                              const res = strictRes.found
+                                ? strictRes
+                                : detectDocumentCornersWithStatus(
+                                    selectedPage.rawCanvas,
+                                    FULL_FRAME_CORNERS,
+                                    { relaxed: true }
+                                  );
+                              const next = [...res.corners] as QuadCorners;
                               draftCornersRef.current = next;
                               setDraftCorners(next);
+                              if (autoDetectHintTimerRef.current !== null) {
+                                window.clearTimeout(autoDetectHintTimerRef.current);
+                              }
+                              setAutoDetectHint({
+                                found: res.found,
+                                text: res.found
+                                  ? locale === 'zh'
+                                    ? '已自动定位文档四边'
+                                    : 'Document edges detected'
+                                  : locale === 'zh'
+                                    ? '未识别到明显纸张边界，请手动拖动四角微调'
+                                    : 'No clear paper border found — drag corners manually',
+                              });
+                              autoDetectHintTimerRef.current = window.setTimeout(() => {
+                                autoDetectHintTimerRef.current = null;
+                                setAutoDetectHint(null);
+                              }, 2800);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 active:scale-[0.98] dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                           >
                             <Sparkles className="h-3.5 w-3.5 text-blue-500" />
                             <span>{locale === 'zh' ? '自动寻边' : 'Auto'}</span>
@@ -3222,10 +3429,12 @@ export default function DocScannerTool({
                           <button
                             type="button"
                             onClick={() => {
-                              draftCornersRef.current = FULL_FRAME_CORNERS;
-                              setDraftCorners(FULL_FRAME_CORNERS);
+                              const next = [...FULL_FRAME_CORNERS] as QuadCorners;
+                              draftCornersRef.current = next;
+                              setDraftCorners(next);
+                              setAutoDetectHint(null);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 active:scale-[0.98] dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                           >
                             <Maximize2 className="h-3.5 w-3.5" />
                             <span>{locale === 'zh' ? '全图' : 'Full'}</span>
@@ -3286,6 +3495,20 @@ export default function DocScannerTool({
                       )}
                     </div>
                   </div>
+
+                  {mode === 'crop' && autoDetectHint && (
+                    <div
+                      role="status"
+                      className={`mb-2.5 flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                        autoDetectHint.found
+                          ? 'border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span>{autoDetectHint.text}</span>
+                    </div>
+                  )}
 
                   <div className={mode === 'crop' ? "flex min-h-[300px] items-center justify-center rounded-xl bg-well-light p-2.5 dark:bg-well-dark" : "-mx-2 sm:mx-0"}>
                     {mode === 'crop' ? (

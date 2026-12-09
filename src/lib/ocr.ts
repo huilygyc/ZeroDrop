@@ -449,18 +449,22 @@ interface DetectedRect {
 
 async function runTurboDet(
   engine: TurboPaddleOcrEngine,
-  sourceCanvas: HTMLCanvasElement
+  sourceCanvas: HTMLCanvasElement,
+  customMaxDetSide?: number,
+  targetMinDetSide?: number
 ): Promise<DetectedRect[]> {
   const srcW = sourceCanvas.width;
   const srcH = sourceCanvas.height;
   const mobile = isMobileViewport();
-  const maxDetSide = mobile ? 960 : 1280;
+  const maxDetSide = customMaxDetSide ?? (mobile ? 960 : 1280);
   const maxDim = Math.max(srcW, srcH);
   const minDim = Math.min(srcW, srcH);
 
   let detScale = 1;
   if (maxDim > maxDetSide) {
     detScale = maxDetSide / maxDim;
+  } else if (targetMinDetSide && maxDim < targetMinDetSide) {
+    detScale = Math.min(1.8, targetMinDetSide / Math.max(1, maxDim));
   } else if (minDim < 280) {
     detScale = Math.min(2.0, 420 / Math.max(1, minDim));
   }
@@ -586,11 +590,11 @@ async function runTurboDet(
       if (compW < 2 || compH < 2 || count < 5) continue;
       if (scoreSum / count < 0.42) continue;
 
-      // Exact DBNet unclip formula: dist = (area * 1.5) / perimeter
+      // Exact DBNet unclip formula: dist = (area * 1.5) / perimeter (generous X margin avoids shaving leading digits)
       const area = compW * compH;
       const perim = 2 * (compW + compH);
       const dist = (area * 1.5) / Math.max(1, perim);
-      const expandX = Math.max(2, Math.min(compH * 0.9, dist * 1.15));
+      const expandX = Math.max(3, Math.min(compH * 1.0, dist * 1.28));
       const expandY = Math.max(2, Math.min(compH * 0.85, dist * 1.05));
 
       const x0 = Math.max(0, Math.floor((minX - expandX) * scaleX));
@@ -604,6 +608,78 @@ async function runTurboDet(
   }
 
   return rects;
+}
+
+/**
+ * Splits any DBNet text box that accidentally bridges across a confirmed table grid line
+ * (e.g., tightly adjacent cells like "23861" | "问题要不到") BEFORE SVTR recognition runs.
+ */
+function splitRectsByGridLines(
+  rects: DetectedRect[],
+  gridLines?: { horizontal: number[]; vertical: number[] }
+): DetectedRect[] {
+  if (!gridLines) return rects;
+  const vLines = [...gridLines.vertical].sort((a, b) => a - b);
+  const hLines = [...gridLines.horizontal].sort((a, b) => a - b);
+  if (vLines.length === 0 && hLines.length === 0) return rects;
+
+  let cur: DetectedRect[] = rects;
+
+  if (vLines.length > 0) {
+    const splitV: DetectedRect[] = [];
+    for (const r of cur) {
+      const cuts = vLines.filter((vx) => vx > r.x0 + 7 && vx < r.x1 - 7);
+      if (cuts.length === 0) {
+        splitV.push(r);
+        continue;
+      }
+      let prevX = r.x0;
+      for (const vx of cuts) {
+        const endX = Math.floor(vx) - 1;
+        if (endX - prevX >= 7) {
+          splitV.push({ x0: prevX, y0: r.y0, x1: endX, y1: r.y1 });
+        }
+        prevX = Math.ceil(vx) + 1;
+      }
+      if (r.x1 - prevX >= 7) {
+        splitV.push({ x0: prevX, y0: r.y0, x1: r.x1, y1: r.y1 });
+      }
+    }
+    cur = splitV;
+  }
+
+  if (hLines.length > 0 && cur.length > 0) {
+    // Only split vertically-merged multi-row boxes (>= 1.5x median line height) across horizontal borders
+    // so a single normal line of text can NEVER be sliced horizontally in half!
+    const heights = cur.map((r) => r.y1 - r.y0).sort((a, b) => a - b);
+    const medH = Math.max(10, heights[Math.floor(heights.length / 2)] || 14);
+    const splitH: DetectedRect[] = [];
+    for (const r of cur) {
+      if (r.y1 - r.y0 < medH * 1.5) {
+        splitH.push(r);
+        continue;
+      }
+      const cuts = hLines.filter((hy) => hy > r.y0 + Math.max(6, medH * 0.45) && hy < r.y1 - Math.max(6, medH * 0.45));
+      if (cuts.length === 0) {
+        splitH.push(r);
+        continue;
+      }
+      let prevY = r.y0;
+      for (const hy of cuts) {
+        const endY = Math.floor(hy) - 1;
+        if (endY - prevY >= Math.max(7, medH * 0.45)) {
+          splitH.push({ x0: r.x0, y0: prevY, x1: r.x1, y1: endY });
+        }
+        prevY = Math.ceil(hy) + 1;
+      }
+      if (r.y1 - prevY >= Math.max(7, medH * 0.45)) {
+        splitH.push({ x0: r.x0, y0: prevY, x1: r.x1, y1: r.y1 });
+      }
+    }
+    cur = splitH;
+  }
+
+  return cur;
 }
 
 // ── Width-Sorted Mini-Batched SVTR Recognition ─────────────────────────────
@@ -625,23 +701,34 @@ function decodeCtcRow(
     const base = rowOffset + t * vocabSize;
     let bestIdx = 0;
     let bestVal = data[base];
+    let secondIdx = -1;
+    let secondVal = -1;
+
     for (let v = 1; v < vocabSize; v++) {
       const val = data[base + v];
       if (val > bestVal) {
+        secondVal = bestVal;
+        secondIdx = bestIdx;
         bestVal = val;
         bestIdx = v;
+      } else if (val > secondVal) {
+        secondVal = val;
+        secondIdx = v;
       }
     }
 
-    // Standard PaddleOCR space-token rescue when CTC blank wins narrowly over space
+    // Strict top-2 space-token rescue: keeps real English word spaces ("Hello World")
+    // while preventing bogus spaces inside numbers ("11 000 00") or Chinese words!
     let tok = bestIdx;
     let prob = bestVal;
-    if (tok === 0 && spaceTokenIdx > 0 && spaceTokenIdx < vocabSize) {
-      const spVal = data[base + spaceTokenIdx];
-      if (spVal > 1e-3) {
-        tok = spaceTokenIdx;
-        prob = spVal;
-      }
+    if (
+      tok === 0 &&
+      spaceTokenIdx > 0 &&
+      secondIdx === spaceTokenIdx &&
+      secondVal > 0.04
+    ) {
+      tok = spaceTokenIdx;
+      prob = secondVal;
     }
 
     if (tok !== 0 && tok !== prevTok) {
@@ -655,7 +742,10 @@ function decodeCtcRow(
     prevTok = tok;
   }
 
-  const trimmed = text.trim();
+  // Collapse any accidental space between adjacent CJK characters while keeping English spaces
+  const trimmed = text
+    .trim()
+    .replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1');
   const confidence = charCount > 0 ? Math.max(0, Math.min(1, confSum / charCount)) : 0;
   return { text: trimmed, confidence };
 }
@@ -894,17 +984,29 @@ export async function runTesseractOcrOnCanvas(
     wCtx.imageSmoothingQuality = 'high';
     wCtx.drawImage(sourceCanvas, 0, 0, workCanvas.width, workCanvas.height);
 
-    try {
-      worker = await createWorker(lang, 1, {
-        ...baseOpts,
-        logger: makeLogger(),
-      });
-    } catch {
-      worker = await createWorker(lang, 1, {
-        ...baseOpts,
-        langPath: 'https://fastly.jsdelivr.net/gh/naptha/tessdata@gh-pages/4.0.0_fast',
-        logger: makeLogger(),
-      });
+    const langPaths: Array<string | undefined> = [
+      'https://fastly.jsdelivr.net/gh/naptha/tessdata@gh-pages/4.0.0_fast',
+      'https://cdn.jsdelivr.net/gh/naptha/tessdata@gh-pages/4.0.0_fast',
+      undefined,
+    ];
+    let lastWorkerErr: unknown = null;
+    for (const langPath of langPaths) {
+      try {
+        worker = await createWorker(lang, 1, {
+          ...baseOpts,
+          ...(langPath ? { langPath } : {}),
+          logger: makeLogger(),
+        });
+        lastWorkerErr = null;
+        break;
+      } catch (err) {
+        lastWorkerErr = err;
+      }
+    }
+    if (!worker) {
+      throw lastWorkerErr instanceof Error
+        ? lastWorkerErr
+        : new Error(String(lastWorkerErr || 'Failed to initialize Tesseract OCR worker'));
     }
 
     if (options?.psm) {
@@ -1037,7 +1139,12 @@ export async function runPaddleOcrOnCanvas(
   sourceCanvas: HTMLCanvasElement,
   minConfidence = 0.45,
   onProgress?: (percent: number, stage: string, detail?: string) => void,
-  options?: { tesseractPsm?: string }
+  options?: {
+    tesseractPsm?: string;
+    maxDetSide?: number;
+    targetMinDetSide?: number;
+    splitGridLines?: { horizontal: number[]; vertical: number[] };
+  }
 ): Promise<OcrRunResult> {
   const runTask = async (): Promise<OcrRunResult> => {
     if (!supportsWasmSimd()) {
@@ -1077,7 +1184,13 @@ export async function runPaddleOcrOnCanvas(
     await yieldToUi(24);
 
     try {
-      const rects = await runTurboDet(engine, sourceCanvas);
+      const rawRects = await runTurboDet(
+        engine,
+        sourceCanvas,
+        options?.maxDetSide,
+        options?.targetMinDetSide
+      );
+      const rects = splitRectsByGridLines(rawRects, options?.splitGridLines);
       onProgress?.(68, 'recognizing', `0/${rects.length}`);
       await yieldToUi(0);
 
