@@ -280,9 +280,10 @@ export default function LocalOcrTool({
     void loadFiles(files);
   });
 
-  // Ctrl+V / ⌘V instant screenshot paste
+  // Ctrl+V / ⌘V instant screenshot paste (ignored while OCR is actively running to prevent canvas clobber)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (running) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
       for (const item of Array.from(e.clipboardData?.items || [])) {
@@ -297,7 +298,7 @@ export default function LocalOcrTool({
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [loadFiles]);
+  }, [loadFiles, running]);
 
   const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = previewCanvasRef.current!;
@@ -423,7 +424,24 @@ export default function LocalOcrTool({
                   }
                 );
                 if (res.engine === 'tesseract') setUsedCompatEngine(true);
-                if (p === 1) page1Lines = res.lines;
+                if (p === 1) {
+                  // Scale OCR boxes from OCR canvas dimensions to preview baseCanvas dimensions so green overlays align exactly!
+                  const baseC = baseCanvasRef.current;
+                  const sx = baseC && canvas.width > 0 ? baseC.width / canvas.width : 1;
+                  const sy = baseC && canvas.height > 0 ? baseC.height / canvas.height : 1;
+                  page1Lines =
+                    Math.abs(sx - 1) > 0.001 || Math.abs(sy - 1) > 0.001
+                      ? res.lines.map((ln) => ({
+                          ...ln,
+                          box: [
+                            [ln.box[0][0] * sx, ln.box[0][1] * sy],
+                            [ln.box[1][0] * sx, ln.box[1][1] * sy],
+                            [ln.box[2][0] * sx, ln.box[2][1] * sy],
+                            [ln.box[3][0] * sx, ln.box[3][1] * sy],
+                          ] as OcrBoxLine['box'],
+                        }))
+                      : res.lines;
+                }
                 if (res.text) {
                   allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
                 }

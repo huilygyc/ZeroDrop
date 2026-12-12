@@ -214,22 +214,35 @@ export async function decodeImageFile(
 
   let loadBlob: Blob = typedBlob;
   if (isSvg) {
-    // Ensure SVGs with only viewBox have explicit width/height so Chromium/Safari render crisp pixels
+    // Inspect ONLY the opening <svg ...> tag (never inner <rect width="...">!) and avoid duplicate attributes
     const raw = await typedBlob.text();
-    const hasW = /\bwidth\s*=\s*["']\d/i.test(raw);
-    const hasH = /\bheight\s*=\s*["']\d/i.test(raw);
-    let patched = raw;
-    if (!hasW || !hasH) {
-      const vb = raw.match(/viewBox\s*=\s*["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+    const patched = raw.replace(/<svg\b([^>]*)>/i, (fullMatch, attrs: string) => {
+      const hasW = /\bwidth\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(attrs);
+      const hasH = /\bheight\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(attrs);
+      if (hasW && hasH) return fullMatch;
+      const vb = attrs.match(/viewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i);
       const vbW = vb ? Math.max(16, Math.round(Number(vb[1]) || 512)) : 512;
       const vbH = vb ? Math.max(16, Math.round(Number(vb[2]) || 512)) : 512;
-      patched = raw.replace(
-        /<svg\b([^>]*)>/i,
-        `<svg$1 width="${vbW}" height="${vbH}">`
-      );
-    }
+      let cleanAttrs = attrs;
+      if (!hasW) cleanAttrs = cleanAttrs.replace(/\s+\bwidth\s*=\s*["'][^"']*["']/gi, '');
+      if (!hasH) cleanAttrs = cleanAttrs.replace(/\s+\bheight\s*=\s*["'][^"']*["']/gi, '');
+      const addW = hasW ? '' : ` width="${vbW}"`;
+      const addH = hasH ? '' : ` height="${vbH}"`;
+      return `<svg${cleanAttrs}${addW}${addH}>`;
+    });
     loadBlob = new Blob([patched], { type: 'image/svg+xml;charset=utf-8' });
   }
+
+  // Uniformly scale down images >8192px while strictly preserving aspect ratio (never squash long screenshots!)
+  const clampUniform8192 = (w: number, h: number): { width: number; height: number } => {
+    const longest = Math.max(w, h);
+    if (longest <= 8192) return { width: w, height: h };
+    const ratio = 8192 / longest;
+    return {
+      width: Math.max(1, Math.round(w * ratio)),
+      height: Math.max(1, Math.round(h * ratio)),
+    };
+  };
 
   // Fast & rock-solid createImageBitmap path for raster images (handles AVIF/WebP/PNG/JPG even when
   // OS reports application/octet-stream and never stalls on <img> event loops)
@@ -242,10 +255,11 @@ export async function decodeImageFile(
         ),
       ]);
       if (bitmap.width > 0 && bitmap.height > 0) {
+        const clamped = clampUniform8192(bitmap.width, bitmap.height);
         return {
           image: bitmap,
-          width: Math.min(8192, bitmap.width),
-          height: Math.min(8192, bitmap.height),
+          width: clamped.width,
+          height: clamped.height,
           isSvg: false,
           cleanup: () => bitmap.close(),
         };
@@ -278,10 +292,11 @@ export async function decodeImageFile(
     const baseW = Math.max(1, img.naturalWidth || img.width || 512);
     const baseH = Math.max(1, img.naturalHeight || img.height || 512);
     const scale = isSvg ? Math.max(1, Math.min(4, svgScale)) : 1;
+    const clamped = clampUniform8192(Math.round(baseW * scale), Math.round(baseH * scale));
     return {
       image: img,
-      width: Math.min(8192, Math.round(baseW * scale)),
-      height: Math.min(8192, Math.round(baseH * scale)),
+      width: clamped.width,
+      height: clamped.height,
       isSvg,
       cleanup: () => {},
     };
@@ -627,23 +642,18 @@ export async function convertImageFile(
         tmpCtx.imageSmoothingQuality = 'high';
         tmpCtx.drawImage(image, 0, 0, outW, outH);
 
-        const bitmap = await createImageBitmap(tmpCanvas);
-        try {
-          const sizes = options.icoSize === 'multi' ? [16, 32, 48, 64, 128, 256] : [options.icoSize];
-          const blob = await buildMultiSizeIcoBlob(
-            bitmap,
-            {
-              radiusPercent: 0,
-              paddingPercent: 0,
-              backgroundColor: null,
-            },
-            sizes
-          );
-          const maxIcon = sizes[sizes.length - 1];
-          return { blob, width: maxIcon, height: maxIcon, mime: meta.mime, ext: meta.ext };
-        } finally {
-          bitmap.close();
-        }
+        const sizes = options.icoSize === 'multi' ? [16, 32, 48, 64, 128, 256] : [options.icoSize];
+        const blob = await buildMultiSizeIcoBlob(
+          tmpCanvas,
+          {
+            radiusPercent: 0,
+            paddingPercent: 0,
+            backgroundColor: null,
+          },
+          sizes
+        );
+        const maxIcon = sizes[sizes.length - 1];
+        return { blob, width: maxIcon, height: maxIcon, mime: meta.mime, ext: meta.ext };
       } finally {
         tmpCanvas.width = 0;
         tmpCanvas.height = 0;

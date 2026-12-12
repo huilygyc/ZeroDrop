@@ -12,6 +12,7 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { downloadBlob, formatBytes } from '../../lib/format';
+import { readJpegExifOrientation } from '../../lib/metadataScrubber';
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
@@ -41,45 +42,58 @@ async function prepareImageForPdf(
   const outW = rotated ? bitmap.height : bitmap.width;
   const outH = rotated ? bitmap.width : bitmap.height;
 
-  // Fast lossless path for unrotated native JPEG/PNG
+  // Fast lossless path ONLY when user didn't rotate AND JPEG has upright EXIF Orientation === 1
+  // (Portrait phone JPEGs have EXIF Orientation 6/8; embedding raw bytes without baking rotation produces sideways squished pages!)
   if (rotation === 0 && (file.type === 'image/jpeg' || file.type === 'image/png')) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const isPng = file.type === 'image/png';
-    bitmap.close();
-    return { bytes, isPng, width: outW, height: outH };
+    if (isPng || readJpegExifOrientation(bytes) === 1) {
+      bitmap.close();
+      return { bytes, isPng, width: outW, height: outH };
+    }
   }
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
   canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable');
+    }
+
+    const usePng = file.type === 'image/png';
+    if (!usePng) {
+      // Fill opaque white background so transparent WebP/AVIF/GIF never turn solid black in JPEG
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+    }
+
+    ctx.save();
+    ctx.translate(outW / 2, outH / 2);
+    ctx.rotate((rotation * Math.PI) / 180);
+    ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+    ctx.restore();
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Image conversion failed'))),
+        usePng ? 'image/png' : 'image/jpeg',
+        usePng ? undefined : 0.92
+      );
+    });
+
+    return {
+      bytes: new Uint8Array(await blob.arrayBuffer()),
+      isPng: usePng,
+      width: outW,
+      height: outH,
+    };
+  } finally {
     bitmap.close();
-    throw new Error('Canvas 2D context unavailable');
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  ctx.save();
-  ctx.translate(outW / 2, outH / 2);
-  ctx.rotate((rotation * Math.PI) / 180);
-  ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
-  ctx.restore();
-  bitmap.close();
-
-  const usePng = file.type === 'image/png';
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Image conversion failed'))),
-      usePng ? 'image/png' : 'image/jpeg',
-      usePng ? undefined : 0.92
-    );
-  });
-
-  return {
-    bytes: new Uint8Array(await blob.arrayBuffer()),
-    isPng: usePng,
-    width: outW,
-    height: outH,
-  };
 }
 
 export default function ImagesToPdfTool({

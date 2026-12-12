@@ -190,7 +190,7 @@ export default defineConfig({
         manualChunks: {
           react: ['react', 'react-dom'],
           'pdf-lib': ['pdf-lib'],
-          pdfjs: ['pdfjs-dist'],
+          pdfjs: ['pdfjs-dist/legacy/build/pdf.mjs'],
           image: ['browser-image-compression', 'upng-js', 'jszip'],
         },
       },

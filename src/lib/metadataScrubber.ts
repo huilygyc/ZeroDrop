@@ -1,7 +1,9 @@
 /**
  * 100% lossless binary EXIF / GPS / XMP / IPTC / PNG-text metadata scrubber.
  * Removes identifying camera, location, software, and timestamp segments
- * without re-encoding pixels (JPEG/PNG) and falls back cleanly to Canvas for other formats.
+ * without re-encoding pixels (upright JPEG/PNG), preserves Adobe APP14 color transform
+ * & ICC profiles, bakes EXIF Orientation (>1) cleanly so portrait photos never rotate sideways,
+ * and falls back cleanly to Canvas for other formats.
  */
 
 export interface ScrubResult {
@@ -22,9 +24,68 @@ function hasIccProfileHeader(bytes: Uint8Array, start: number): boolean {
 }
 
 /**
+ * Reads the JPEG EXIF Orientation tag (0x0112) from raw JPEG bytes without external libraries.
+ * Returns 1 (upright / no EXIF) or 2..8 when rotated/mirrored by a smartphone camera.
+ */
+export function readJpegExifOrientation(bytes: Uint8Array): number {
+  if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 2;
+
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++];
+    if (marker === 0xda || marker === 0xd9) break;
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
+    if (offset + 2 > bytes.length) break;
+    const segLen = view.getUint16(offset, false);
+    if (segLen < 2 || offset + segLen > bytes.length) break;
+
+    if (marker === 0xe1 && segLen >= 16) {
+      const p = offset + 2;
+      // "Exif\0\0"
+      if (
+        bytes[p] === 0x45 &&
+        bytes[p + 1] === 0x78 &&
+        bytes[p + 2] === 0x69 &&
+        bytes[p + 3] === 0x66 &&
+        bytes[p + 4] === 0x00 &&
+        bytes[p + 5] === 0x00
+      ) {
+        const tiffStart = p + 6;
+        if (tiffStart + 8 <= offset + segLen) {
+          const little = bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
+          const big = bytes[tiffStart] === 0x4d && bytes[tiffStart + 1] === 0x4d;
+          if (little || big) {
+            const ifdOffset = view.getUint32(tiffStart + 4, little);
+            const ifdStart = tiffStart + ifdOffset;
+            if (ifdStart + 2 <= offset + segLen) {
+              const entries = view.getUint16(ifdStart, little);
+              for (let i = 0; i < entries; i++) {
+                const entryPos = ifdStart + 2 + i * 12;
+                if (entryPos + 12 > offset + segLen) break;
+                const tag = view.getUint16(entryPos, little);
+                if (tag === 0x0112) {
+                  const val = view.getUint16(entryPos + 8, little);
+                  return val >= 1 && val <= 8 ? val : 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    offset += segLen;
+  }
+  return 1;
+}
+
+/**
  * Strips EXIF (APP1), XMP (APP1), IPTC/Photoshop (APP13), non-ICC APP2,
- * APP3-APP15, and COM comments from JPEG while preserving exact compressed image scans
- * and ICC color profiles (zero quality loss).
+ * APP3-APP15 (excluding APP14 Adobe Color Transform!), and COM comments from JPEG
+ * while preserving exact compressed image scans and color profiles (zero quality loss).
  */
 export function stripJpegMetadataLossless(bytes: Uint8Array): ScrubResult | null {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
@@ -37,11 +98,9 @@ export function stripJpegMetadataLossless(bytes: Uint8Array): ScrubResult | null
 
   while (offset < bytes.length) {
     if (bytes[offset] !== 0xff) {
-      // Unexpected framing — bail out safely to fallback
       return null;
     }
 
-    // Skip fill bytes 0xFF
     while (offset < bytes.length && bytes[offset] === 0xff) {
       offset++;
     }
@@ -51,13 +110,11 @@ export function stripJpegMetadataLossless(bytes: Uint8Array): ScrubResult | null
     const markerStart = offset - 1;
     offset++;
 
-    // Start of Scan (SOS, 0xDA) or End of Image (EOI, 0xD9): copy remainder verbatim
     if (marker === 0xda || marker === 0xd9) {
       keptParts.push(bytes.subarray(markerStart));
       break;
     }
 
-    // Standalone markers without length (RST0..RST7, TEM)
     if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
       keptParts.push(bytes.subarray(markerStart, offset));
       continue;
@@ -70,7 +127,7 @@ export function stripJpegMetadataLossless(bytes: Uint8Array): ScrubResult | null
     const segEnd = offset + segLen;
     const payloadStart = offset + 2;
 
-    // Strip APP1 (EXIF/XMP), APP3-APP15 (IPTC/Adobe/etc.), COM (0xFE), and non-ICC APP2
+    // Strip APP1 (EXIF/XMP), APP3-APP15 EXCEPT APP14 (0xEE Adobe Color Transform for CMYK/YCCK!), COM, non-ICC APP2
     let shouldStrip = false;
     if (marker === 0xe1) {
       shouldStrip = true;
@@ -80,7 +137,7 @@ export function stripJpegMetadataLossless(bytes: Uint8Array): ScrubResult | null
         shouldStrip = true;
         removedSegments.push('APP2 (Metadata)');
       }
-    } else if (marker >= 0xe3 && marker <= 0xef) {
+    } else if (marker >= 0xe3 && marker <= 0xef && marker !== 0xee) {
       shouldStrip = true;
       removedSegments.push(`APP${marker - 0xe0}`);
     } else if (marker === 0xfe) {
@@ -169,43 +226,64 @@ export function stripPngMetadataLossless(bytes: Uint8Array): ScrubResult | null 
 
 export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
   const bytes = new Uint8Array(await file.arrayBuffer());
+  const isJpeg = file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name);
+  const isPng = file.type === 'image/png' || /\.png$/i.test(file.name);
 
-  if (file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name)) {
-    const jpegRes = stripJpegMetadataLossless(bytes);
-    if (jpegRes) return jpegRes;
+  if (isJpeg) {
+    // Only do raw binary strip when EXIF Orientation === 1 (upright);
+    // portrait/rotated smartphone JPEGs (orientation 2..8) must bake rotation into pixels before dropping EXIF!
+    const orientation = readJpegExifOrientation(bytes);
+    if (orientation === 1) {
+      const jpegRes = stripJpegMetadataLossless(bytes);
+      if (jpegRes) return jpegRes;
+    }
   }
 
-  if (file.type === 'image/png' || /\.png$/i.test(file.name)) {
+  if (isPng) {
     const pngRes = stripPngMetadataLossless(bytes);
     if (pngRes) return pngRes;
   }
 
-  // Fallback (WebP / AVIF / BMP): clean Canvas re-encode strips all EXIF/XMP/GPS containers
+  // Fallback (Rotated JPEG / WebP / AVIF / BMP): clean Canvas re-encode bakes orientation & strips all EXIF/XMP/GPS
   const bitmap = await createImageBitmap(file);
   const canvas = document.createElement('canvas');
   canvas.width = bitmap.width;
   canvas.height = bitmap.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable');
+    }
+    if (isJpeg) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(bitmap, 0, 0);
+
+    const outMime = isJpeg
+      ? 'image/jpeg'
+      : file.type === 'image/webp'
+        ? 'image/webp'
+        : 'image/png';
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to scrub image via Canvas'))),
+        outMime,
+        0.95
+      );
+    });
+
+    return {
+      blob,
+      lossless: false,
+      removedBytes: Math.max(0, file.size - blob.size),
+      removedSegments: isJpeg
+        ? ['EXIF/XMP/GPS (Orientation Baked)']
+        : ['Container Metadata (Re-encoded)'],
+    };
+  } finally {
     bitmap.close();
-    throw new Error('Canvas 2D context unavailable');
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  ctx.drawImage(bitmap, 0, 0);
-  bitmap.close();
-
-  const outMime = file.type === 'image/webp' ? 'image/webp' : 'image/png';
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Failed to scrub image via Canvas'))),
-      outMime,
-      0.95
-    );
-  });
-
-  return {
-    blob,
-    lossless: false,
-    removedBytes: Math.max(0, file.size - blob.size),
-    removedSegments: ['Container Metadata (Re-encoded)'],
-  };
 }

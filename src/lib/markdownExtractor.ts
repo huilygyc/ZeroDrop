@@ -158,17 +158,13 @@ async function extractPdfToMarkdown(
           const heights = items.map((i) => i.h).sort((a, b) => a - b);
           const medianH = heights[Math.floor(heights.length / 2)] || 12;
 
-          // Group items into visual lines (descending Y in PDF coordinate space)
-          items.sort((a, b) => {
-            const tol = Math.max(a.h, b.h) * 0.45;
-            if (Math.abs(a.y - b.y) > tol) return b.y - a.y;
-            return a.x - b.x;
-          });
+          // Sort purely by descending Y first (strictly transitive!), then group into visual rows
+          items.sort((a, b) => b.y - a.y || a.x - b.x);
 
           const lines: Array<{ y: number; h: number; items: LineItem[] }> = [];
           for (const it of items) {
             const last = lines[lines.length - 1];
-            if (last && Math.abs(last.y - it.y) <= Math.max(last.h, it.h) * 0.45) {
+            if (last && Math.abs(last.y - it.y) <= Math.min(last.h, it.h) * 0.6) {
               last.items.push(it);
               last.h = Math.max(last.h, it.h);
             } else {
@@ -472,6 +468,7 @@ async function extractXlsxToMarkdown(file: File): Promise<string> {
     const shDoc = xmlParser.parseFromString(await f.async('string'), 'application/xml');
     const rows: string[][] = [];
 
+    const MAX_XLSX_COLS = 256;
     for (const rowEl of Array.from(shDoc.getElementsByTagName('row'))) {
       const rowArr: string[] = [];
       for (const cEl of Array.from(rowEl.getElementsByTagName('c'))) {
@@ -495,6 +492,9 @@ async function extractXlsxToMarkdown(file: File): Promise<string> {
             val = vText;
           }
         }
+        // Ignore empty styled stray cells (e.g. XFD1 at col 16384) and cap absurd widths to prevent OOM/freeze!
+        if (!val.trim()) continue;
+        if (colIdx >= MAX_XLSX_COLS) continue;
         while (rowArr.length <= colIdx) rowArr.push('');
         rowArr[colIdx] = val;
       }

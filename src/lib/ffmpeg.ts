@@ -1,6 +1,16 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { fetchFile } from '@ffmpeg/util';
 import { Capacitor } from '@capacitor/core';
+import type {
+  DesktopFFmpegCapabilities,
+  DesktopFFmpegInput,
+  DesktopFFmpegProgressStats,
+  DesktopFFmpegResult,
+  DesktopHardwareEncoder,
+} from '../vite-env';
+import { downloadBlob } from './format';
+
+export type { DesktopFFmpegCapabilities, DesktopFFmpegProgressStats, DesktopHardwareEncoder };
 
 const CORE_VERSION = '0.12.10';
 const CDN_BASES_ESM = [
@@ -248,6 +258,22 @@ export function isNativeFFmpegAvailable(): boolean {
   return typeof window !== 'undefined' && Boolean(window.zeroDropDesktop?.hasNativeFFmpeg);
 }
 
+let cachedDesktopCapabilities: Promise<DesktopFFmpegCapabilities | null> | null = null;
+
+export function getDesktopFFmpegCapabilities(): Promise<DesktopFFmpegCapabilities | null> {
+  if (typeof window === 'undefined' || !window.zeroDropDesktop?.hasNativeFFmpeg) {
+    return Promise.resolve(null);
+  }
+  const fn = window.zeroDropDesktop.getNativeFFmpegCapabilities;
+  if (typeof fn !== 'function') {
+    return Promise.resolve(null);
+  }
+  if (!cachedDesktopCapabilities) {
+    cachedDesktopCapabilities = fn().catch(() => null);
+  }
+  return cachedDesktopCapabilities;
+}
+
 export function isFFmpegLoaded(): boolean {
   return isNativeFFmpegAvailable() || Boolean(ffmpegInstance?.loaded);
 }
@@ -478,6 +504,8 @@ export function resetFFmpeg(): void {
   loadPromise = null;
 }
 
+const DESKTOP_INLINE_IPC_LIMIT = 2 * 1024 * 1024; // 2 MB: larger inputs use native disk path or local HTTP PUT stream
+
 export interface FFmpegTaskInput {
   name: string;
   file: File | Blob;
@@ -486,18 +514,146 @@ export interface FFmpegTaskInput {
 export interface FFmpegTaskOptions {
   inputs: FFmpegTaskInput[];
   args: string[];
+  /** Optional ordered fallback argument lists tried silently on Desktop if GPU hardware encoding fails */
+  fallbackArgs?: string[][];
   outputName: string;
   outputMime: string;
   onLoadProgress?: (percent: number) => void;
   onProgress?: (percent: number) => void;
+  onStats?: (stats: DesktopFFmpegProgressStats) => void;
   onLog?: (message: string) => void;
   signal?: AbortSignal;
 }
 
+export interface FFmpegMediaResult {
+  /** Streamable preview URL (HTTP Range endpoint on Desktop, blob: URL on Web/Android) */
+  url: string;
+  /** Output file size in bytes */
+  size: number;
+  /** Output MIME type */
+  mime: string;
+  /** In-memory Blob (populated on Web/Android; null on Desktop zero-copy stream to keep RAM ~0 MB) */
+  blob: Blob | null;
+  /** True when backed by Electron native disk HTTP Range streaming */
+  isNativeStream: boolean;
+  /** Which attempt index succeeded on Desktop (0 = primary, >0 = fallback) */
+  attemptIndex?: number;
+  /** Saves output disk-to-disk on Desktop or triggers browser download on Web/Android */
+  save: (filename: string) => Promise<void>;
+  /** Materializes output as a File for NextToolHandoff */
+  toFile: (filename: string) => Promise<File>;
+  /** Releases Desktop temp file or revokes Web/Android blob: URL */
+  release: () => void;
+}
+
+async function prepareDesktopInputs(
+  bridge: NonNullable<Window['zeroDropDesktop']>,
+  taskId: string,
+  inputs: FFmpegTaskInput[],
+  signal?: AbortSignal
+): Promise<DesktopFFmpegInput[]> {
+  const prepared: DesktopFFmpegInput[] = [];
+  for (const inp of inputs) {
+    if (signal?.aborted) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
+
+    // 1. Best path: zero-copy OS file path via Electron webUtils.getPathForFile or icon-drop metadata (0 RAM, 0 IPC bytes)
+    let nativePath = '';
+    const attachedPath = (inp.file as File & { __zerodropNativePath?: string }).__zerodropNativePath;
+    if (typeof attachedPath === 'string' && attachedPath.length > 0) {
+      nativePath = attachedPath;
+    } else if (
+      typeof File !== 'undefined' &&
+      inp.file instanceof File &&
+      typeof bridge.getPathForFile === 'function'
+    ) {
+      try {
+        nativePath = bridge.getPathForFile(inp.file) || '';
+      } catch {
+        nativePath = '';
+      }
+    }
+    if (nativePath) {
+      prepared.push({ name: inp.name, sourcePath: nativePath });
+      continue;
+    }
+
+    // 2. Small synthetic inputs (e.g. concat_list.txt <= 2 MB): inline over IPC
+    if (inp.file.size <= DESKTOP_INLINE_IPC_LIMIT) {
+      const bytes = new Uint8Array(await inp.file.arrayBuffer());
+      if (signal?.aborted) {
+        throw new DOMException('Task aborted', 'AbortError');
+      }
+      prepared.push({ name: inp.name, data: bytes });
+      continue;
+    }
+
+    // 3. Large in-memory Blob without disk path: stream over local 127.0.0.1 HTTP PUT (bypasses ~128 MB Mojo IPC limit!)
+    const uploadUrl = `/__ff-in/${encodeURIComponent(taskId)}/${encodeURIComponent(inp.name)}`;
+    const res = await fetch(uploadUrl, {
+      method: 'PUT',
+      body: inp.file,
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to stage local input stream (HTTP ${res.status})`);
+    }
+    prepared.push({ name: inp.name, uploaded: true });
+  }
+  return prepared;
+}
+
+async function runNativeDesktopFFmpeg(
+  bridge: NonNullable<Window['zeroDropDesktop']>,
+  options: FFmpegTaskOptions
+): Promise<DesktopFFmpegResult | Uint8Array> {
+  const taskId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const onAbort = () => {
+    void bridge.cancelNativeFFmpeg(taskId);
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    options.onLoadProgress?.(100);
+    const packedInputs = await prepareDesktopInputs(bridge, taskId, options.inputs, options.signal);
+    if (options.signal?.aborted) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
+    const result = await bridge.runNativeFFmpeg(
+      {
+        taskId,
+        inputs: packedInputs,
+        args: options.args,
+        fallbackArgs: options.fallbackArgs,
+        outputName: options.outputName,
+        outputMime: options.outputMime,
+      },
+      (pct) => options.onProgress?.(pct),
+      (stats) => options.onStats?.(stats)
+    );
+    options.onProgress?.(100);
+    return result;
+  } catch (err) {
+    // Always clean up any partially uploaded /__ff-in/ staging directory on ANY error (abort or input failure)
+    void bridge.cancelNativeFFmpeg(taskId);
+    if (
+      options.signal?.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.message.includes('ABORTED'))
+    ) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
+    throw err;
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
- * Executes an FFmpeg task:
- * - On Desktop (Windows .exe / macOS .dmg), routes to **Native Multi-Core FFmpeg** via Electron IPC
- *   for 5-10x faster encoding and support for large 4K / multi-GB files.
+ * Executes an FFmpeg task and returns an in-memory Blob.
+ * - On Desktop (Windows .exe / macOS .dmg), routes to **Native Multi-Core FFmpeg** using zero-copy
+ *   file paths / local HTTP streaming (never sends large videos over Electron Mojo IPC).
  * - On Web / Android, runs on the singleton single-threaded @ffmpeg/core WASM engine with strict
  *   deleteFile() cleanup to prevent memory leaks.
  */
@@ -510,44 +666,21 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
     // Fast Path: Native Multi-Core FFmpeg on Electron Desktop
     const bridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
     if (bridge?.hasNativeFFmpeg && typeof bridge.runNativeFFmpeg === 'function') {
-      const taskId = `ff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const onAbort = () => {
-        void bridge.cancelNativeFFmpeg(taskId);
-      };
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-
+      const res = await runNativeDesktopFFmpeg(bridge, options);
+      if (res instanceof Uint8Array) {
+        return new Blob([res as BlobPart], { type: options.outputMime });
+      }
       try {
-        options.onLoadProgress?.(100);
-        const packedInputs = await Promise.all(
-          options.inputs.map(async (inp) => ({
-            name: inp.name,
-            data: new Uint8Array(await inp.file.arrayBuffer()),
-          }))
-        );
-        if (options.signal?.aborted) {
-          throw new DOMException('Task aborted', 'AbortError');
+        const response = await fetch(res.url, { signal: options.signal });
+        if (!response.ok) {
+          throw new Error(`Failed to read native FFmpeg output (HTTP ${response.status})`);
         }
-        const outBytes = await bridge.runNativeFFmpeg(
-          {
-            taskId,
-            inputs: packedInputs,
-            args: options.args,
-            outputName: options.outputName,
-          },
-          (pct) => options.onProgress?.(pct)
-        );
-        options.onProgress?.(100);
-        return new Blob([outBytes as BlobPart], { type: options.outputMime });
-      } catch (err) {
-        if (
-          options.signal?.aborted ||
-          (err instanceof Error && err.message.includes('ABORTED'))
-        ) {
-          throw new DOMException('Task aborted', 'AbortError');
-        }
-        throw err;
+        const blob = await response.blob();
+        return blob.type === options.outputMime
+          ? blob
+          : new Blob([blob], { type: options.outputMime || res.mime });
       } finally {
-        options.signal?.removeEventListener('abort', onAbort);
+        void bridge.releaseNativeFFmpegOutput?.(res.token);
       }
     }
 
@@ -607,6 +740,12 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
       options.onProgress?.(100);
       return new Blob([bytes as BlobPart], { type: options.outputMime });
     } catch (err) {
+      if (
+        options.signal?.aborted ||
+        (err instanceof Error && /called FFmpeg\.terminate|FFmpeg terminated/i.test(err.message))
+      ) {
+        throw new DOMException('Task aborted', 'AbortError');
+      }
       // Self-heal if a corrupt input or codec ever triggers a WebAssembly memory trap
       if (
         (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) ||
@@ -640,4 +779,108 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
   const resultPromise = taskQueue.then(run, run);
   taskQueue = resultPromise.catch(() => {});
   return resultPromise;
+}
+
+/**
+ * Zero-copy media runner for large video tools (Video Compressor & Video Toolkit).
+ * - On Desktop (Electron): streams output directly from disk over local HTTP 206 Range requests
+ *   and saves via direct OS disk-to-disk copy — 0 renderer RAM even for multi-GB 4K outputs!
+ * - On Web / Android: wraps `runFFmpegTask` with a managed `blob:` URL.
+ */
+export function runFFmpegTaskMedia(options: FFmpegTaskOptions): Promise<FFmpegMediaResult> {
+  const bridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
+  if (bridge?.hasNativeFFmpeg && typeof bridge.runNativeFFmpeg === 'function') {
+    const run = async (): Promise<FFmpegMediaResult> => {
+      if (options.signal?.aborted) {
+        throw new DOMException('Task aborted', 'AbortError');
+      }
+      const res = await runNativeDesktopFFmpeg(bridge, options);
+      if (res instanceof Uint8Array) {
+        const blob = new Blob([res as BlobPart], { type: options.outputMime });
+        const url = URL.createObjectURL(blob);
+        let released = false;
+        return {
+          url,
+          size: blob.size,
+          mime: blob.type || options.outputMime,
+          blob,
+          isNativeStream: false,
+          save: async (filename: string) => {
+            downloadBlob(blob, filename);
+          },
+          toFile: async (filename: string) =>
+            new File([blob], filename, { type: blob.type || options.outputMime }),
+          release: () => {
+            if (released) return;
+            released = true;
+            URL.revokeObjectURL(url);
+          },
+        };
+      }
+      const mime = options.outputMime || res.mime;
+      let released = false;
+
+      const release = () => {
+        if (released) return;
+        released = true;
+        void bridge.releaseNativeFFmpegOutput?.(res.token);
+      };
+
+      const save = async (filename: string) => {
+        if (typeof bridge.saveNativeFFmpegOutput === 'function') {
+          await bridge.saveNativeFFmpegOutput(res.token, filename);
+          return;
+        }
+        const resp = await fetch(res.url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        downloadBlob(await resp.blob(), filename);
+      };
+
+      const toFile = async (filename: string) => {
+        const resp = await fetch(res.url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        return new File([blob], filename, { type: mime });
+      };
+
+      return {
+        url: res.url,
+        size: res.size,
+        mime,
+        blob: null,
+        isNativeStream: true,
+        attemptIndex: res.attemptIndex ?? 0,
+        save,
+        toFile,
+        release,
+      };
+    };
+
+    const resultPromise = taskQueue.then(run, run);
+    taskQueue = resultPromise.catch(() => {});
+    return resultPromise;
+  }
+
+  return runFFmpegTask(options).then((blob) => {
+    const url = URL.createObjectURL(blob);
+    const mime = blob.type || options.outputMime;
+    let released = false;
+
+    return {
+      url,
+      size: blob.size,
+      mime,
+      blob,
+      isNativeStream: false,
+      save: async (filename: string) => {
+        downloadBlob(blob, filename);
+      },
+      toFile: async (filename: string) => new File([blob], filename, { type: mime }),
+      release: () => {
+        if (released) return;
+        released = true;
+        URL.revokeObjectURL(url);
+      },
+    };
+  });
 }

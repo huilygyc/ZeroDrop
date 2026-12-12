@@ -64,10 +64,18 @@ export default function PdfCompressorTool({
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
       const doc = await openPdfForRender(bytes);
-      setPageCount(doc.numPages);
-      const { canvas } = await renderPdfPageToCanvas(doc, 1, 0.75);
-      setPreviewThumb(canvas.toDataURL('image/jpeg', 0.82));
-      await doc.destroy();
+      try {
+        setPageCount(doc.numPages);
+        const { canvas } = await renderPdfPageToCanvas(doc, 1, 0.75, 1000);
+        try {
+          setPreviewThumb(canvas.toDataURL('image/jpeg', 0.82));
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      } finally {
+        await doc.destroy();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -88,60 +96,91 @@ export default function PdfCompressorTool({
     try {
       const rawBytes = new Uint8Array(await file.arrayBuffer());
 
-      // Candidate 1: Lossless object-stream optimization + metadata strip
-      const losslessDoc = await PDFDocument.load(rawBytes, { ignoreEncryption: true });
-      losslessDoc.setTitle('');
-      losslessDoc.setAuthor('');
-      losslessDoc.setSubject('');
-      losslessDoc.setKeywords([]);
-      losslessDoc.setProducer('ZeroDrop');
-      losslessDoc.setCreator('ZeroDrop');
-      const losslessBytes = await losslessDoc.save({ useObjectStreams: true });
-
-      // Candidate 2: DPI & JPEG image re-encoding pass via pdfjs + pdf-lib
-      const { scale, jpegQuality } = LEVEL_CONFIG[level];
-      const renderDoc = await openPdfForRender(rawBytes);
-      const total = renderDoc.numPages;
-      const rebuiltDoc = await PDFDocument.create();
-
-      for (let p = 1; p <= total; p++) {
-        setProgressLabel(
-          replaceTemplate(t.tools.pdfCompressor.compressingPage, {
-            current: p,
-            total,
-          })
-        );
-        const page = await renderDoc.getPage(p);
-        const baseViewport = page.getViewport({ scale: 1 });
-        const { canvas } = await renderPdfPageToCanvas(renderDoc, p, scale);
-
-        const jpegBlob = await new Promise<Blob>((resolve, reject) => {
-          canvas.toBlob(
-            (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
-            'image/jpeg',
-            jpegQuality
-          );
+      // Candidate 1: Lossless object-stream optimization + metadata strip (skip if encrypted so we never corrupt!)
+      let losslessBytes: Uint8Array | null = null;
+      try {
+        const losslessDoc = await PDFDocument.load(rawBytes, {
+          ignoreEncryption: false,
+          throwOnInvalidObject: false,
         });
-        const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-        const embeddedImg = await rebuiltDoc.embedJpg(jpegBytes);
-
-        const outPage = rebuiltDoc.addPage([baseViewport.width, baseViewport.height]);
-        outPage.drawImage(embeddedImg, {
-          x: 0,
-          y: 0,
-          width: baseViewport.width,
-          height: baseViewport.height,
-        });
-
-        setProgress(Math.round((p / total) * 95));
+        if (!losslessDoc.isEncrypted) {
+          losslessDoc.setTitle('');
+          losslessDoc.setAuthor('');
+          losslessDoc.setSubject('');
+          losslessDoc.setKeywords([]);
+          losslessDoc.setProducer('ZeroDrop');
+          losslessDoc.setCreator('ZeroDrop');
+          losslessBytes = await losslessDoc.save({ useObjectStreams: true });
+        }
+      } catch {
+        // Encrypted or non-standard PDF: rely on pdf.js raster compression below
+        losslessBytes = null;
       }
 
-      await renderDoc.destroy();
+      // Candidate 2: DPI & JPEG image re-encoding pass via pdfjs + pdf-lib (dimension-capped & leak-free)
+      const { scale, jpegQuality } = LEVEL_CONFIG[level];
+      const maxSidePx = level === 'light' ? 2200 : level === 'balanced' ? 1800 : 1400;
+      const renderDoc = await openPdfForRender(rawBytes);
+      const rebuiltDoc = await PDFDocument.create();
+
+      try {
+        const total = renderDoc.numPages;
+
+        for (let p = 1; p <= total; p++) {
+          setProgressLabel(
+            replaceTemplate(t.tools.pdfCompressor.compressingPage, {
+              current: p,
+              total,
+            })
+          );
+          const page = await renderDoc.getPage(p);
+          let baseW = 595.28;
+          let baseH = 841.89;
+          try {
+            const baseViewport = page.getViewport({ scale: 1 });
+            baseW = baseViewport.width;
+            baseH = baseViewport.height;
+          } finally {
+            page.cleanup();
+          }
+
+          const { canvas } = await renderPdfPageToCanvas(renderDoc, p, scale, maxSidePx);
+          let jpegBytes: Uint8Array;
+          try {
+            const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+              canvas.toBlob(
+                (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
+                'image/jpeg',
+                jpegQuality
+              );
+            });
+            jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+
+          const embeddedImg = await rebuiltDoc.embedJpg(jpegBytes);
+          const outPage = rebuiltDoc.addPage([baseW, baseH]);
+          outPage.drawImage(embeddedImg, {
+            x: 0,
+            y: 0,
+            width: baseW,
+            height: baseH,
+          });
+
+          setProgress(Math.round((p / total) * 95));
+          if (p % 3 === 0) await new Promise((r) => setTimeout(r, 0));
+        }
+      } finally {
+        await renderDoc.destroy();
+      }
+
       const rebuiltBytes = await rebuiltDoc.save({ useObjectStreams: true });
 
-      // Choose the genuinely smallest output among rebuilt, lossless, and original
+      // Choose the genuinely smallest valid output among rebuilt, lossless (if unencrypted), and original
       const bestLosslessBytes =
-        losslessBytes.byteLength < rawBytes.byteLength ? losslessBytes : rawBytes;
+        losslessBytes && losslessBytes.byteLength < rawBytes.byteLength ? losslessBytes : rawBytes;
 
       if (rebuiltBytes.byteLength < bestLosslessBytes.byteLength) {
         setOutputBlob(new Blob([rebuiltBytes as BlobPart], { type: 'application/pdf' }));

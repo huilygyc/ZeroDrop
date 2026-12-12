@@ -296,15 +296,19 @@ function extractParagraphsFromElement(root: Element): string[] {
       return;
     }
 
-    // Leaf block element (contains no nested block elements)
+    // Leaf block element (contains no nested block elements): also handle leaf <div> with <br>!
     const hasNestedBlock = Boolean(el.querySelector(blockSelector));
     if (
-      ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr'].includes(tag) &&
+      ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr', 'div'].includes(
+        tag
+      ) &&
       !hasNestedBlock
     ) {
-      // Preserve explicit <br> as newline inside paragraph
+      // Preserve explicit <br> as newline inside paragraph using the INERT DOMParser ownerDocument
+      // (NEVER live document.createElement('div') — prevents DOM XSS & external <img src> network leaks!)
       const htmlWithBreaks = el.innerHTML.replace(/<br\s*\/?>/gi, '\n');
-      const tmp = document.createElement('div');
+      const inertDoc = el.ownerDocument || new DOMParser().parseFromString('', 'text/html');
+      const tmp = inertDoc.createElement('div');
       tmp.innerHTML = htmlWithBreaks;
       const lines = (tmp.textContent || '')
         .split('\n')
@@ -314,15 +318,36 @@ function extractParagraphsFromElement(root: Element): string[] {
       return;
     }
 
-    if (tag === 'div' && !hasNestedBlock) {
-      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t) paragraphs.push(t);
-      return;
-    }
+    // Group adjacent inline nodes (text, <em>, <b>, <a>, <span>) into a single paragraph rather than shattering them
+    let inlineBuf = '';
+    const flushInline = () => {
+      const cleaned = inlineBuf.replace(/\s+/g, ' ').trim();
+      if (cleaned) paragraphs.push(cleaned);
+      inlineBuf = '';
+    };
 
     for (const child of Array.from(el.childNodes)) {
-      walk(child);
+      if (child.nodeType === Node.TEXT_NODE) {
+        inlineBuf += child.textContent || '';
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const childEl = child as Element;
+        const cTag = childEl.tagName.toLowerCase();
+        if (cTag === 'br') {
+          flushInline();
+        } else if (
+          ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr', 'div', 'section', 'article', 'main', 'ul', 'ol', 'table', 'hr'].includes(
+            cTag
+          ) ||
+          Boolean(childEl.querySelector(blockSelector))
+        ) {
+          flushInline();
+          walk(childEl);
+        } else if (!['script', 'style', 'noscript', 'head', 'title', 'meta', 'link', 'svg'].includes(cTag)) {
+          inlineBuf += childEl.textContent || '';
+        }
+      }
     }
+    flushInline();
   };
 
   walk(clone);
@@ -351,7 +376,7 @@ function parseHtmlToBook(
 
   if (body) {
     // Check if HTML contains explicit page breaks or multiple headings
-    const topNodes = Array.from(body.children);
+    const topNodes = Array.from(body.childNodes);
     const hasPageBreaks = body.querySelectorAll('hr[data-zd-pb="1"]').length > 0;
     const headings = body.querySelectorAll('h1, h2');
 
@@ -370,7 +395,14 @@ function parseHtmlToBook(
         }
       };
 
-      const visitTop = (el: Element) => {
+      const visitTop = (node: Node) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+          const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text) curParas.push(text);
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        const el = node as Element;
         const tag = el.tagName.toLowerCase();
         if (tag === 'hr' && el.getAttribute('data-zd-pb') === '1') {
           flush();
@@ -381,19 +413,19 @@ function parseHtmlToBook(
           curTitle = el.textContent.trim();
           return;
         }
-        // If this wrapper div contains pagebreaks or headings inside, recurse into its children
+        // If this wrapper div contains pagebreaks or headings inside, recurse into its childNodes (preserving direct text nodes!)
         if (
           (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'main') &&
           (el.querySelector('hr[data-zd-pb="1"]') || el.querySelector('h1, h2'))
         ) {
-          for (const child of Array.from(el.children)) visitTop(child);
+          for (const child of Array.from(el.childNodes)) visitTop(child);
           return;
         }
         const paras = extractParagraphsFromElement(el);
         for (const p of paras) curParas.push(p);
       };
 
-      for (const el of topNodes) visitTop(el);
+      for (const node of topNodes) visitTop(node);
       flush();
     }
 
@@ -425,7 +457,14 @@ function parseHtmlToBook(
 // ── EPUB Reader ──────────────────────────────────────────────────────
 
 function resolveRelativePath(baseFilePath: string, relativeHref: string): string {
-  const cleanHref = decodeURIComponent(relativeHref.split('#')[0].split('?')[0]);
+  const rawPath = relativeHref.split('#')[0].split('?')[0];
+  let cleanHref = rawPath;
+  try {
+    cleanHref = decodeURIComponent(rawPath);
+  } catch {
+    // Preserve literal '%' characters in EPUB OPF hrefs instead of throwing URIError
+    cleanHref = rawPath;
+  }
   if (cleanHref.startsWith('/')) return cleanHref.slice(1);
   const baseParts = baseFilePath.split('/');
   baseParts.pop();
@@ -776,6 +815,17 @@ function parseMobiRecordSet(
   let extraDataFlags = 0;
   let kf8Boundary = -1;
 
+  const decodeMobiMeta = (buf: Uint8Array): string => {
+    if (encoding === 1252) {
+      try {
+        return new TextDecoder('windows-1252').decode(buf);
+      } catch {
+        // fall through
+      }
+    }
+    return decodeTextSmart(buf);
+  };
+
   const hasMobiMagic = rec0.length >= 24 && readAscii(rec0, 16, 4) === 'MOBI';
   if (hasMobiMagic) {
     const mobiHeaderLen = r0View.getUint32(20, false);
@@ -784,7 +834,7 @@ function parseMobiRecordSet(
       const fullNameOffset = r0View.getUint32(84, false);
       const fullNameLen = r0View.getUint32(88, false);
       if (fullNameOffset > 0 && fullNameLen > 0 && fullNameOffset + fullNameLen <= rec0.length) {
-        const t = decodeTextSmart(rec0.subarray(fullNameOffset, fullNameOffset + fullNameLen)).trim();
+        const t = decodeMobiMeta(rec0.subarray(fullNameOffset, fullNameOffset + fullNameLen)).trim();
         if (t) title = t;
       }
     }
@@ -804,9 +854,9 @@ function parseMobiRecordSet(
         if (recLen < 8 || pos + recLen > rec0.length) break;
         const payload = rec0.subarray(pos + 8, pos + recLen);
         if (recType === 100 && !author) {
-          author = decodeTextSmart(payload).trim();
+          author = decodeMobiMeta(payload).trim();
         } else if (recType === 503) {
-          const updTitle = decodeTextSmart(payload).trim();
+          const updTitle = decodeMobiMeta(payload).trim();
           if (updTitle) title = updTitle;
         } else if (recType === 121 && payload.length >= 4) {
           const bIdx = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
@@ -939,7 +989,11 @@ async function parseMobi(
 
 // ── Markdown Reader ──────────────────────────────────────────────────
 
-function parseMarkdownToBook(mdText: string, fallbackTitle: string): ParsedEbook {
+function parseMarkdownToBook(
+  mdText: string,
+  fallbackTitle: string,
+  autoSplit = true
+): ParsedEbook {
   const normalized = mdText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   let title = fallbackTitle;
   let author = '';
@@ -983,7 +1037,7 @@ function parseMarkdownToBook(mdText: string, fallbackTitle: string): ParsedEbook
       continue;
     }
     const h2 = line.match(/^#{1,3}\s+(.+)$/);
-    if (h2) {
+    if (h2 && autoSplit) {
       flush();
       curTitle = h2[1].trim();
       continue;
@@ -993,7 +1047,7 @@ function parseMarkdownToBook(mdText: string, fallbackTitle: string): ParsedEbook
   flush();
 
   const finalChapters =
-    chapters.length > 0 ? chapters : splitTxtIntoChapters(body, title, true);
+    chapters.length > 0 ? chapters : splitTxtIntoChapters(body, title, autoSplit);
   return {
     title,
     author,
@@ -1026,7 +1080,7 @@ export async function parseEbookFile(
   }
   if (ext === 'md' || ext === 'markdown') {
     const text = decodeTextSmart(bytes);
-    return parseMarkdownToBook(text, fallbackTitle);
+    return parseMarkdownToBook(text, fallbackTitle, autoSplitChapters);
   }
 
   // Default: TXT (auto-detects UTF-8 / UTF-16 / GB18030)
@@ -1240,9 +1294,23 @@ export function buildMobiBlob(book: ParsedEbook): Blob {
   const rawTextBytes = encoder.encode(htmlParts.join('\n'));
   const RECORD_SIZE = 4096;
   const textRecords: Uint8Array[] = [];
-  for (let off = 0; off < rawTextBytes.length; off += RECORD_SIZE) {
-    const slice = rawTextBytes.subarray(off, Math.min(rawTextBytes.length, off + RECORD_SIZE));
+  // Always split MOBI records on UTF-8 codepoint boundaries so 3-byte Chinese characters are never torn in half!
+  let off = 0;
+  while (off < rawTextBytes.length) {
+    let end = Math.min(rawTextBytes.length, off + RECORD_SIZE);
+    if (end < rawTextBytes.length) {
+      // Back up past any UTF-8 continuation bytes (10xxxxxx) and the multi-byte lead byte that would cross end
+      let back = end;
+      while (back > off && (rawTextBytes[back] & 0xc0) === 0x80) {
+        back--;
+      }
+      if (back > off) {
+        end = back;
+      }
+    }
+    const slice = rawTextBytes.subarray(off, end);
     textRecords.push(compressPalmDocLz77(slice));
+    off = end;
   }
   if (textRecords.length === 0) {
     textRecords.push(new Uint8Array([0x20]));

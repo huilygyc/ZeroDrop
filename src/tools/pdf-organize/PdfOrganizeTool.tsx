@@ -84,8 +84,12 @@ export default function PdfOrganizeTool({
   const pagesRef = useRef<PageEntry[]>([]);
   pagesRef.current = pages;
   const addInputRef = useRef<HTMLInputElement>(null);
+  const loadSessionRef = useRef(0);
+  const unmountedRef = useRef(false);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    loadSessionRef.current += 1;
     for (const p of pagesRef.current) {
       if (p.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(p.thumbUrl);
     }
@@ -98,6 +102,9 @@ export default function PdfOrganizeTool({
     );
     if (pdfs.length === 0) return;
 
+    const mySession = loadSessionRef.current;
+    const isStale = () => unmountedRef.current || loadSessionRef.current !== mySession;
+
     setLoading(true);
     setLoadProgress(2);
     setError(null);
@@ -107,19 +114,27 @@ export default function PdfOrganizeTool({
       // Load & render ONE PDF sequentially at a time to keep peak PDF.js Worker & GPU RAM tiny
       // (prevents OOM renderer crashes when merging multiple large or multi-hundred-page PDFs!)
       for (let fileIdx = 0; fileIdx < pdfs.length; fileIdx++) {
+        if (isStale()) break;
         const f = pdfs[fileIdx];
         const bytes = new Uint8Array(await f.arrayBuffer());
+        if (isStale()) break;
         const sourceId = `${Date.now()}-${fileIdx}-${Math.random().toString(36).slice(2, 8)}`;
         const pdfDoc = await openPdfForRender(bytes);
+        if (isStale()) {
+          await pdfDoc.destroy();
+          break;
+        }
         sourceMapRef.current.set(sourceId, bytes);
 
+        const fileBatch: PageEntry[] = [];
         try {
           const numPages = pdfDoc.numPages;
-          const fileBatch: PageEntry[] = [];
           const maxSide = numPages > 80 ? 200 : 260;
 
           for (let p = 1; p <= numPages; p++) {
+            if (isStale()) break;
             const thumbBlob = await renderPdfThumbnailBlob(pdfDoc, p, maxSide);
+            if (isStale()) break;
             const thumbUrl = URL.createObjectURL(thumbBlob);
             fileBatch.push({
               id: `${sourceId}-p${p}-${Math.random().toString(36).slice(2, 6)}`,
@@ -138,26 +153,39 @@ export default function PdfOrganizeTool({
 
             // Flush thumbnails incrementally & yield to browser GC every 4 pages so UI stays 60 FPS
             if (fileBatch.length >= 4 || p === numPages) {
+              if (isStale()) break;
               const chunk = fileBatch.splice(0, fileBatch.length);
               setPages((prev) => [...prev, ...chunk]);
               await new Promise((r) => setTimeout(r, 0));
             }
           }
         } finally {
+          for (const leftover of fileBatch) {
+            if (leftover.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(leftover.thumbUrl);
+          }
+          if (isStale()) {
+            sourceMapRef.current.delete(sourceId);
+          }
           await pdfDoc.destroy();
         }
       }
-      setLoadProgress(100);
+      if (!isStale()) {
+        setLoadProgress(100);
+      }
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : locale === 'zh'
-            ? 'PDF 读取失败，请检查文件是否已损坏或有打开密码'
-            : String(err)
-      );
+      if (!isStale()) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : locale === 'zh'
+              ? 'PDF 读取失败，请检查文件是否已损坏或有打开密码'
+              : String(err)
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   }, [locale]);
 
@@ -242,10 +270,15 @@ export default function PdfOrganizeTool({
       let vectorOk = false;
 
       try {
+        // Do NOT pass ignoreEncryption: true — pdf-lib cannot decrypt streams, so copying from an
+        // encrypted PDF produces blank white pages! Let encrypted PDFs fall through to crisp pdf.js rendering.
         const srcDoc = await PDFDocument.load(bytes, {
-          ignoreEncryption: true,
+          ignoreEncryption: false,
           throwOnInvalidObject: false,
         });
+        if (srcDoc.isEncrypted) {
+          throw new Error('Encrypted PDF requires raster fallback');
+        }
         const maxIdx = srcDoc.getPageCount() - 1;
         const validPairs: Array<{ pos: number; pageIdx: number }> = [];
         for (let k = 0; k < positions.length; k++) {
@@ -410,36 +443,45 @@ export default function PdfOrganizeTool({
     try {
       const zip = new JSZip();
       // Cache parsed source PDFDocument ONCE per sourceId instead of re-parsing the entire PDF per page!
-      const parsedCache = new Map<string, PDFDocument>();
+      const parsedCache = new Map<string, PDFDocument | null>();
       for (let i = 0; i < pages.length; i++) {
         const entry = pages[i];
         let srcDoc = parsedCache.get(entry.sourceId);
-        if (!srcDoc) {
+        if (srcDoc === undefined) {
           const bytes = sourceMapRef.current.get(entry.sourceId);
           if (!bytes) continue;
           try {
-            srcDoc = await PDFDocument.load(bytes, {
-              ignoreEncryption: true,
+            const loaded = await PDFDocument.load(bytes, {
+              ignoreEncryption: false,
               throwOnInvalidObject: false,
             });
-            parsedCache.set(entry.sourceId, srcDoc);
+            srcDoc = loaded.isEncrypted ? null : loaded;
           } catch {
-            // Fallback via buildPdfFromEntries for malformed source
-            const singleBlob = await buildPdfFromEntries([entry]);
-            zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBlob);
-            setExportProgress(Math.round(((i + 1) / pages.length) * 90));
-            continue;
+            srcDoc = null;
+          }
+          parsedCache.set(entry.sourceId, srcDoc);
+        }
+        let wroteVector = false;
+        if (srcDoc) {
+          try {
+            const singleDoc = await PDFDocument.create();
+            const [copied] = await singleDoc.copyPages(srcDoc, [entry.pageIndex]);
+            if (entry.rotation !== 0) {
+              const nativeRot = copied.getRotation().angle;
+              copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+            }
+            singleDoc.addPage(copied);
+            const singleBytes = await singleDoc.save({ useObjectStreams: false });
+            zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
+            wroteVector = true;
+          } catch {
+            wroteVector = false;
           }
         }
-        const singleDoc = await PDFDocument.create();
-        const [copied] = await singleDoc.copyPages(srcDoc, [entry.pageIndex]);
-        if (entry.rotation !== 0) {
-          const nativeRot = copied.getRotation().angle;
-          copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+        if (!wroteVector) {
+          const singleBlob = await buildPdfFromEntries([entry]);
+          zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBlob);
         }
-        singleDoc.addPage(copied);
-        const singleBytes = await singleDoc.save({ useObjectStreams: false });
-        zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
         setExportProgress(Math.round(((i + 1) / pages.length) * 90));
         if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
       }
@@ -455,6 +497,9 @@ export default function PdfOrganizeTool({
   };
 
   const handleClear = () => {
+    loadSessionRef.current += 1;
+    setLoading(false);
+    setLoadProgress(0);
     for (const p of pages) {
       if (p.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(p.thumbUrl);
     }

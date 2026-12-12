@@ -65,47 +65,53 @@ export default function ImageCompressorTool({
 
   const itemsRef = useRef<ImageItem[]>([]);
   itemsRef.current = items;
-  const runCounterRef = useRef(0);
+  const settingsRef = useRef({ quality, format, maxDimension });
+  settingsRef.current = { quality, format, maxDimension };
+  const sessionEpochRef = useRef(0);
+  const settingsEpochRef = useRef(0);
+  const pendingQueueRef = useRef<string[]>([]);
+  const drainingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // StrictMode-safe cleanup of object URLs on genuine unmount
   useUnmountCleanup(() => {
+    sessionEpochRef.current += 1;
+    pendingQueueRef.current = [];
     for (const item of itemsRef.current) {
       URL.revokeObjectURL(item.originalUrl);
       if (item.compressedUrl) URL.revokeObjectURL(item.compressedUrl);
     }
   });
 
-  const runCompressionForItems = useCallback(
-    async (
-      targetIds: string[],
-      q: number,
-      fmt: OutputImageFormat,
-      maxDim: number
-    ) => {
-      const runId = ++runCounterRef.current;
-
-      setItems((prev) =>
-        prev.map((item) =>
-          targetIds.includes(item.id)
-            ? { ...item, status: 'compressing', error: undefined }
-            : item
-        )
-      );
-
-      for (const id of targetIds) {
+  const drainQueue = useCallback(async () => {
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    try {
+      while (pendingQueueRef.current.length > 0) {
+        const id = pendingQueueRef.current.shift()!;
+        const sess = sessionEpochRef.current;
+        const sett = settingsEpochRef.current;
+        const { quality: q, format: fmt, maxDimension: maxDim } = settingsRef.current;
         const current = itemsRef.current.find((i) => i.id === id);
         if (!current) continue;
+
         try {
           const result = await compressImageFile(current.file, {
             quality: q,
             format: fmt,
             maxDimension: maxDim || undefined,
           });
-          if (runCounterRef.current !== runId) {
-            return;
+          if (sessionEpochRef.current !== sess) {
+            break;
           }
-          const oldUrl = itemsRef.current.find((i) => i.id === id)?.compressedUrl ?? null;
+          if (settingsEpochRef.current !== sett) {
+            continue;
+          }
+          const liveItem = itemsRef.current.find((i) => i.id === id);
+          if (!liveItem) {
+            continue;
+          }
+          const oldUrl = liveItem.compressedUrl ?? null;
           const nextUrl = URL.createObjectURL(result.blob);
           setItems((prev) =>
             prev.map((item) => {
@@ -115,6 +121,7 @@ export default function ImageCompressorTool({
                 status: 'done',
                 result,
                 compressedUrl: nextUrl,
+                error: undefined,
               };
             })
           );
@@ -122,7 +129,8 @@ export default function ImageCompressorTool({
             setTimeout(() => URL.revokeObjectURL(oldUrl), 250);
           }
         } catch (err) {
-          if (runCounterRef.current !== runId) return;
+          if (sessionEpochRef.current !== sess) break;
+          if (settingsEpochRef.current !== sett) continue;
           setItems((prev) =>
             prev.map((item) =>
               item.id === id
@@ -136,8 +144,40 @@ export default function ImageCompressorTool({
           );
         }
       }
+    } finally {
+      drainingRef.current = false;
+      if (pendingQueueRef.current.length > 0) {
+        void drainQueue();
+      }
+    }
+  }, []);
+
+  const enqueueCompression = useCallback(
+    (targetIds: string[], resetForNewSettings = false) => {
+      if (targetIds.length === 0) return;
+      if (resetForNewSettings) {
+        settingsEpochRef.current += 1;
+        pendingQueueRef.current = [...targetIds];
+      } else {
+        const queued = new Set(pendingQueueRef.current);
+        for (const id of targetIds) {
+          if (!queued.has(id)) {
+            pendingQueueRef.current.push(id);
+            queued.add(id);
+          }
+        }
+      }
+      const targetSet = new Set(targetIds);
+      setItems((prev) =>
+        prev.map((item) =>
+          targetSet.has(item.id)
+            ? { ...item, status: 'compressing', error: undefined }
+            : item
+        )
+      );
+      void drainQueue();
     },
-    []
+    [drainQueue]
   );
 
   const addFiles = useCallback(
@@ -152,7 +192,7 @@ export default function ImageCompressorTool({
         file,
         originalUrl: URL.createObjectURL(file),
         compressedUrl: null,
-        status: 'idle',
+        status: 'compressing',
       }));
 
       setItems((prev) => {
@@ -164,10 +204,10 @@ export default function ImageCompressorTool({
 
       const newIds = created.map((c) => c.id);
       setTimeout(() => {
-        void runCompressionForItems(newIds, quality, format, maxDimension);
+        enqueueCompression(newIds, false);
       }, 20);
     },
-    [format, maxDimension, quality, runCompressionForItems]
+    [enqueueCompression]
   );
 
   // Consume files passed from homepage SmartDropzone (StrictMode-safe)
@@ -200,25 +240,23 @@ export default function ImageCompressorTool({
     }
     if (itemsRef.current.length === 0) return;
     const timer = window.setTimeout(() => {
-      void runCompressionForItems(
+      enqueueCompression(
         itemsRef.current.map((i) => i.id),
-        quality,
-        format,
-        maxDimension
+        true
       );
     }, 240);
     return () => window.clearTimeout(timer);
-  }, [quality, format, maxDimension, runCompressionForItems]);
+  }, [quality, format, maxDimension, enqueueCompression]);
 
   const removeItem = (id: string) => {
+    pendingQueueRef.current = pendingQueueRef.current.filter((qid) => qid !== id);
     const target = itemsRef.current.find((i) => i.id === id);
-    setItems((prev) => {
-      const next = prev.filter((i) => i.id !== id);
-      if (selectedId === id) {
-        setSelectedId(next[0]?.id ?? null);
-      }
-      return next;
-    });
+    const next = itemsRef.current.filter((i) => i.id !== id);
+    itemsRef.current = next;
+    setItems(next);
+    if (selectedId === id) {
+      setSelectedId(next[0]?.id ?? null);
+    }
     if (target) {
       setTimeout(() => {
         URL.revokeObjectURL(target.originalUrl);
@@ -228,10 +266,13 @@ export default function ImageCompressorTool({
   };
 
   const clearAll = () => {
-    for (const item of items) {
+    sessionEpochRef.current += 1;
+    pendingQueueRef.current = [];
+    for (const item of itemsRef.current) {
       URL.revokeObjectURL(item.originalUrl);
       if (item.compressedUrl) URL.revokeObjectURL(item.compressedUrl);
     }
+    itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
   };
@@ -357,6 +398,10 @@ export default function ImageCompressorTool({
                       {selectedItem.result.width}×{selectedItem.result.height}
                     </span>
                   </div>
+                ) : selectedItem.status === 'error' ? (
+                  <p className="mt-0.5 text-xs font-medium text-rose-600 dark:text-rose-400">
+                    {selectedItem.error || (locale === 'zh' ? '图片压缩失败' : 'Compression failed')}
+                  </p>
                 ) : (
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                     {t.common.processing}
@@ -415,6 +460,18 @@ export default function ImageCompressorTool({
                   selectedItem.result.compressedSize
                 )})`}
               />
+            ) : selectedItem.status === 'error' ? (
+              <div className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-2 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-6 text-center">
+                <AlertTriangle className="h-6 w-6 text-rose-500" />
+                <p className="text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {locale === 'zh' ? '该图片无法解码或压缩失败' : 'Failed to decode or compress this image'}
+                </p>
+                {selectedItem.error && (
+                  <p className="max-w-md break-all text-[11px] text-rose-600/80 dark:text-rose-300/80">
+                    {selectedItem.error}
+                  </p>
+                )}
+              </div>
             ) : (
               <div className="checkerboard relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08]">
                 <img
@@ -660,14 +717,7 @@ export default function ImageCompressorTool({
           {/* Re-compress manual trigger */}
           <button
             type="button"
-            onClick={() =>
-              void runCompressionForItems(
-                items.map((i) => i.id),
-                quality,
-                format,
-                maxDimension
-              )
-            }
+            onClick={() => enqueueCompression(items.map((i) => i.id), true)}
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-900/[0.08] bg-well-light px-4 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-100 dark:hover:bg-[#232732]"
           >
             <RefreshCw className="h-3.5 w-3.5" />

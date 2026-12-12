@@ -136,19 +136,39 @@ function renderSingleIdCanvas(
 
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(portrait, drawX, drawY, drawW, drawH);
 
-  // Subtle brightness/skin-lift adjustment in pure CPU pixels (zero GPU filter risk)
+  // Subtle brightness/skin-lift adjustment applied ONLY to portrait foreground pixels
+  // so official background RGB (#FFFFFF / #D9001B / #438EDB) stays 100% pure.
   if (brightness !== 0) {
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const d = imgData.data;
-    const delta = Math.round(brightness * 1.4);
-    for (let i = 0; i < d.length; i += 4) {
-      d[i] = Math.max(0, Math.min(255, d[i] + delta));
-      d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + delta));
-      d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + delta));
+    const fgCanvas = document.createElement('canvas');
+    fgCanvas.width = w;
+    fgCanvas.height = h;
+    try {
+      const fgCtx = fgCanvas.getContext('2d', { willReadFrequently: true });
+      if (fgCtx) {
+        fgCtx.imageSmoothingEnabled = true;
+        fgCtx.imageSmoothingQuality = 'high';
+        fgCtx.drawImage(portrait, drawX, drawY, drawW, drawH);
+        const imgData = fgCtx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        const delta = Math.round(brightness * 1.4);
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] === 0) continue;
+          d[i] = Math.max(0, Math.min(255, d[i] + delta));
+          d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + delta));
+          d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + delta));
+        }
+        fgCtx.putImageData(imgData, 0, 0);
+        ctx.drawImage(fgCanvas, 0, 0);
+      } else {
+        ctx.drawImage(portrait, drawX, drawY, drawW, drawH);
+      }
+    } finally {
+      fgCanvas.width = 0;
+      fgCanvas.height = 0;
     }
-    ctx.putImageData(imgData, 0, 0);
+  } else {
+    ctx.drawImage(portrait, drawX, drawY, drawW, drawH);
   }
 
   return canvas;
@@ -394,10 +414,13 @@ export default function IdPhotoTool({
         if (alreadyTransparent) {
           setCutoutImg(img);
           setUseCutout(true);
+          setAiRunning(false);
+          setAiError(null);
         } else {
           void runAiCutout(f, seq);
         }
       } catch {
+        setAiRunning(false);
         setAiError(locale === 'zh' ? '无法读取该人像图片' : 'Could not load image file');
       }
     },
@@ -439,15 +462,19 @@ export default function IdPhotoTool({
           brightness,
           1.25
         );
-        if (canvas.width !== rendered.width || canvas.height !== rendered.height) {
-          canvas.width = rendered.width;
-          canvas.height = rendered.height;
+        let ctx: CanvasRenderingContext2D | null = null;
+        try {
+          if (canvas.width !== rendered.width || canvas.height !== rendered.height) {
+            canvas.width = rendered.width;
+            canvas.height = rendered.height;
+          }
+          ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(rendered, 0, 0);
+        } finally {
+          rendered.width = 0;
+          rendered.height = 0;
         }
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(rendered, 0, 0);
-        rendered.width = 0;
-        rendered.height = 0;
 
         // Subtle translucent head & shoulder guide (editor-only)
         if (showGuide) {
@@ -487,19 +514,25 @@ export default function IdPhotoTool({
           brightness,
           0.75
         );
-        const { canvas: sheet } = renderSixInchPrintSheet(single, preset, showCutGuides);
-        const pw = Math.round(sheet.width * 0.6);
-        const ph = Math.round(sheet.height * 0.6);
-        if (sCanvas.width !== pw || sCanvas.height !== ph) {
-          sCanvas.width = pw;
-          sCanvas.height = ph;
+        let sheet: HTMLCanvasElement | null = null;
+        try {
+          sheet = renderSixInchPrintSheet(single, preset, showCutGuides).canvas;
+          const pw = Math.round(sheet.width * 0.6);
+          const ph = Math.round(sheet.height * 0.6);
+          if (sCanvas.width !== pw || sCanvas.height !== ph) {
+            sCanvas.width = pw;
+            sCanvas.height = ph;
+          }
+          const ctx = sCanvas.getContext('2d');
+          if (ctx) ctx.drawImage(sheet, 0, 0, pw, ph);
+        } finally {
+          single.width = 0;
+          single.height = 0;
+          if (sheet) {
+            sheet.width = 0;
+            sheet.height = 0;
+          }
         }
-        const ctx = sCanvas.getContext('2d');
-        if (ctx) ctx.drawImage(sheet, 0, 0, pw, ph);
-        single.width = 0;
-        single.height = 0;
-        sheet.width = 0;
-        sheet.height = 0;
       }
     });
     return () => cancelAnimationFrame(rafId);
@@ -602,14 +635,24 @@ export default function IdPhotoTool({
         brightness,
         1
       );
-      const { canvas: sheet, count } = renderSixInchPrintSheet(single, preset, showCutGuides);
-      const blob = await new Promise<Blob | null>((r) =>
-        sheet.toBlob((b) => r(b), 'image/jpeg', 0.95)
-      );
-      single.width = 0;
-      single.height = 0;
-      sheet.width = 0;
-      sheet.height = 0;
+      let sheet: HTMLCanvasElement | null = null;
+      let count = 0;
+      let blob: Blob | null = null;
+      try {
+        const res = renderSixInchPrintSheet(single, preset, showCutGuides);
+        sheet = res.canvas;
+        count = res.count;
+        blob = await new Promise<Blob | null>((r) =>
+          sheet!.toBlob((b) => r(b), 'image/jpeg', 0.95)
+        );
+      } finally {
+        single.width = 0;
+        single.height = 0;
+        if (sheet) {
+          sheet.width = 0;
+          sheet.height = 0;
+        }
+      }
       if (blob) {
         setLastExportInfo(
           `6寸冲印版 (${count}张) · ${PRINT_6INCH_W}×${PRINT_6INCH_H}px · ${formatBytes(blob.size)}`
@@ -634,6 +677,11 @@ export default function IdPhotoTool({
   if (!file || !activePortrait) {
     return (
       <div className="mx-auto max-w-3xl space-y-3">
+        {aiError && (
+          <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
+            {aiError}
+          </div>
+        )}
         <FileDropArea
           accept="image/png,image/jpeg,image/webp"
           onFiles={(files) => void loadFiles(files)}
@@ -1026,14 +1074,24 @@ export default function IdPhotoTool({
                     brightness,
                     1
                   );
-                  const { canvas: sheet, count } = renderSixInchPrintSheet(single, preset, showCutGuides);
-                  const blob = await new Promise<Blob | null>((r) =>
-                    sheet.toBlob((b) => r(b), 'image/jpeg', 0.95)
-                  );
-                  single.width = 0;
-                  single.height = 0;
-                  sheet.width = 0;
-                  sheet.height = 0;
+                  let sheet: HTMLCanvasElement | null = null;
+                  let count = 0;
+                  let blob: Blob | null = null;
+                  try {
+                    const res = renderSixInchPrintSheet(single, preset, showCutGuides);
+                    sheet = res.canvas;
+                    count = res.count;
+                    blob = await new Promise<Blob | null>((r) =>
+                      sheet!.toBlob((b) => r(b), 'image/jpeg', 0.95)
+                    );
+                  } finally {
+                    single.width = 0;
+                    single.height = 0;
+                    if (sheet) {
+                      sheet.width = 0;
+                      sheet.height = 0;
+                    }
+                  }
                   if (!blob) return [];
                   return [{ blob, filename: `${getBaseName(file.name)}-6inch-${count}pcs.jpg` }];
                 }}

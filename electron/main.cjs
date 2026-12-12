@@ -199,6 +199,47 @@ let mainWindow = null;
 let rendererReady = false;
 const pendingOpenFilePaths = [];
 const activeFFmpegJobs = new Map();
+const canceledFFmpegTasks = new Set();
+const nativeFFmpegStagingDirs = new Map();
+const nativeFFmpegOutputs = new Map();
+const openFileTokens = new Map();
+const MAX_CACHED_FFMPEG_OUTPUTS = 10;
+
+function safeRemoveDir(dirPath) {
+  if (!dirPath) return;
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch {
+    // On Windows, a closing HTTP Range <video> socket may briefly hold the file handle for a few ms;
+    // retry once asynchronously so temp folders are never left behind.
+    setTimeout(() => {
+      try {
+        fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore final cleanup errors
+      }
+    }, 300);
+  }
+}
+
+function releaseFFmpegOutputToken(token) {
+  if (!token) return;
+  const entry = nativeFFmpegOutputs.get(token);
+  if (!entry) return;
+  nativeFFmpegOutputs.delete(token);
+  safeRemoveDir(entry.tempDir);
+}
+
+function cleanupAllFFmpegTempDirs() {
+  for (const dir of nativeFFmpegStagingDirs.values()) safeRemoveDir(dir);
+  nativeFFmpegStagingDirs.clear();
+  for (const entry of nativeFFmpegOutputs.values()) safeRemoveDir(entry.tempDir);
+  nativeFFmpegOutputs.clear();
+}
+
+function sanitizeOutputFilename(name) {
+  return String(name || 'zerodrop-output.mp4').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'zerodrop-output.mp4';
+}
 
 function getSettingsPath() {
   return path.join(app.getPath('userData'), 'zerodrop-settings.json');
@@ -313,6 +354,152 @@ function parseFFmpegTimeSeconds(str) {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
+let cachedHwCapsPromise = null;
+
+/**
+ * Asynchronously probes which hardware H.264 GPU encoders actually work on this machine.
+ * Runs a tiny 1-frame lavfi null encode (~150-350ms total, 0ms UI blocking) and caches the result.
+ * Works on discrete GPUs (NVIDIA NVENC / AMD AMF / Apple VideoToolbox) AND integrated GPUs (Intel QSV / MediaFoundation / VAAPI).
+ */
+function getHardwareEncoderCapabilities() {
+  if (cachedHwCapsPromise) return cachedHwCapsPromise;
+
+  cachedHwCapsPromise = (async () => {
+    const cpuThreads = Math.max(1, (os.cpus() || []).length);
+    const ffmpegBin = resolveNativeFFmpegPath();
+    if (!ffmpegBin) {
+      return { cpuThreads, encoders: [], recommended: null };
+    }
+
+    const candidates = [];
+    if (process.platform === 'win32') {
+      candidates.push(
+        {
+          id: 'h264_nvenc',
+          vendor: 'nvidia',
+          discrete: true,
+          label: 'NVIDIA NVENC GPU',
+          labelZh: 'NVIDIA 显卡硬编',
+          probeArgs: ['-c:v', 'h264_nvenc', '-preset', 'p1'],
+        },
+        {
+          id: 'h264_amf',
+          vendor: 'amd',
+          discrete: true,
+          label: 'AMD AMF GPU',
+          labelZh: 'AMD 显卡硬编',
+          probeArgs: ['-c:v', 'h264_amf', '-quality', 'speed'],
+        },
+        {
+          id: 'h264_qsv',
+          vendor: 'intel',
+          discrete: false,
+          label: 'Intel Quick Sync GPU',
+          labelZh: 'Intel 核显硬编',
+          probeArgs: ['-c:v', 'h264_qsv', '-preset', 'veryfast'],
+        },
+        {
+          id: 'h264_mf',
+          vendor: 'windows',
+          discrete: false,
+          label: 'Windows Hardware Encoder',
+          labelZh: 'Windows 硬件编码',
+          // Must require -hw_encoding 1 + -pix_fmt nv12; without -hw_encoding 1, h264_mf silently uses CPU software MFT!
+          probeArgs: ['-pix_fmt', 'nv12', '-c:v', 'h264_mf', '-hw_encoding', '1'],
+        }
+      );
+    } else if (process.platform === 'darwin') {
+      candidates.push({
+        id: 'h264_videotoolbox',
+        vendor: 'apple',
+        discrete: true,
+        label: 'Apple VideoToolbox',
+        labelZh: 'Apple 芯片硬编',
+        probeArgs: ['-c:v', 'h264_videotoolbox'],
+      });
+    } else {
+      candidates.push({
+        id: 'h264_nvenc',
+        vendor: 'nvidia',
+        discrete: true,
+        label: 'NVIDIA NVENC GPU',
+        labelZh: 'NVIDIA 显卡硬编',
+        probeArgs: ['-c:v', 'h264_nvenc', '-preset', 'p1'],
+      });
+      if (fs.existsSync('/dev/dri/renderD128')) {
+        candidates.push({
+          id: 'h264_vaapi',
+          vendor: 'vaapi',
+          discrete: false,
+          label: 'Linux VAAPI GPU',
+          labelZh: 'Linux 核显硬编',
+          preInputArgs: ['-vaapi_device', '/dev/dri/renderD128'],
+          probeArgs: ['-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi'],
+        });
+      }
+    }
+
+    const probeOne = (cand) =>
+      new Promise((resolve) => {
+        const args = [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          ...(cand.preInputArgs || []),
+          '-f',
+          'lavfi',
+          '-i',
+          'color=c=black:s=256x256:r=25:d=0.04',
+          '-frames:v',
+          '1',
+          ...cand.probeArgs,
+          '-f',
+          'null',
+          '-',
+        ];
+        execFile(ffmpegBin, args, { windowsHide: true, timeout: 5000 }, (err) => {
+          resolve(!err);
+        });
+      });
+
+    const results = await Promise.all(
+      candidates.map(async (c) => ({ cand: c, ok: await probeOne(c) }))
+    );
+
+    const encoders = results
+      .filter((r) => r.ok)
+      .map(({ cand }) => ({
+        id: cand.id,
+        vendor: cand.vendor,
+        discrete: cand.discrete,
+        label: cand.label,
+        labelZh: cand.labelZh,
+      }));
+
+    // Smart recommendation:
+    // 1) Discrete GPUs (NVIDIA NVENC / AMD AMF / Apple VideoToolbox) ALWAYS beat CPU in speed & efficiency.
+    // 2) Integrated GPUs (Intel QSV / MediaFoundation / VAAPI) crush CPU on typical 4–16 thread laptops/PCs;
+    //    on >16 thread flagship CPUs without a discrete GPU, keep multi-core CPU as default while still offering iGPU toggle.
+    const discreteBest = encoders.find((e) => e.discrete);
+    const integratedBest = encoders.find((e) => !e.discrete);
+    let recommended = null;
+    if (discreteBest) {
+      recommended = discreteBest.id;
+    } else if (integratedBest && cpuThreads <= 16) {
+      recommended = integratedBest.id;
+    }
+
+    return { cpuThreads, encoders, recommended };
+  })().catch(() => ({
+    cpuThreads: Math.max(1, (os.cpus() || []).length),
+    encoders: [],
+    recommended: null,
+  }));
+
+  return cachedHwCapsPromise;
+}
+
 function extractFilePathsFromArgv(argv) {
   const skip = app.isPackaged ? 1 : 2;
   const results = [];
@@ -341,15 +528,33 @@ function dispatchOpenFilesToRenderer(filePaths) {
   for (const fp of filePaths) {
     try {
       const stat = fs.statSync(fp);
-      // Avoid saturating IPC if user accidentally passes a multi-GB system file
-      if (stat.size > 1500 * 1024 * 1024) continue;
       const ext = path.extname(fp).toLowerCase();
-      const data = fs.readFileSync(fp);
-      payloads.push({
-        name: path.basename(fp),
-        mime: (MIME_TYPES[ext] || 'application/octet-stream').split(';')[0],
-        data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-      });
+      const mime = (MIME_TYPES[ext] || 'application/octet-stream').split(';')[0];
+      // Small files (<= 32 MB): inline over IPC for instant handoff;
+      // Large files (> 32 MB): stream via local HTTP /__open-file/:token so 1 GB+ videos never crash Mojo IPC or get silently dropped!
+      if (stat.size <= 32 * 1024 * 1024) {
+        const data = fs.readFileSync(fp);
+        payloads.push({
+          name: path.basename(fp),
+          mime,
+          sourcePath: fp,
+          data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+        });
+      } else {
+        const token = `open-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        openFileTokens.set(token, { filePath: fp, mime });
+        if (openFileTokens.size > 20) {
+          const oldest = openFileTokens.keys().next().value;
+          if (oldest) openFileTokens.delete(oldest);
+        }
+        payloads.push({
+          name: path.basename(fp),
+          mime,
+          size: stat.size,
+          url: `/__open-file/${token}`,
+          sourcePath: fp,
+        });
+      }
     } catch {
       // ignore unreadable files
     }
@@ -381,6 +586,155 @@ function startLocalServer() {
       try {
         const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         let pathname = decodeURIComponent(reqUrl.pathname);
+
+        // Zero-copy HTTP streaming for large files dropped onto ZeroDrop.exe icon (> 32 MB)
+        if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/__open-file/')) {
+          const token = path.basename(pathname.slice('/__open-file/'.length));
+          const entry = openFileTokens.get(token);
+          if (!entry || !fs.existsSync(entry.filePath)) {
+            res.writeHead(404);
+            res.end('File not found');
+            return;
+          }
+          const stat = fs.statSync(entry.filePath);
+          res.writeHead(200, {
+            'Content-Length': stat.size,
+            'Content-Type': entry.mime || 'application/octet-stream',
+            'Cache-Control': 'no-store',
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const rs = fs.createReadStream(entry.filePath);
+          rs.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+          });
+          res.on('close', () => rs.destroy());
+          rs.pipe(res);
+          return;
+        }
+
+        // Zero-copy HTTP streaming input upload for large in-memory Blobs without a native disk path
+        if (req.method === 'PUT' && pathname.startsWith('/__ff-in/')) {
+          const parts = pathname.slice('/__ff-in/'.length).split('/');
+          const taskId = parts[0] || '';
+          const rawName = parts.slice(1).join('/');
+          const safeName = path.basename(rawName);
+          if (!/^[a-zA-Z0-9_-]{6,64}$/.test(taskId) || !safeName || safeName === '.' || safeName === '..') {
+            res.writeHead(400);
+            res.end('Invalid upload target');
+            return;
+          }
+          let stageDir = nativeFFmpegStagingDirs.get(taskId);
+          if (!stageDir || !fs.existsSync(stageDir)) {
+            stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-ff-'));
+            nativeFFmpegStagingDirs.set(taskId, stageDir);
+          }
+          const targetPath = path.join(stageDir, safeName);
+          const ws = fs.createWriteStream(targetPath);
+          let finished = false;
+          const fail = (err) => {
+            if (finished) return;
+            finished = true;
+            ws.destroy();
+            try {
+              if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+            } catch {
+              // ignore
+            }
+            if (!res.headersSent) res.writeHead(500);
+            res.end(String(err || 'Upload failed'));
+          };
+          req.on('error', fail);
+          req.on('aborted', () => fail('Upload aborted'));
+          ws.on('error', fail);
+          ws.on('finish', () => {
+            if (finished) return;
+            finished = true;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{"ok":true}');
+          });
+          req.pipe(ws);
+          return;
+        }
+
+        // Zero-copy HTTP Range streaming for native FFmpeg output files (supports multi-GB video playback & fetch!)
+        if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/__ff-out/')) {
+          const token = path.basename(pathname.slice('/__ff-out/'.length));
+          const entry = nativeFFmpegOutputs.get(token);
+          if (!entry || !fs.existsSync(entry.filePath)) {
+            res.writeHead(404);
+            res.end('Output not found');
+            return;
+          }
+          const stat = fs.statSync(entry.filePath);
+          const total = stat.size;
+          const contentType = entry.mime || 'application/octet-stream';
+          const rangeHeader = req.headers.range;
+
+          if (rangeHeader && typeof rangeHeader === 'string') {
+            const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+            if (!match) {
+              res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+              res.end();
+              return;
+            }
+            let start = match[1] ? parseInt(match[1], 10) : 0;
+            let end = match[2] ? parseInt(match[2], 10) : total - 1;
+            if (!match[1] && match[2]) {
+              const suffix = parseInt(match[2], 10);
+              start = Math.max(0, total - suffix);
+              end = total - 1;
+            }
+            if (isNaN(start) || isNaN(end) || start > end || start >= total) {
+              res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+              res.end();
+              return;
+            }
+            end = Math.min(end, total - 1);
+            const chunkLen = end - start + 1;
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${total}`,
+              'Accept-Ranges': 'bytes',
+              'Content-Length': chunkLen,
+              'Content-Type': contentType,
+              'Cache-Control': 'no-store',
+            });
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            const rs = fs.createReadStream(entry.filePath, { start, end });
+            rs.on('error', () => {
+              if (!res.headersSent) res.writeHead(500);
+              res.end();
+            });
+            res.on('close', () => rs.destroy());
+            rs.pipe(res);
+            return;
+          }
+
+          res.writeHead(200, {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': total,
+            'Content-Type': contentType,
+            'Cache-Control': 'no-store',
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const rs = fs.createReadStream(entry.filePath);
+          rs.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+          });
+          res.on('close', () => rs.destroy());
+          rs.pipe(res);
+          return;
+        }
 
         if (pathname.startsWith('/ocr/')) {
           const rel = path.basename(pathname);
@@ -487,97 +841,268 @@ function registerIpcHandlers() {
     }
   });
 
-  // Native multi-core FFmpeg runner over IPC
+  ipcMain.handle('zerodrop:ffmpeg:hw-info', () => getHardwareEncoderCapabilities());
+
+  // Native multi-core zero-copy FFmpeg runner over IPC (0 bytes of large video sent through Mojo IPC!)
   ipcMain.handle('zerodrop:ffmpeg:run', async (event, payload) => {
     const ffmpegBin = resolveNativeFFmpegPath();
     if (!ffmpegBin) {
       throw new Error('Native FFmpeg binary unavailable');
     }
 
-    const { taskId, inputs, args, outputName } = payload;
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-ff-'));
+    const { taskId, inputs, args, fallbackArgs, outputName, outputMime } = payload;
+    let tempDir = nativeFFmpegStagingDirs.get(taskId);
+    if (tempDir && fs.existsSync(tempDir)) {
+      nativeFFmpegStagingDirs.delete(taskId);
+    } else {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-ff-'));
+    }
+
+    const tempInputFilesToClean = [];
+    const stagedIndirectInputs = new Set();
+    let keepOutputDir = false;
 
     try {
+      const attemptList = [
+        args,
+        ...(Array.isArray(fallbackArgs) ? fallbackArgs.filter((a) => Array.isArray(a) && a.length > 0) : []),
+      ];
+
+      // Stage uploaded / tiny inline inputs once before running attempts
       for (const inp of inputs) {
         const safeName = path.basename(inp.name);
         const target = path.join(tempDir, safeName);
-        fs.writeFileSync(target, Buffer.from(inp.data));
+        if (inp.sourcePath && typeof inp.sourcePath === 'string' && fs.existsSync(inp.sourcePath)) {
+          continue;
+        } else if (inp.uploaded) {
+          if (!fs.existsSync(target)) {
+            throw new Error(`Staged input file missing: ${safeName}`);
+          }
+          tempInputFilesToClean.push(target);
+        } else if (inp.data) {
+          fs.writeFileSync(target, Buffer.from(inp.data));
+          tempInputFilesToClean.push(target);
+        } else {
+          throw new Error(`Missing input payload for ${safeName}`);
+        }
       }
-
-      const fullArgs = ['-y', '-hide_banner', ...args];
-      let durationSec = null;
-      let stderrTail = '';
-
-      await new Promise((resolve, reject) => {
-        const child = spawn(ffmpegBin, fullArgs, {
-          cwd: tempDir,
-          windowsHide: true,
-        });
-
-        activeFFmpegJobs.set(taskId, child);
-
-        child.stderr.on('data', (chunk) => {
-          const text = chunk.toString('utf8');
-          stderrTail = (stderrTail + text).slice(-2500);
-
-          if (durationSec === null) {
-            const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
-            if (durMatch) {
-              const parsed = parseFFmpegTimeSeconds(durMatch[1]);
-              if (parsed && parsed > 0) durationSec = parsed;
-            }
-          }
-
-          const timeMatches = [...text.matchAll(/time=(\d+:\d+:\d+(?:\.\d+)?)/g)];
-          if (timeMatches.length > 0 && durationSec && durationSec > 0) {
-            const last = timeMatches[timeMatches.length - 1][1];
-            const cur = parseFFmpegTimeSeconds(last);
-            if (cur !== null) {
-              const pct = Math.max(1, Math.min(99, Math.round((cur / durationSec) * 100)));
-              if (!event.sender.isDestroyed()) {
-                event.sender.send('zerodrop:ffmpeg:progress', { taskId, percent: pct });
-              }
-            }
-          }
-        });
-
-        child.on('error', (err) => {
-          activeFFmpegJobs.delete(taskId);
-          reject(err);
-        });
-
-        child.on('close', (code, signal) => {
-          activeFFmpegJobs.delete(taskId);
-          if (signal === 'SIGKILL' || signal === 'SIGTERM') {
-            reject(new Error('ABORTED'));
-          } else if (code === 0) {
-            resolve();
-          } else {
-            reject(new Error(`Native FFmpeg exited with code ${code}: ${stderrTail.slice(-300)}`));
-          }
-        });
-      });
 
       const outPath = path.join(tempDir, path.basename(outputName));
-      if (!fs.existsSync(outPath)) {
-        throw new Error('FFmpeg did not produce expected output file');
+      let succeededAttemptIndex = 0;
+      let lastError = null;
+
+      for (let attemptIdx = 0; attemptIdx < attemptList.length; attemptIdx++) {
+        const rewrittenArgs = [...attemptList[attemptIdx]];
+
+        for (const inp of inputs) {
+          const safeName = path.basename(inp.name);
+          const target = path.join(tempDir, safeName);
+          if (!(inp.sourcePath && typeof inp.sourcePath === 'string' && fs.existsSync(inp.sourcePath))) {
+            continue;
+          }
+
+          let replacedInArgs = false;
+          for (let i = 0; i < rewrittenArgs.length - 1; i++) {
+            if (rewrittenArgs[i] === safeName) {
+              rewrittenArgs[i] = inp.sourcePath;
+              replacedInArgs = true;
+            }
+          }
+
+          if (!replacedInArgs && !stagedIndirectInputs.has(safeName)) {
+            let linked = false;
+            try {
+              fs.linkSync(inp.sourcePath, target);
+              linked = true;
+            } catch {
+              try {
+                fs.symlinkSync(inp.sourcePath, target, 'file');
+                linked = true;
+              } catch {
+                // cross-drive without symlink privilege: copy directly disk-to-disk in OS (0 renderer RAM)
+              }
+            }
+            if (!linked) {
+              await fs.promises.copyFile(inp.sourcePath, target);
+            }
+            stagedIndirectInputs.add(safeName);
+            tempInputFilesToClean.push(target);
+          }
+        }
+
+        if (canceledFFmpegTasks.has(taskId)) {
+          throw new Error('ABORTED');
+        }
+
+        // Remove any partial output left over from a failed GPU attempt before retrying fallback
+        try {
+          if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+        } catch {
+          // ignore
+        }
+
+        const fullArgs = ['-y', '-hide_banner', ...rewrittenArgs];
+        let durationSec = null;
+        let stderrTail = '';
+
+        try {
+          await new Promise((resolve, reject) => {
+            if (canceledFFmpegTasks.has(taskId)) {
+              reject(new Error('ABORTED'));
+              return;
+            }
+            const child = spawn(ffmpegBin, fullArgs, {
+              cwd: tempDir,
+              windowsHide: true,
+            });
+
+            activeFFmpegJobs.set(taskId, child);
+
+            child.stderr.on('data', (chunk) => {
+              const text = chunk.toString('utf8');
+              stderrTail = (stderrTail + text).slice(-2500);
+
+              if (durationSec === null) {
+                const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
+                if (durMatch) {
+                  const parsed = parseFFmpegTimeSeconds(durMatch[1]);
+                  if (parsed && parsed > 0) durationSec = parsed;
+                }
+              }
+
+              const timeMatches = [...text.matchAll(/time=(\d+:\d+:\d+(?:\.\d+)?)/g)];
+              const speedMatches = [...text.matchAll(/speed=\s*([\d.]+)x/g)];
+              const speedVal =
+                speedMatches.length > 0 ? Number(speedMatches[speedMatches.length - 1][1]) : null;
+
+              if (timeMatches.length > 0 && durationSec && durationSec > 0) {
+                const last = timeMatches[timeMatches.length - 1][1];
+                const cur = parseFFmpegTimeSeconds(last);
+                if (cur !== null) {
+                  const pct = Math.max(1, Math.min(99, Math.round((cur / durationSec) * 100)));
+                  const remaining = Math.max(0, durationSec - cur);
+                  const etaSec =
+                    speedVal && Number.isFinite(speedVal) && speedVal > 0.05
+                      ? Math.max(1, Math.round(remaining / speedVal))
+                      : null;
+                  if (!event.sender.isDestroyed()) {
+                    event.sender.send('zerodrop:ffmpeg:progress', {
+                      taskId,
+                      percent: pct,
+                      speed: speedVal && Number.isFinite(speedVal) ? speedVal : null,
+                      etaSec,
+                      attemptIndex: attemptIdx,
+                    });
+                  }
+                }
+              }
+            });
+
+            child.on('error', (err) => {
+              activeFFmpegJobs.delete(taskId);
+              reject(err);
+            });
+
+            child.on('close', (code, signal) => {
+              activeFFmpegJobs.delete(taskId);
+              if (signal === 'SIGKILL' || signal === 'SIGTERM') {
+                reject(new Error('ABORTED'));
+              } else if (code === 0) {
+                resolve();
+              } else {
+                reject(new Error(`Native FFmpeg exited with code ${code}: ${stderrTail.slice(-300)}`));
+              }
+            });
+          });
+
+          if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+            throw new Error('FFmpeg did not produce expected output file');
+          }
+
+          succeededAttemptIndex = attemptIdx;
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (err instanceof Error && err.message === 'ABORTED') {
+            throw err;
+          }
+          // Try next fallback attempt if available (e.g. CUDA zero-copy -> CPU decode + GPU -> CPU libx264)
+          if (attemptIdx < attemptList.length - 1 && !event.sender.isDestroyed()) {
+            event.sender.send('zerodrop:ffmpeg:progress', {
+              taskId,
+              percent: 1,
+              speed: null,
+              etaSec: null,
+              attemptIndex: attemptIdx + 1,
+            });
+          }
+        }
       }
-      const outBuf = fs.readFileSync(outPath);
+
+      if (lastError) {
+        throw lastError;
+      }
+
+      // Free staged/copied temporary inputs immediately while keeping the output file ready for streaming/saving
+      for (const f of tempInputFilesToClean) {
+        if (f !== outPath) {
+          try {
+            if (fs.existsSync(f)) fs.unlinkSync(f);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const stat = fs.statSync(outPath);
+      const token = `${taskId}-${Date.now().toString(36)}`;
+      const mime = outputMime || MIME_TYPES[path.extname(outPath).toLowerCase()] || 'application/octet-stream';
+
+      // Cap retained temporary outputs so disk never fills up if a caller forgets to release
+      while (nativeFFmpegOutputs.size >= MAX_CACHED_FFMPEG_OUTPUTS) {
+        const oldestKey = nativeFFmpegOutputs.keys().next().value;
+        if (!oldestKey) break;
+        releaseFFmpegOutputToken(oldestKey);
+      }
+
+      nativeFFmpegOutputs.set(token, { filePath: outPath, tempDir, size: stat.size, mime });
+      keepOutputDir = true;
+
       if (!event.sender.isDestroyed()) {
-        event.sender.send('zerodrop:ffmpeg:progress', { taskId, percent: 100 });
+        event.sender.send('zerodrop:ffmpeg:progress', {
+          taskId,
+          percent: 100,
+          speed: null,
+          etaSec: 0,
+          attemptIndex: succeededAttemptIndex,
+        });
       }
-      return new Uint8Array(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+      return {
+        token,
+        url: `/__ff-out/${token}`,
+        size: stat.size,
+        mime,
+        attemptIndex: succeededAttemptIndex,
+      };
     } finally {
       activeFFmpegJobs.delete(taskId);
-      try {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup errors
+      canceledFFmpegTasks.delete(taskId);
+      if (!keepOutputDir) {
+        safeRemoveDir(tempDir);
       }
     }
   });
 
   ipcMain.handle('zerodrop:ffmpeg:cancel', (_event, taskId) => {
+    if (typeof taskId === 'string') {
+      canceledFFmpegTasks.add(taskId);
+      // Bound set size in case cancel is ever called for a non-running taskId
+      if (canceledFFmpegTasks.size > 64) {
+        const oldest = canceledFFmpegTasks.values().next().value;
+        if (oldest) canceledFFmpegTasks.delete(oldest);
+      }
+    }
     const child = activeFFmpegJobs.get(taskId);
     if (child) {
       try {
@@ -587,6 +1112,49 @@ function registerIpcHandlers() {
       }
       activeFFmpegJobs.delete(taskId);
     }
+    const staged = nativeFFmpegStagingDirs.get(taskId);
+    if (staged) {
+      nativeFFmpegStagingDirs.delete(taskId);
+      safeRemoveDir(staged);
+    }
+  });
+
+  ipcMain.handle('zerodrop:ffmpeg:release', (_event, token) => {
+    if (typeof token === 'string') {
+      releaseFFmpegOutputToken(token);
+    }
+  });
+
+  ipcMain.handle('zerodrop:ffmpeg:save', async (_event, { token, filename }) => {
+    const entry = typeof token === 'string' ? nativeFFmpegOutputs.get(token) : null;
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      throw new Error('Processed output file expired — please run again.');
+    }
+
+    const safeName = sanitizeOutputFilename(filename);
+    const downloadsDir = app.getPath('downloads');
+    let targetPath;
+
+    if (desktopSettings.quickSave) {
+      targetPath = getUniqueDownloadPath(downloadsDir, safeName);
+    } else {
+      const res = await dialog.showSaveDialog(mainWindow || undefined, {
+        defaultPath: path.join(downloadsDir, safeName),
+      });
+      if (res.canceled || !res.filePath) {
+        return { canceled: true };
+      }
+      targetPath = res.filePath;
+    }
+
+    await fs.promises.copyFile(entry.filePath, targetPath);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('zerodrop:download-complete', {
+        filename: path.basename(targetPath),
+        savedPath: targetPath,
+      });
+    }
+    return { canceled: false, savedPath: targetPath };
   });
 }
 
@@ -732,7 +1300,7 @@ async function createWindow() {
           message: '渲染进程意外中止，未能继续当前操作',
           detail:
             `原因：${details.reason} (code ${details.exitCode})\n` +
-            `如果曾手动移动过软件安装目录，请重新运行安装包覆盖安装，或将目录恢复后重试。`,
+            `请重试当前操作；如果问题持续，可在软件日志目录查看 crash.log。`,
           buttons: ['重新加载当前页面', '返回首页'],
           defaultId: 0,
         })
@@ -774,9 +1342,10 @@ async function createWindow() {
 
     item.once('done', (_e, state) => {
       if (state === 'completed' && mainWindow && !mainWindow.isDestroyed()) {
+        const savedPath = item.getSavePath();
         mainWindow.webContents.send('zerodrop:download-complete', {
-          filename,
-          savedPath: item.getSavePath(),
+          filename: savedPath ? path.basename(savedPath) : filename,
+          savedPath,
         });
       }
     });
@@ -838,6 +1407,7 @@ if (!gotLock) {
     registerIpcHandlers();
     buildAppMenu();
     void createWindow();
+    void getHardwareEncoderCapabilities();
     healMovedWindowsInstall();
 
     app.on('activate', () => {
@@ -845,6 +1415,10 @@ if (!gotLock) {
         void createWindow();
       }
     });
+  });
+
+  app.on('before-quit', () => {
+    cleanupAllFFmpegTempDirs();
   });
 
   app.on('window-all-closed', () => {
@@ -856,6 +1430,7 @@ if (!gotLock) {
       }
     }
     activeFFmpegJobs.clear();
+    cleanupAllFFmpegTempDirs();
 
     if (staticServer) {
       staticServer.close();

@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Hand,
   Loader2,
   Paintbrush,
   Redo2,
@@ -25,7 +26,7 @@ import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
-type DrawMode = 'rect' | 'brush';
+type DrawMode = 'rect' | 'brush' | 'pan';
 type RedactEffect = 'mosaic' | 'blur' | 'solid';
 
 interface Point {
@@ -554,6 +555,7 @@ export default function PrivacyBlurTool({
   }, []);
 
   useUnmountCleanup(() => {
+    loadSeqRef.current += 1;
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
@@ -738,16 +740,30 @@ export default function PrivacyBlurTool({
   }, []);
 
   useEffect(() => {
+    if (!loaded) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redo();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [redo, undo]);
+  }, [loaded, redo, undo]);
 
   // Rebuild committed offscreen layer ONLY when committed actions or loaded image change
   useEffect(() => {
@@ -800,7 +816,7 @@ export default function PrivacyBlurTool({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!loaded || !canvasRef.current) return;
+    if (!loaded || !canvasRef.current || mode === 'pan') return;
     const pt = clientToNormalizedPoint(e);
     if (!pt) return;
 
@@ -954,14 +970,26 @@ export default function PrivacyBlurTool({
 
       oCtx.drawImage(srcCanvas, 0, 0, ew, eh);
 
+      const MAX_EXPORT_FILTERS = 3;
       const getExportFilter = (
         eff: Exclude<RedactEffect, 'solid'>,
         str: number
       ): HTMLCanvasElement => {
         const key = `${eff}-${str}`;
         const hit = exportFilters.get(key);
-        if (hit) return hit;
+        if (hit) {
+          exportFilters.delete(key);
+          exportFilters.set(key, hit);
+          return hit;
+        }
         const built = buildFilteredCanvas(srcCanvas!, eff, str);
+        if (exportFilters.size >= MAX_EXPORT_FILTERS) {
+          const oldestKey = exportFilters.keys().next().value;
+          if (oldestKey) {
+            releaseCanvas(exportFilters.get(oldestKey));
+            exportFilters.delete(oldestKey);
+          }
+        }
         exportFilters.set(key, built);
         return built;
       };
@@ -1099,6 +1127,28 @@ export default function PrivacyBlurTool({
             </div>
 
             <div className="flex items-center gap-1.5">
+              {isTallImage && (
+                <button
+                  type="button"
+                  onClick={() => setMode((m) => (m === 'pan' ? 'rect' : 'pan'))}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    mode === 'pan'
+                      ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500'
+                      : 'border-slate-900/[0.08] bg-well-light text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200'
+                  }`}
+                >
+                  <Hand className="h-3.5 w-3.5" />
+                  <span>
+                    {mode === 'pan'
+                      ? locale === 'zh'
+                        ? '滑动中'
+                        : 'Scrolling'
+                      : locale === 'zh'
+                        ? '滑动长图'
+                        : 'Scroll'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={actions.length === 0}
@@ -1145,8 +1195,12 @@ export default function PrivacyBlurTool({
               onPointerCancel={finishStroke}
               className={
                 isTallImage
-                  ? 'h-auto w-full max-w-[460px] cursor-crosshair touch-none rounded shadow-sm'
-                  : 'max-h-[580px] max-w-full cursor-crosshair touch-none rounded shadow-sm'
+                  ? `h-auto w-full max-w-[460px] rounded shadow-sm ${
+                      mode === 'pan' ? 'cursor-grab touch-pan-y' : 'cursor-crosshair touch-none'
+                    }`
+                  : `max-h-[580px] max-w-full rounded shadow-sm ${
+                      mode === 'pan' ? 'cursor-grab touch-pan-y' : 'cursor-crosshair touch-none'
+                    }`
               }
             />
           </div>
@@ -1161,30 +1215,42 @@ export default function PrivacyBlurTool({
             <p className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
               {t.tools.privacyBlur.toolLabel}
             </p>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => setMode('rect')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex items-center justify-center gap-1 rounded-xl border px-2 py-2.5 text-xs font-semibold transition-colors ${
                   mode === 'rect'
                     ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500'
                     : 'border-slate-900/[0.08] bg-well-light/70 text-slate-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
                 }`}
               >
-                <Square className="h-3.5 w-3.5" />
-                <span>{t.tools.privacyBlur.modeRect}</span>
+                <Square className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t.tools.privacyBlur.modeRect}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setMode('brush')}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex items-center justify-center gap-1 rounded-xl border px-2 py-2.5 text-xs font-semibold transition-colors ${
                   mode === 'brush'
                     ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500'
                     : 'border-slate-900/[0.08] bg-well-light/70 text-slate-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
                 }`}
               >
-                <Paintbrush className="h-3.5 w-3.5" />
-                <span>{t.tools.privacyBlur.modeBrush}</span>
+                <Paintbrush className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t.tools.privacyBlur.modeBrush}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('pan')}
+                className={`inline-flex items-center justify-center gap-1 rounded-xl border px-2 py-2.5 text-xs font-semibold transition-colors ${
+                  mode === 'pan'
+                    ? 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500'
+                    : 'border-slate-900/[0.08] bg-well-light/70 text-slate-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
+                }`}
+              >
+                <Hand className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{locale === 'zh' ? '滑动浏览' : 'Scroll'}</span>
               </button>
             </div>
           </div>

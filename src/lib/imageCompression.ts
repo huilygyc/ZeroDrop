@@ -28,10 +28,11 @@ export interface CompressedImageResult {
 
 function resolveTargetMime(file: File, format: OutputImageFormat): string {
   if (format !== 'keep') return format;
-  if (file.type === 'image/png' || file.name.toLowerCase().endsWith('.png')) {
+  const lower = file.name.toLowerCase();
+  if (file.type === 'image/png' || lower.endsWith('.png') || file.type === 'image/bmp' || lower.endsWith('.bmp')) {
     return 'image/png';
   }
-  if (file.type === 'image/webp' || file.name.toLowerCase().endsWith('.webp')) {
+  if (file.type === 'image/webp' || lower.endsWith('.webp') || file.type === 'image/avif' || lower.endsWith('.avif')) {
     return 'image/webp';
   }
   return 'image/jpeg';
@@ -50,9 +51,39 @@ export function mimeToExtension(mime: string): string {
   }
 }
 
-async function decodeImage(file: Blob): Promise<{ bitmap: ImageBitmap; width: number; height: number }> {
-  const bitmap = await createImageBitmap(file);
-  return { bitmap, width: bitmap.width, height: bitmap.height };
+async function decodeImage(
+  file: Blob
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        close: () => bitmap.close(),
+      };
+    } catch {
+      // Fall back to HTMLImageElement on older Android 7-9 WebViews or uncommon formats
+    }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode image'));
+      el.src = url;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => {},
+    };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function computeScaledSize(
@@ -76,7 +107,7 @@ function computeScaledSize(
 }
 
 function drawToCanvas(
-  bitmap: ImageBitmap,
+  source: CanvasImageSource,
   targetW: number,
   targetH: number,
   fillWhite: boolean
@@ -92,7 +123,7 @@ function drawToCanvas(
   }
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+  ctx.drawImage(source, 0, 0, targetW, targetH);
   return canvas;
 }
 
@@ -121,7 +152,7 @@ export async function compressImageFile(
 ): Promise<CompressedImageResult> {
   const quality = Math.max(10, Math.min(100, Math.round(options.quality)));
   const targetMime = resolveTargetMime(file, options.format);
-  const { bitmap, width: origW, height: origH } = await decodeImage(file);
+  const { source, width: origW, height: origH, close } = await decodeImage(file);
 
   const { width: targetW, height: targetH, resized } = computeScaledSize(
     origW,
@@ -134,22 +165,35 @@ export async function compressImageFile(
   try {
     if (targetMime === 'image/png') {
       // Real PNG compression via UPNG-js color quantization
-      const canvas = drawToCanvas(bitmap, targetW, targetH, false);
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-      const imgData = ctx.getImageData(0, 0, targetW, targetH);
+      const canvas = drawToCanvas(source, targetW, targetH, false);
+      try {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+        const imgData = ctx.getImageData(0, 0, targetW, targetH);
 
-      // Map quality 10..99 to quantized palette size 16..256; quality 100 = lossless re-encode (cnum = 0)
-      const cnum =
-        quality >= 100
-          ? 0
-          : Math.max(16, Math.min(256, Math.round(16 + ((quality - 10) / 89) * 240)));
+        // Map quality 10..99 to quantized palette size 16..256; quality 100 = lossless re-encode (cnum = 0)
+        const cnum =
+          quality >= 100
+            ? 0
+            : Math.max(16, Math.min(256, Math.round(16 + ((quality - 10) / 89) * 240)));
 
-      const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
-      producedBlob = new Blob([encoded], { type: 'image/png' });
+        // Yield before heavy synchronous UPNG quantization so UI / Android WebView stays responsive
+        await new Promise((r) => setTimeout(r, 0));
+        const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
+        producedBlob = new Blob([encoded], { type: 'image/png' });
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     } else if (targetMime === 'image/jpeg') {
       // Fill white background so transparent PNGs don't turn black in JPEG
-      const canvas = drawToCanvas(bitmap, targetW, targetH, true);
-      const canvasBlob = await canvasToBlob(canvas, 'image/jpeg', quality / 100);
+      const canvas = drawToCanvas(source, targetW, targetH, true);
+      let canvasBlob: Blob;
+      try {
+        canvasBlob = await canvasToBlob(canvas, 'image/jpeg', quality / 100);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
 
       // Also compare with browser-image-compression for high-efficiency JPEG output on large photos
       if (file.size > 150 * 1024 && file.type === 'image/jpeg' && !resized) {
@@ -170,25 +214,32 @@ export async function compressImageFile(
       }
     } else {
       // WebP (or other browser-supported lossy format)
-      const canvas = drawToCanvas(bitmap, targetW, targetH, false);
-      producedBlob = await canvasToBlob(canvas, targetMime, quality / 100);
+      const canvas = drawToCanvas(source, targetW, targetH, false);
+      try {
+        producedBlob = await canvasToBlob(canvas, targetMime, quality / 100);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
   } finally {
-    bitmap.close();
+    close();
   }
 
+  const origExtMatch = file.name.match(/\.([a-z0-9]{2,5})$/i);
+  const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
   const sameFormat =
-    options.format === 'keep' ||
     file.type === targetMime ||
-    (file.type === 'image/jpg' && targetMime === 'image/jpeg');
+    (file.type === 'image/jpg' && targetMime === 'image/jpeg') ||
+    (options.format === 'keep' && (!file.type || file.type === targetMime));
 
   // If output is unexpectedly larger than original and user didn't request format conversion or downscaling,
-  // retain the smaller original file and notify the user.
+  // retain the smaller original file while preserving its true extension (never mislabel BMP/AVIF as .jpg!).
   if (sameFormat && !resized && producedBlob.size >= file.size) {
     return {
       blob: file,
       mimeType: file.type || targetMime,
-      extension: mimeToExtension(file.type || targetMime),
+      extension: origExt || mimeToExtension(file.type || targetMime),
       width: origW,
       height: origH,
       originalWidth: origW,

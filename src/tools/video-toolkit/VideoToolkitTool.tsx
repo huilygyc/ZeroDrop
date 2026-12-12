@@ -21,13 +21,16 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import {
-  downloadBlob,
   formatBytes,
   formatDuration,
   getBaseName,
   getFileExtension,
 } from '../../lib/format';
-import { isNativeFFmpegAvailable, runFFmpegTask } from '../../lib/ffmpeg';
+import {
+  isNativeFFmpegAvailable,
+  runFFmpegTaskMedia,
+  type FFmpegMediaResult,
+} from '../../lib/ffmpeg';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
@@ -83,32 +86,31 @@ export default function VideoToolkitTool({
 
   // Execution & Result state
   const [running, setRunning] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState(0);
   const [stageText, setStageText] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [resultBlob, setResultBlob] = useState<Blob | null>(null);
-  const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [resultMedia, setResultMedia] = useState<FFmpegMediaResult | null>(null);
   const [resultName, setResultName] = useState<string>('output.mp4');
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mergeAddRef = useRef<HTMLInputElement>(null);
   const videoUrlRef = useRef<string | null>(null);
-  const resultUrlRef = useRef<string | null>(null);
+  const resultMediaRef = useRef<FFmpegMediaResult | null>(null);
 
   useUnmountCleanup(() => {
     abortRef.current?.abort();
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
-    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+    if (resultMediaRef.current) resultMediaRef.current.release();
   });
 
   const clearResult = useCallback(() => {
-    if (resultUrlRef.current) {
-      URL.revokeObjectURL(resultUrlRef.current);
-      resultUrlRef.current = null;
+    if (resultMediaRef.current) {
+      resultMediaRef.current.release();
+      resultMediaRef.current = null;
     }
-    setResultUrl(null);
-    setResultBlob(null);
+    setResultMedia(null);
     setError(null);
   }, []);
 
@@ -160,12 +162,10 @@ export default function VideoToolkitTool({
     }
   }, [rotation, flipH, trimLossless]);
 
-  const setResult = (blob: Blob, name: string) => {
-    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
-    const url = URL.createObjectURL(blob);
-    resultUrlRef.current = url;
-    setResultBlob(blob);
-    setResultUrl(url);
+  const setResult = (media: FFmpegMediaResult, name: string) => {
+    if (resultMediaRef.current) resultMediaRef.current.release();
+    resultMediaRef.current = media;
+    setResultMedia(media);
     setResultName(name);
   };
 
@@ -175,7 +175,10 @@ export default function VideoToolkitTool({
 
   const runTrim = async () => {
     if (!file || running) return;
-    const dur = Math.max(0.2, (endSec > startSec ? endSec : duration) - startSec);
+    const hasKnownDuration = duration > 0 || endSec > startSec;
+    const dur = hasKnownDuration
+      ? Math.max(0.2, (endSec > startSec ? endSec : duration) - startSec)
+      : 0;
     const ext = getFileExtension(file.name) || 'mp4';
     const inputName = `input.${ext}`;
     const needsFilter = rotation !== 0 || flipH;
@@ -185,7 +188,12 @@ export default function VideoToolkitTool({
     const outMime =
       outExt === 'webm' ? 'video/webm' : outExt === 'mov' ? 'video/quicktime' : 'video/mp4';
 
-    const args: string[] = ['-ss', startSec.toFixed(2), '-i', inputName, '-t', dur.toFixed(2)];
+    // When browser <video> cannot decode MKV/AVI/FLV (duration === 0 && endSec === 0), omit -t
+    // so we NEVER silently truncate the entire movie down to 0.2s!
+    const args: string[] = [];
+    if (startSec > 0) args.push('-ss', startSec.toFixed(2));
+    args.push('-i', inputName);
+    if (dur > 0) args.push('-t', dur.toFixed(2));
 
     if (useCopy) {
       args.push('-c', 'copy');
@@ -198,7 +206,9 @@ export default function VideoToolkitTool({
       else if (rotation === 180) filters.push('transpose=1,transpose=1');
       else if (rotation === 270) filters.push('transpose=2');
       if (flipH) filters.push('hflip');
-      if (filters.length > 0) args.push('-vf', filters.join(','));
+      // Always guarantee even dimensions for libx264 yuv420p (prevents crash on odd-dimension screen recordings!)
+      filters.push('pad=ceil(iw/2)*2:ceil(ih/2)*2');
+      args.push('-vf', filters.join(','));
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
       if (muteAudio) args.push('-an');
       else args.push('-c:a', 'aac', '-b:a', '128k');
@@ -233,18 +243,22 @@ export default function VideoToolkitTool({
     } else if (convertTarget === 'webm') {
       outExt = 'webm';
       outMime = 'video/webm';
-      if (resCap !== 'original') {
-        args.push('-vf', `scale=-2:'min(${resCap},ih)'`);
-      }
+      const scaleFilter =
+        resCap !== 'original'
+          ? `scale='if(lte(iw,ih),min(${resCap},iw),-2)':'if(lte(iw,ih),-2,min(${resCap},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`
+          : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
+      args.push('-vf', scaleFilter);
       args.push('-c:v', 'libvpx', '-b:v', '1.8M', '-crf', '28');
       if (convertMute) args.push('-an');
       else args.push('-c:a', 'libvorbis', '-b:a', '128k');
     } else {
       outExt = convertTarget === 'mov' ? 'mov' : convertTarget === 'mkv' ? 'mkv' : 'mp4';
       outMime = outExt === 'mov' ? 'video/quicktime' : outExt === 'mkv' ? 'video/x-matroska' : 'video/mp4';
-      if (resCap !== 'original') {
-        args.push('-vf', `scale=-2:'min(${resCap},ih)'`);
-      }
+      const scaleFilter =
+        resCap !== 'original'
+          ? `scale='if(lte(iw,ih),min(${resCap},iw),-2)':'if(lte(iw,ih),-2,min(${resCap},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`
+          : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
+      args.push('-vf', scaleFilter);
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
       if (convertMute) args.push('-an');
       else args.push('-c:a', 'aac', '-b:a', '128k');
@@ -277,39 +291,74 @@ export default function VideoToolkitTool({
 
     const outName = 'merged.mp4';
     let args: string[];
+    let fallbackArgs: string[][] | undefined;
 
     if (mergeMode === 'lossless') {
       const listBlob = new Blob([listLines.join('\n') + '\n'], { type: 'text/plain' });
       inputs.push({ name: 'concat_list.txt', file: listBlob });
       args = ['-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-c', 'copy', '-movflags', '+faststart', outName];
     } else {
-      // Compatible re-encode normalizing every clip to 1280x720 30fps so mismatched phone/PC clips merge cleanly
+      // Compatible re-encode normalizing every clip to 1280x720 30fps + stereo 44.1kHz AAC so audio is PRESERVED!
+      // Includes automatic fallback to video-only concat if one or more clips contain no audio track.
       const inputArgs: string[] = [];
-      const filterParts: string[] = [];
-      const concatInputs: string[] = [];
+      const videoFilterParts: string[] = [];
+      const audioFilterParts: string[] = [];
+      const concatWithAudio: string[] = [];
+      const concatVideoOnly: string[] = [];
       mergeClips.forEach((_c, idx) => {
         inputArgs.push('-i', inputs[idx].name);
-        filterParts.push(
+        videoFilterParts.push(
           `[${idx}:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v${idx}]`
         );
-        concatInputs.push(`[v${idx}]`);
+        audioFilterParts.push(
+          `[${idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a${idx}]`
+        );
+        concatWithAudio.push(`[v${idx}][a${idx}]`);
+        concatVideoOnly.push(`[v${idx}]`);
       });
-      const filterComplex = `${filterParts.join(';')};${concatInputs.join('')}concat=n=${mergeClips.length}:v=1:a=0[vout]`;
+
+      const filterWithAudio = `${videoFilterParts.join(';')};${audioFilterParts.join(';')};${concatWithAudio.join('')}concat=n=${mergeClips.length}:v=1:a=1[vout][aout]`;
+      const filterVideoOnly = `${videoFilterParts.join(';')};${concatVideoOnly.join('')}concat=n=${mergeClips.length}:v=1:a=0[vout]`;
+
       args = [
         ...inputArgs,
         '-filter_complex',
-        filterComplex,
+        filterWithAudio,
         '-map',
         '[vout]',
+        '-map',
+        '[aout]',
         '-c:v',
         'libx264',
         '-preset',
         'veryfast',
         '-crf',
         '23',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
         '-movflags',
         '+faststart',
         outName,
+      ];
+      fallbackArgs = [
+        [
+          ...inputArgs,
+          '-filter_complex',
+          filterVideoOnly,
+          '-map',
+          '[vout]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '23',
+          '-movflags',
+          '+faststart',
+          outName,
+        ],
       ];
     }
 
@@ -318,7 +367,8 @@ export default function VideoToolkitTool({
       args,
       outName,
       'video/mp4',
-      `ZeroDrop-Merged-${mergeClips.length}clips.mp4`
+      `ZeroDrop-Merged-${mergeClips.length}clips.mp4`,
+      fallbackArgs
     );
   };
 
@@ -327,7 +377,8 @@ export default function VideoToolkitTool({
     args: string[],
     outName: string,
     outMime: string,
-    downloadFilename: string
+    downloadFilename: string,
+    fallbackArgs?: string[][]
   ) => {
     clearResult();
     setRunning(true);
@@ -346,27 +397,46 @@ export default function VideoToolkitTool({
     abortRef.current = controller;
 
     try {
-      const blob = await runFFmpegTask({
-        inputs,
-        args,
-        outputName: outName,
-        outputMime: outMime,
-        signal: controller.signal,
-        onLoadProgress: (pct) => {
-          if (pct < 100) {
-            setProgress(Math.round(pct * 0.25));
-          }
-        },
-        onProgress: (pct) => {
-          setStageText(
-            locale === 'zh'
-              ? `本地处理中 (${pct}%)...`
-              : `Processing locally (${pct}%)...`
-          );
-          setProgress(Math.max(15, pct));
-        },
-      });
-      setResult(blob, downloadFilename);
+      const runWithArgs = (cmdArgs: string[], fbArgs?: string[][]) =>
+        runFFmpegTaskMedia({
+          inputs,
+          args: cmdArgs,
+          fallbackArgs: fbArgs,
+          outputName: outName,
+          outputMime: outMime,
+          signal: controller.signal,
+          onLoadProgress: (pct) => {
+            if (pct < 100) {
+              setProgress(Math.round(pct * 0.25));
+            }
+          },
+          onProgress: (pct) => {
+            setStageText(
+              locale === 'zh'
+                ? `本地处理中 (${pct}%)...`
+                : `Processing locally (${pct}%)...`
+            );
+            setProgress(Math.max(15, pct));
+          },
+        });
+
+      let media: FFmpegMediaResult;
+      try {
+        media = await runWithArgs(args, isNative ? fallbackArgs : undefined);
+      } catch (primaryErr) {
+        // On Web/Android WASM (where Electron fallbackArgs isn't active), retry video-only fallback when a clip lacks audio
+        if (
+          !isNative &&
+          fallbackArgs &&
+          fallbackArgs.length > 0 &&
+          !(primaryErr instanceof DOMException && primaryErr.name === 'AbortError')
+        ) {
+          media = await runWithArgs(fallbackArgs[0]);
+        } else {
+          throw primaryErr;
+        }
+      }
+      setResult(media, downloadFilename);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setError(locale === 'zh' ? '已取消当前视频处理任务。' : 'Video processing canceled.');
@@ -412,11 +482,12 @@ export default function VideoToolkitTool({
               <button
                 key={item.id}
                 type="button"
+                disabled={running}
                 onClick={() => {
                   setTab(item.id);
                   clearResult();
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-45 ${
                   tab === item.id
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
@@ -640,12 +711,17 @@ export default function VideoToolkitTool({
                 </div>
                 <button
                   type="button"
+                  disabled={running}
                   onClick={() => {
                     clearResult();
+                    if (videoUrlRef.current) {
+                      URL.revokeObjectURL(videoUrlRef.current);
+                      videoUrlRef.current = null;
+                    }
                     setFile(null);
                     setVideoUrl(null);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-40 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
                 >
                   <RefreshCw className="h-3 w-3" />
                   <span>{locale === 'zh' ? '换视频' : 'Change'}</span>
@@ -657,6 +733,7 @@ export default function VideoToolkitTool({
                   ref={videoRef}
                   src={videoUrl}
                   controls
+                  playsInline
                   onLoadedMetadata={(e) => {
                     const dur = e.currentTarget.duration || 0;
                     setDuration(dur);
@@ -982,7 +1059,7 @@ export default function VideoToolkitTool({
       )}
 
       {/* Result Playback, Download & Next-Tool Handoff */}
-      {resultBlob && resultUrl && (
+      {resultMedia && (
         <div className="zd-panel mx-auto max-w-3xl space-y-4 border-emerald-500/30 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -990,31 +1067,48 @@ export default function VideoToolkitTool({
                 {locale === 'zh' ? '视频处理完成！' : 'Video Ready!'}
               </h3>
               <p className="font-mono text-xs text-slate-500">
-                {resultName} · {formatBytes(resultBlob.size)}
+                {resultName} · {formatBytes(resultMedia.size)}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => downloadBlob(resultBlob, resultName)}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
+                disabled={saving}
+                onClick={async () => {
+                  if (saving) return;
+                  setSaving(true);
+                  try {
+                    await resultMedia.save(resultName);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60"
               >
                 <Download className="h-4 w-4" />
                 <span>{locale === 'zh' ? '导出视频' : 'Download Video'}</span>
               </button>
               <MobileSaveToVaultButton
                 sourceToolId="video-toolkit"
-                blob={resultBlob}
+                blob={resultMedia.blob}
                 filename={resultName}
               />
             </div>
           </div>
 
-          <video src={resultUrl} controls className="mx-auto max-h-[340px] w-full rounded-xl bg-black" />
+          <video
+            key={resultMedia.url}
+            src={resultMedia.url}
+            controls
+            playsInline
+            className="mx-auto max-h-[340px] w-full rounded-xl bg-black"
+          />
 
           <NextToolHandoff
             targetToolIds={['video-compressor', 'video-to-gif', 'extract-audio']}
-            getFiles={async () => [new File([resultBlob], resultName, { type: resultBlob.type || 'video/mp4' })]}
+            getFiles={async () => [await resultMedia.toFile(resultName)]}
             onHandoffToTool={onHandoffToTool}
           />
         </div>

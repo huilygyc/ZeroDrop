@@ -1,10 +1,10 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const hasBundledFFmpeg = process.argv.includes('--zerodrop-ffmpeg=1');
 const hasNativeFFmpeg = process.argv.includes('--zerodrop-native-ffmpeg=1');
 const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
-const appVersion = versionArg ? versionArg.split('=')[1] : '1.1.0';
+const appVersion = versionArg ? versionArg.split('=')[1] : '1.4.2';
 
 contextBridge.exposeInMainWorld('zeroDropDesktop', {
   isDesktop: true,
@@ -13,6 +13,13 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
   hasBundledFFmpeg,
   hasNativeFFmpeg,
   hasBundledOcr,
+  getPathForFile: (file) => {
+    try {
+      return typeof webUtils?.getPathForFile === 'function' ? webUtils.getPathForFile(file) || '' : '';
+    } catch {
+      return '';
+    }
+  },
   getSettings: () => ipcRenderer.invoke('zerodrop:settings:get'),
   setQuickSave: (enabled) => ipcRenderer.invoke('zerodrop:settings:set-quicksave', enabled),
   showItemInFolder: (filePath) => ipcRenderer.invoke('zerodrop:shell:show-item', filePath),
@@ -27,10 +34,17 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
     ipcRenderer.on('zerodrop:download-complete', handler);
     return () => ipcRenderer.removeListener('zerodrop:download-complete', handler);
   },
-  runNativeFFmpeg: (payload, onProgress) => {
+  getNativeFFmpegCapabilities: () => ipcRenderer.invoke('zerodrop:ffmpeg:hw-info'),
+  runNativeFFmpeg: (payload, onProgress, onStats) => {
     const progressHandler = (_event, data) => {
       if (data && data.taskId === payload.taskId && typeof data.percent === 'number') {
         onProgress?.(data.percent);
+        onStats?.({
+          percent: data.percent,
+          speed: typeof data.speed === 'number' ? data.speed : null,
+          etaSec: typeof data.etaSec === 'number' ? data.etaSec : null,
+          attemptIndex: typeof data.attemptIndex === 'number' ? data.attemptIndex : 0,
+        });
       }
     };
     ipcRenderer.on('zerodrop:ffmpeg:progress', progressHandler);
@@ -39,4 +53,8 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
     });
   },
   cancelNativeFFmpeg: (taskId) => ipcRenderer.invoke('zerodrop:ffmpeg:cancel', taskId),
+  saveNativeFFmpegOutput: (token, filename) =>
+    ipcRenderer.invoke('zerodrop:ffmpeg:save', { token, filename }),
+  releaseNativeFFmpegOutput: (token) =>
+    ipcRenderer.invoke('zerodrop:ffmpeg:release', token),
 });

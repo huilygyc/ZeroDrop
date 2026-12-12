@@ -25,6 +25,7 @@ import {
   getBaseName,
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type DevTab = 'icons' | 'svg';
@@ -63,6 +64,7 @@ export default function DevAssetsTool({
   const [svgPretty, setSvgPretty] = useState(false);
   const [svgError, setSvgError] = useState<string | null>(null);
   const [copiedSvg, setCopiedSvg] = useState(false);
+  const [iconError, setIconError] = useState<string | null>(null);
 
   const previewRef = useRef<string | null>(null);
 
@@ -70,23 +72,79 @@ export default function DevAssetsTool({
     if (previewRef.current) URL.revokeObjectURL(previewRef.current);
   });
 
-  const handleIncomingFiles = useCallback(async (incoming: File[]) => {
-    const f = incoming[0];
-    if (!f) return;
-    if (f.type === 'image/svg+xml' || f.name.toLowerCase().endsWith('.svg')) {
-      const text = await f.text();
-      setSvgFileName(f.name);
-      setRawSvg(text);
-      setTab('svg');
-      return;
-    }
+  const loadIconFile = useCallback((f: File) => {
     if (previewRef.current) URL.revokeObjectURL(previewRef.current);
     const url = URL.createObjectURL(f);
     previewRef.current = url;
     setIconFile(f);
     setIconPreviewUrl(url);
+    setIconError(null);
     setTab('icons');
   }, []);
+
+  const handleIncomingFiles = useCallback(
+    async (incoming: File[]) => {
+      const f = incoming[0];
+      if (!f) return;
+      // Only route initial/global SVG handoffs to SVG Optimizer; when already on Icons tab, keep it as App Icon source!
+      if (f.type === 'image/svg+xml' || f.name.toLowerCase().endsWith('.svg')) {
+        const text = await f.text();
+        setSvgFileName(f.name);
+        setRawSvg(text);
+        setTab('svg');
+        return;
+      }
+      loadIconFile(f);
+    },
+    [loadIconFile]
+  );
+
+  const decodeIconSource = async (
+    file: File
+  ): Promise<{ source: ImageBitmap | HTMLCanvasElement; close: () => void }> => {
+    const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+    if (!isSvg && typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(file);
+        return { source: bitmap, close: () => bitmap.close() };
+      } catch {
+        // Fallback to HTMLImageElement + canvas for older Android WebViews
+      }
+    }
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error(isSvg ? 'Failed to render SVG logo' : 'Failed to decode logo image'));
+        el.src = objUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = 1024;
+      canvas.height = 1024;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
+        throw new Error('Canvas 2D context unavailable');
+      }
+      const nw = Math.max(1, img.naturalWidth || 1024);
+      const nh = Math.max(1, img.naturalHeight || 1024);
+      const scale = Math.min(1024 / nw, 1024 / nh);
+      const w = nw * scale;
+      const h = nh * scale;
+      ctx.drawImage(img, (1024 - w) / 2, (1024 - h) / 2, w, h);
+      return {
+        source: canvas,
+        close: () => {
+          canvas.width = 0;
+          canvas.height = 0;
+        },
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  };
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
     void handleIncomingFiles(files);
@@ -138,28 +196,24 @@ export default function DevAssetsTool({
     backgroundColor: useBgColor ? bgColor : null,
   };
 
-  const handleDownloadIcoOnly = async () => {
-    if (!iconFile) return;
-    setPackingIcons(true);
+  const buildIcoBlob = async (): Promise<Blob | null> => {
+    if (!iconFile) return null;
+    const decoded = await decodeIconSource(iconFile);
     try {
-      const bitmap = await createImageBitmap(iconFile);
-      const ico = await buildMultiSizeIcoBlob(bitmap, iconOptions);
-      bitmap.close();
-      downloadBlob(ico, 'favicon.ico');
+      return await buildMultiSizeIcoBlob(decoded.source, iconOptions);
     } finally {
-      setPackingIcons(false);
+      decoded.close();
     }
   };
 
-  const handleDownloadFullIconZip = async () => {
-    if (!iconFile) return;
-    setPackingIcons(true);
+  const buildFullIconZipBlob = async (): Promise<Blob | null> => {
+    if (!iconFile) return null;
+    const decoded = await decodeIconSource(iconFile);
     try {
-      const bitmap = await createImageBitmap(iconFile);
       const zip = new JSZip();
 
       // 1. Multi-resolution Windows / Favicon ICO (16..256)
-      const icoBlob = await buildMultiSizeIcoBlob(bitmap, iconOptions);
+      const icoBlob = await buildMultiSizeIcoBlob(decoded.source, iconOptions);
       zip.file('favicon.ico', icoBlob);
 
       // 2. Web / PWA / Desktop PNGs
@@ -171,7 +225,7 @@ export default function DevAssetsTool({
         ['desktop/icon-1024x1024.png', 1024],
       ];
       for (const [pathName, sz] of webSizes) {
-        zip.file(pathName, await renderIconPngBlob(bitmap, sz, iconOptions));
+        zip.file(pathName, await renderIconPngBlob(decoded.source, sz, iconOptions));
       }
 
       // 3. Android 5-density launcher icons
@@ -183,7 +237,7 @@ export default function DevAssetsTool({
         ['android/mipmap-xxxhdpi/ic_launcher.png', 192],
       ];
       for (const [pathName, sz] of androidSizes) {
-        zip.file(pathName, await renderIconPngBlob(bitmap, sz, iconOptions));
+        zip.file(pathName, await renderIconPngBlob(decoded.source, sz, iconOptions));
       }
 
       // 4. Ready-to-paste HTML head snippet
@@ -192,9 +246,37 @@ export default function DevAssetsTool({
         `<link rel="icon" href="/favicon.ico" sizes="any">\n<link rel="apple-touch-icon" href="/apple-touch-icon.png">\n`
       );
 
-      bitmap.close();
-      const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(zipBlob, `${getBaseName(iconFile.name)}-app-icons-pack.zip`);
+      return await zip.generateAsync({ type: 'blob' });
+    } finally {
+      decoded.close();
+    }
+  };
+
+  const handleDownloadIcoOnly = async () => {
+    if (!iconFile) return;
+    setPackingIcons(true);
+    setIconError(null);
+    try {
+      const ico = await buildIcoBlob();
+      if (ico) downloadBlob(ico, 'favicon.ico');
+    } catch (err) {
+      setIconError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPackingIcons(false);
+    }
+  };
+
+  const handleDownloadFullIconZip = async () => {
+    if (!iconFile) return;
+    setPackingIcons(true);
+    setIconError(null);
+    try {
+      const zipBlob = await buildFullIconZipBlob();
+      if (zipBlob) {
+        downloadBlob(zipBlob, `${getBaseName(iconFile.name)}-app-icons-pack.zip`);
+      }
+    } catch (err) {
+      setIconError(err instanceof Error ? err.message : String(err));
     } finally {
       setPackingIcons(false);
     }
@@ -236,7 +318,9 @@ export default function DevAssetsTool({
           <div className="mx-auto max-w-3xl">
             <FileDropArea
               accept="image/png,image/jpeg,image/webp,image/svg+xml"
-              onFiles={(f) => void handleIncomingFiles(f)}
+              onFiles={(f) => {
+                if (f[0]) loadIconFile(f[0]);
+              }}
               title={t.common.dropOrClick}
               subtitle={
                 locale === 'zh'
@@ -254,6 +338,9 @@ export default function DevAssetsTool({
                   <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                     {iconFile.name}
                   </p>
+                  {iconError && (
+                    <span className="text-xs text-rose-600 dark:text-rose-400">{iconError}</span>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -394,6 +481,34 @@ export default function DevAssetsTool({
                     <Download className="h-3.5 w-3.5" />
                     <span>{locale === 'zh' ? '仅下载多尺寸 favicon.ico' : 'Download favicon.ico Only'}</span>
                   </button>
+                  <div className="grid grid-cols-2 gap-2 empty:hidden">
+                    <MobileSaveToVaultButton
+                      sourceToolId="dev-assets"
+                      disabled={packingIcons}
+                      resetKey={`zip-${iconFile.name}-${radiusPct}-${paddingPct}-${useBgColor}-${bgColor}`}
+                      labelZh="存图标包"
+                      labelEn="Save ZIP"
+                      className="w-full"
+                      getFiles={async () => {
+                        const zipBlob = await buildFullIconZipBlob();
+                        if (!zipBlob) return [];
+                        return [{ blob: zipBlob, filename: `${getBaseName(iconFile.name)}-app-icons-pack.zip` }];
+                      }}
+                    />
+                    <MobileSaveToVaultButton
+                      sourceToolId="dev-assets"
+                      disabled={packingIcons}
+                      resetKey={`ico-${iconFile.name}-${radiusPct}-${paddingPct}-${useBgColor}-${bgColor}`}
+                      labelZh="存 ICO"
+                      labelEn="Save ICO"
+                      className="w-full"
+                      getFiles={async () => {
+                        const ico = await buildIcoBlob();
+                        if (!ico) return [];
+                        return [{ blob: ico, filename: 'favicon.ico' }];
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -506,6 +621,24 @@ export default function DevAssetsTool({
                     <Download className="h-3.5 w-3.5" />
                     <span>.SVG</span>
                   </button>
+                  <MobileSaveToVaultButton
+                    sourceToolId="dev-assets"
+                    compact
+                    disabled={!optimizedSvg}
+                    resetKey={`${svgFileName}-${optimizedSvg.length}-${svgPrecision}-${svgPretty}`}
+                    labelZh="保存本地"
+                    labelEn="Save"
+                    getFiles={async () =>
+                      optimizedSvg
+                        ? [
+                            {
+                              blob: new Blob([optimizedSvg], { type: 'image/svg+xml' }),
+                              filename: `${getBaseName(svgFileName)}-min.svg`,
+                            },
+                          ]
+                        : []
+                    }
+                  />
                 </div>
               </div>
 

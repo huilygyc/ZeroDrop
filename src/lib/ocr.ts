@@ -823,6 +823,9 @@ async function runTurboRecBatched(
     if (cropCanvas.width < w) {
       cropCanvas.width = w;
     }
+    // Always fill opaque white first so transparent PNGs never turn black-on-black or ghost previous crops!
+    cropCtx.fillStyle = '#FFFFFF';
+    cropCtx.fillRect(0, 0, w, REC_IMG_HEIGHT);
     cropCtx.imageSmoothingEnabled = true;
     cropCtx.imageSmoothingQuality = 'high';
 
@@ -980,6 +983,8 @@ export async function runTesseractOcrOnCanvas(
   try {
     const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
     if (!wCtx) throw new Error('Canvas 2D context unavailable');
+    wCtx.fillStyle = '#FFFFFF';
+    wCtx.fillRect(0, 0, workCanvas.width, workCanvas.height);
     wCtx.imageSmoothingEnabled = true;
     wCtx.imageSmoothingQuality = 'high';
     wCtx.drawImage(sourceCanvas, 0, 0, workCanvas.width, workCanvas.height);
@@ -1095,13 +1100,7 @@ export async function runTesseractOcrOnCanvas(
       }
     }
 
-    lines.sort((a, b) => {
-      const ay = (a.box[0][1] + a.box[2][1]) / 2;
-      const by = (b.box[0][1] + b.box[2][1]) / 2;
-      const rowTol = Math.max(12, Math.abs(a.box[2][1] - a.box[0][1]) * 0.6);
-      if (Math.abs(ay - by) > rowTol) return ay - by;
-      return a.box[0][0] - b.box[0][0];
-    });
+    sortOcrLinesReadingOrder(lines);
 
     let text = lines.map((l) => l.text).join('\n');
     if (!text && data.text) {
@@ -1128,6 +1127,44 @@ export async function runTesseractOcrOnCanvas(
     }
     workCanvas.width = 0;
     workCanvas.height = 0;
+  }
+}
+
+/**
+ * Strictly transitive reading-order sort (2-pass row clustering top-to-bottom, then left-to-right).
+ * Avoids non-antisymmetric comparator instability when font heights vary within a page.
+ */
+function sortOcrLinesReadingOrder(lines: OcrBoxLine[]): void {
+  if (lines.length <= 1) return;
+  const annotated = lines.map((line) => {
+    const cy = (line.box[0][1] + line.box[2][1]) / 2;
+    const h = Math.max(8, Math.abs(line.box[2][1] - line.box[0][1]));
+    const x0 = line.box[0][0];
+    return { line, cy, h, x0 };
+  });
+  annotated.sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
+
+  const rows: Array<{ cy: number; h: number; items: typeof annotated }> = [];
+  for (const item of annotated) {
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) {
+      const tol = Math.max(10, Math.min(lastRow.h, item.h) * 0.55);
+      if (Math.abs(item.cy - lastRow.cy) <= tol) {
+        lastRow.items.push(item);
+        lastRow.cy =
+          lastRow.items.reduce((acc, it) => acc + it.cy, 0) / lastRow.items.length;
+        continue;
+      }
+    }
+    rows.push({ cy: item.cy, h: item.h, items: [item] });
+  }
+
+  let idx = 0;
+  for (const row of rows) {
+    row.items.sort((a, b) => a.x0 - b.x0);
+    for (const it of row.items) {
+      lines[idx++] = it.line;
+    }
   }
 }
 
@@ -1206,14 +1243,8 @@ export async function runPaddleOcrOnCanvas(
         }
       );
 
-      // Sort cleanly in natural reading order (top-to-bottom rows, left-to-right within row)
-      lines.sort((a, b) => {
-        const ay = (a.box[0][1] + a.box[2][1]) / 2;
-        const by = (b.box[0][1] + b.box[2][1]) / 2;
-        const rowTol = Math.max(12, Math.abs(a.box[2][1] - a.box[0][1]) * 0.6);
-        if (Math.abs(ay - by) > rowTol) return ay - by;
-        return a.box[0][0] - b.box[0][0];
-      });
+      // Sort cleanly in natural reading order (strictly transitive 2-pass row clustering)
+      sortOcrLinesReadingOrder(lines);
 
       const text = lines.map((l) => l.text).join('\n');
       onProgress?.(100, 'done');

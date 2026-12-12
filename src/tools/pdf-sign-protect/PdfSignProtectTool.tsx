@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { PDFDocument } from 'pdf-lib';
 import {
   ChevronLeft,
   ChevronRight,
@@ -17,9 +16,16 @@ import {
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
-import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
+import {
+  drawImageInVisualCoords,
+  getVisualPageSize,
+  loadEditablePdfDocument,
+  openPdfForRender,
+  renderPdfPageToCanvas,
+} from '../../lib/pdf';
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
+import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles } from '../../hooks/useInitialFiles';
 
 type TabMode = 'sign' | 'protect';
@@ -89,13 +95,16 @@ export default function PdfSignProtectTool({
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
       const doc = await openPdfForRender(bytes);
-      setFile(f);
-      setRawBytes(bytes);
-      setPageCount(doc.numPages);
-      setCurrentPage(1);
-      setPlacements([]);
-      setSelectedPlacementId(null);
-      await doc.destroy();
+      try {
+        setFile(f);
+        setRawBytes(bytes);
+        setPageCount(doc.numPages);
+        setCurrentPage(1);
+        setPlacements([]);
+        setSelectedPlacementId(null);
+      } finally {
+        await doc.destroy();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -113,14 +122,26 @@ export default function PdfSignProtectTool({
     const renderPage = async () => {
       try {
         const doc = await openPdfForRender(rawBytes);
-        const { canvas } = await renderPdfPageToCanvas(doc, currentPage, 1.4);
-        await doc.destroy();
-        if (cancelled || !pageCanvasRef.current) return;
-        const out = pageCanvasRef.current;
-        out.width = canvas.width;
-        out.height = canvas.height;
-        const ctx = out.getContext('2d');
-        if (ctx) ctx.drawImage(canvas, 0, 0);
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          const rendered = await renderPdfPageToCanvas(doc, currentPage, 1.4, 2200);
+          canvas = rendered.canvas;
+        } finally {
+          await doc.destroy();
+        }
+        try {
+          if (cancelled || !pageCanvasRef.current || !canvas) return;
+          const out = pageCanvasRef.current;
+          out.width = canvas.width;
+          out.height = canvas.height;
+          const ctx = out.getContext('2d');
+          if (ctx) ctx.drawImage(canvas, 0, 0);
+        } finally {
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       }
@@ -190,32 +211,57 @@ export default function PdfSignProtectTool({
     const canvas = document.createElement('canvas');
     canvas.width = 640;
     canvas.height = 200;
-    const ctx = canvas.getContext('2d')!;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = color;
-    ctx.font = 'italic 600 72px Georgia, "Songti SC", "KaiTi", serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(trimmed, canvas.width / 2, canvas.height / 2);
-    setActiveSigUrl(canvas.toDataURL('image/png'));
-    setActiveSigAspect(canvas.width / canvas.height);
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = color;
+      ctx.font = 'italic 600 72px Georgia, "Songti SC", "KaiTi", serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(trimmed, canvas.width / 2, canvas.height / 2);
+      setActiveSigUrl(canvas.toDataURL('image/png'));
+      setActiveSigAspect(canvas.width / canvas.height);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   };
 
   const handleUploadSig = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) return;
-      const img = new Image();
-      img.onload = () => {
-        setActiveSigUrl(dataUrl);
-        setActiveSigAspect(img.naturalWidth / Math.max(1, img.naturalHeight));
-      };
-      img.src = dataUrl;
+    const objUrl = URL.createObjectURL(f);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const nw = Math.max(1, img.naturalWidth);
+        const nh = Math.max(1, img.naturalHeight);
+        // Always normalize uploaded JPG/WebP/PNG stamps into crisp PNG (capped at 1200px) so pdf-lib embedPng never fails!
+        const scale = Math.min(1, 1200 / Math.max(nw, nh));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(nw * scale));
+        canvas.height = Math.max(1, Math.round(nh * scale));
+        try {
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          setActiveSigUrl(canvas.toDataURL('image/png'));
+          setActiveSigAspect(nw / nh);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
     };
-    reader.readAsDataURL(f);
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      setError(locale === 'zh' ? '无法读取该签名/印章图片' : 'Failed to decode uploaded signature image');
+    };
+    img.src = objUrl;
     e.target.value = '';
   };
 
@@ -262,6 +308,43 @@ export default function PdfSignProtectTool({
     }
   };
 
+  const buildSignedPdfBlob = async (): Promise<Blob | null> => {
+    if (!rawBytes || !file || placements.length === 0) return null;
+    const { pdfDoc } = await loadEditablePdfDocument(rawBytes);
+    const pages = pdfDoc.getPages();
+    const imgCache = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
+
+    for (const item of placements) {
+      const page = pages[item.pageNum - 1];
+      if (!page) continue;
+      let embedded = imgCache.get(item.dataUrl);
+      if (!embedded) {
+        const resp = await fetch(item.dataUrl);
+        const arr = new Uint8Array(await resp.arrayBuffer());
+        const isPng =
+          arr.length >= 4 && arr[0] === 0x89 && arr[1] === 0x50 && arr[2] === 0x4e && arr[3] === 0x47;
+        embedded = isPng ? await pdfDoc.embedPng(arr) : await pdfDoc.embedJpg(arr);
+        imgCache.set(item.dataUrl, embedded);
+      }
+
+      const { width: vw, height: vh } = getVisualPageSize(page);
+      const drawW = vw * item.widthNorm;
+      const drawH = drawW / Math.max(0.1, item.aspectRatio);
+      const vx = item.xNorm * vw - drawW / 2;
+      const vy = item.yNorm * vh - drawH / 2;
+
+      drawImageInVisualCoords(page, embedded, {
+        x: vx,
+        y: vy,
+        width: drawW,
+        height: drawH,
+      });
+    }
+
+    const outBytes = await pdfDoc.save({ useObjectStreams: true });
+    return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+  };
+
   const handleExportSignedPdf = async () => {
     if (!rawBytes || !file || placements.length === 0) return;
     setBusy(true);
@@ -269,42 +352,27 @@ export default function PdfSignProtectTool({
     setSuccessMsg(null);
 
     try {
-      const pdfDoc = await PDFDocument.load(rawBytes, { ignoreEncryption: true });
-      const pages = pdfDoc.getPages();
-      const pngCache = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
-
-      for (const item of placements) {
-        const page = pages[item.pageNum - 1];
-        if (!page) continue;
-        let embedded = pngCache.get(item.dataUrl);
-        if (!embedded) {
-          const resp = await fetch(item.dataUrl);
-          const arr = new Uint8Array(await resp.arrayBuffer());
-          embedded = await pdfDoc.embedPng(arr);
-          pngCache.set(item.dataUrl, embedded);
-        }
-
-        const { width: pw, height: ph } = page.getSize();
-        const drawW = pw * item.widthNorm;
-        const drawH = drawW / Math.max(0.1, item.aspectRatio);
-        const x = item.xNorm * pw - drawW / 2;
-        // PDF origin is bottom-left; preview yNorm is top-down
-        const y = (1 - item.yNorm) * ph - drawH / 2;
-
-        page.drawImage(embedded, { x, y, width: drawW, height: drawH });
-      }
-
-      const outBytes = await pdfDoc.save({ useObjectStreams: true });
-      downloadBlob(
-        new Blob([outBytes as BlobPart], { type: 'application/pdf' }),
-        `${getBaseName(file.name)}-signed.pdf`
-      );
+      const blob = await buildSignedPdfBlob();
+      if (!blob) return;
+      downloadBlob(blob, `${getBaseName(file.name)}-signed.pdf`);
       setSuccessMsg(locale === 'zh' ? '已导出签章 PDF！' : 'Signed PDF exported!');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  const buildEncryptedPdfBlob = async (): Promise<Blob | null> => {
+    if (!rawBytes || !file || !userPassword.trim()) return null;
+    const { encryptPDF } = await import('@pdfsmaller/pdf-encrypt-lite');
+    const encrypted = await encryptPDF(rawBytes, userPassword, {
+      ownerPassword: ownerPassword.trim() || userPassword,
+      allowPrinting,
+      allowCopying,
+      allowModifying,
+    });
+    return new Blob([encrypted as BlobPart], { type: 'application/pdf' });
   };
 
   const handleEncryptPdf = async () => {
@@ -319,17 +387,9 @@ export default function PdfSignProtectTool({
     setSuccessMsg(null);
 
     try {
-      const { encryptPDF } = await import('@pdfsmaller/pdf-encrypt-lite');
-      const encrypted = await encryptPDF(rawBytes, userPassword, {
-        ownerPassword: ownerPassword.trim() || userPassword,
-        allowPrinting,
-        allowCopying,
-        allowModifying,
-      });
-      downloadBlob(
-        new Blob([encrypted as BlobPart], { type: 'application/pdf' }),
-        `${getBaseName(file.name)}-protected.pdf`
-      );
+      const blob = await buildEncryptedPdfBlob();
+      if (!blob) return;
+      downloadBlob(blob, `${getBaseName(file.name)}-protected.pdf`);
       setSuccessMsg(
         locale === 'zh'
           ? '已使用 RC4 128-bit 加密并下载受保护 PDF！'
@@ -699,7 +759,7 @@ export default function PdfSignProtectTool({
                 </span>
               </button>
 
-              <div className="border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
+              <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
                 <button
                   type="button"
                   disabled={placements.length === 0 || busy}
@@ -713,6 +773,17 @@ export default function PdfSignProtectTool({
                       : `Export Signed PDF (${placements.length})`}
                   </span>
                 </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="pdf-sign-protect"
+                  disabled={placements.length === 0 || busy}
+                  resetKey={`${file.name}-${placements.map((p) => `${p.id}:${p.xNorm.toFixed(2)}:${p.yNorm.toFixed(2)}:${p.widthNorm.toFixed(2)}`).join(',')}`}
+                  className="w-full"
+                  getFiles={async () => {
+                    const blob = await buildSignedPdfBlob();
+                    if (!blob) return [];
+                    return [{ blob, filename: `${getBaseName(file.name)}-signed.pdf` }];
+                  }}
+                />
               </div>
             </div>
           </div>
@@ -802,15 +873,30 @@ export default function PdfSignProtectTool({
               </label>
             </div>
 
-            <button
-              type="button"
-              disabled={busy || !userPassword.trim()}
-              onClick={() => void handleEncryptPdf()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
-              <span>{locale === 'zh' ? '加密并下载 PDF' : 'Encrypt & Download PDF'}</span>
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={busy || !userPassword.trim()}
+                onClick={() => void handleEncryptPdf()}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+                <span>{locale === 'zh' ? '加密并下载 PDF' : 'Encrypt & Download PDF'}</span>
+              </button>
+              <MobileSaveToVaultButton
+                sourceToolId="pdf-sign-protect"
+                disabled={busy || !userPassword.trim()}
+                resetKey={`${file.name}-${userPassword}-${ownerPassword}-${allowPrinting}-${allowCopying}-${allowModifying}`}
+                labelZh="加密并保存本地"
+                labelEn="Encrypt & Save Local"
+                className="w-full"
+                getFiles={async () => {
+                  const blob = await buildEncryptedPdfBlob();
+                  if (!blob) return [];
+                  return [{ blob, filename: `${getBaseName(file.name)}-protected.pdf` }];
+                }}
+              />
+            </div>
           </div>
         </div>
       )}

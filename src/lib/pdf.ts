@@ -1,18 +1,40 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfjsLegacyWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import { PDFDocument, degrees, type PDFImage, type PDFPage } from 'pdf-lib';
+import PdfWorker from './pdf.worker?worker';
 
-// Strictly bind local bundled worker URL — prevents CDN worker loading failures & works offline
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+// Always keep workerSrc set as a safe fallback if custom Worker construction is unavailable
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsLegacyWorkerUrl;
+
+let sharedPdfWorker: pdfjsLib.PDFWorker | null = null;
+
+function getSharedPdfWorker(): pdfjsLib.PDFWorker | undefined {
+  if (typeof Worker === 'undefined') return undefined;
+  if (sharedPdfWorker && !sharedPdfWorker.destroyed) {
+    return sharedPdfWorker;
+  }
+  try {
+    sharedPdfWorker = new pdfjsLib.PDFWorker({ port: new PdfWorker() as unknown as null });
+    return sharedPdfWorker;
+  } catch {
+    sharedPdfWorker = null;
+    return undefined;
+  }
+}
 
 export { pdfjsLib };
 
 /**
  * Safely opens a PDF with pdfjs-dist by cloning the underlying bytes first,
  * since pdf.js transfers the ArrayBuffer to its Web Worker (detaching the original).
+ * Uses a Vite-transpiled ES2018 IIFE Worker (no module worker / Promise.withResolvers crash on older WebViews).
  */
-export async function openPdfForRender(bytes: ArrayBuffer | Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
+export async function openPdfForRender(
+  bytes: ArrayBuffer | Uint8Array
+): Promise<pdfjsLib.PDFDocumentProxy> {
   const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes.slice(0));
-  const loadingTask = pdfjsLib.getDocument({ data: copy });
+  const worker = getSharedPdfWorker();
+  const loadingTask = pdfjsLib.getDocument(worker ? { data: copy, worker } : { data: copy });
   return loadingTask.promise;
 }
 
@@ -38,7 +60,11 @@ export async function renderPdfPageToCanvas(
     canvas.height = Math.max(1, Math.floor(viewport.height));
 
     const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D context unavailable');
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      throw new Error('Canvas 2D context unavailable');
+    }
 
     // Ensure opaque white page background
     ctx.fillStyle = '#FFFFFF';
@@ -52,6 +78,142 @@ export async function renderPdfPageToCanvas(
     return { canvas, width: canvas.width, height: canvas.height };
   } finally {
     page.cleanup();
+  }
+}
+
+/**
+ * Loads a PDF into pdf-lib WITHOUT silently corrupting owner-locked / encrypted PDFs.
+ * - Unencrypted PDFs load losslessly as full vector PDFs.
+ * - Owner-locked / encrypted PDFs (very common in Chinese e-invoices & bank receipts) or malformed
+ *   XRef PDFs are transparently rasterized via pdf.js into a crisp, visually-upright, unencrypted PDFDocument.
+ */
+export async function loadEditablePdfDocument(
+  bytes: Uint8Array,
+  options?: {
+    maxSidePx?: number;
+    scale?: number;
+    jpegQuality?: number;
+    onProgress?: (page: number, total: number) => void;
+  }
+): Promise<{ pdfDoc: PDFDocument; rasterized: boolean }> {
+  try {
+    const doc = await PDFDocument.load(bytes, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+    });
+    if (!doc.isEncrypted) {
+      return { pdfDoc: doc, rasterized: false };
+    }
+  } catch {
+    // Encrypted or malformed for pdf-lib: fall back to crisp pdf.js rendering below
+  }
+
+  const maxSidePx = options?.maxSidePx ?? 2400;
+  const scale = options?.scale ?? 2.0;
+  const jpegQuality = options?.jpegQuality ?? 0.92;
+
+  const renderDoc = await openPdfForRender(bytes);
+  try {
+    const outDoc = await PDFDocument.create();
+    const total = renderDoc.numPages;
+
+    for (let p = 1; p <= total; p++) {
+      const page = await renderDoc.getPage(p);
+      let baseW = 595.28;
+      let baseH = 841.89;
+      try {
+        const vp = page.getViewport({ scale: 1 });
+        baseW = Math.max(72, vp.width);
+        baseH = Math.max(72, vp.height);
+      } finally {
+        page.cleanup();
+      }
+
+      const { canvas } = await renderPdfPageToCanvas(renderDoc, p, scale, maxSidePx);
+      let jpgBytes: Uint8Array;
+      try {
+        const jpgBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('PDF rasterize encode failed'))),
+            'image/jpeg',
+            jpegQuality
+          );
+        });
+        jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+
+      const embedded = await outDoc.embedJpg(jpgBytes);
+      const outPage = outDoc.addPage([baseW, baseH]);
+      outPage.drawImage(embedded, { x: 0, y: 0, width: baseW, height: baseH });
+      options?.onProgress?.(p, total);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    return { pdfDoc: outDoc, rasterized: true };
+  } finally {
+    await renderDoc.destroy();
+  }
+}
+
+/**
+ * Returns the visual (upright) page dimensions in PDF points after accounting for page /Rotate (90/270 swaps W/H).
+ */
+export function getVisualPageSize(page: PDFPage): { width: number; height: number; rotation: number } {
+  const { width: pw, height: ph } = page.getSize();
+  const rot = ((Math.round(page.getRotation().angle) % 360) + 360) % 360;
+  if (rot === 90 || rot === 270) {
+    return { width: ph, height: pw, rotation: rot };
+  }
+  return { width: pw, height: ph, rotation: rot };
+}
+
+/**
+ * Draws an image onto a pdf-lib page using visual upright top-down coordinates (matching pdf.js canvas preview),
+ * compensating exactly for 0° / 90° / 180° / 270° page rotation so signatures and watermarks never land sideways or shifted.
+ */
+export function drawImageInVisualCoords(
+  page: PDFPage,
+  image: PDFImage,
+  box: { x: number; y: number; width: number; height: number }
+): void {
+  const { width: pw, height: ph } = page.getSize();
+  const rot = ((Math.round(page.getRotation().angle) % 360) + 360) % 360;
+  const { x: vx, y: vy, width: dw, height: dh } = box;
+
+  if (rot === 90) {
+    page.drawImage(image, {
+      x: vy + dh,
+      y: vx,
+      width: dw,
+      height: dh,
+      rotate: degrees(90),
+    });
+  } else if (rot === 180) {
+    page.drawImage(image, {
+      x: pw - vx,
+      y: vy + dh,
+      width: dw,
+      height: dh,
+      rotate: degrees(180),
+    });
+  } else if (rot === 270) {
+    page.drawImage(image, {
+      x: pw - (vy + dh),
+      y: ph - vx,
+      width: dw,
+      height: dh,
+      rotate: degrees(270),
+    });
+  } else {
+    page.drawImage(image, {
+      x: vx,
+      y: ph - vy - dh,
+      width: dw,
+      height: dh,
+    });
   }
 }
 
@@ -150,17 +312,22 @@ export async function generateWatermarkOverlayPng(
   canvas.width = Math.max(1, Math.round(pageWidthPt * finalScale));
   canvas.height = Math.max(1, Math.round(pageHeightPt * finalScale));
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D context unavailable');
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-  drawDiagonalWatermarkOnContext(ctx, canvas.width, canvas.height, config, finalScale);
+    drawDiagonalWatermarkOnContext(ctx, canvas.width, canvas.height, config, finalScale);
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Failed to export watermark layer'))),
-      'image/png'
-    );
-  });
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to export watermark layer'))),
+        'image/png'
+      );
+    });
 
-  return new Uint8Array(await blob.arrayBuffer());
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }

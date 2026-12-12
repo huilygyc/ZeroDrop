@@ -64,17 +64,28 @@ export default function AudioStudioTool({
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const urlsRef = useRef<{ src: string | null; out: string | null }>({ src: null, out: null });
+  const decodeSeqRef = useRef(0);
 
   useUnmountCleanup(() => {
+    decodeSeqRef.current += 1;
     abortRef.current?.abort();
     if (urlsRef.current.src) URL.revokeObjectURL(urlsRef.current.src);
     if (urlsRef.current.out) URL.revokeObjectURL(urlsRef.current.out);
   });
 
-  const decodeWaveform = async (f: File) => {
+  const decodeWaveform = async (f: File, seq: number) => {
+    // Guard against OOM crashes: decoding a 50+ MB audio/video file into float32 PCM explodes >1 GB RAM!
+    // <audio> metadata still provides accurate duration via zero-copy ObjectURL.
+    if (f.size > 40 * 1024 * 1024) {
+      setPeaks([]);
+      return;
+    }
+    const ctx = new AudioContext();
     try {
-      const ctx = new AudioContext();
-      const buf = await ctx.decodeAudioData((await f.arrayBuffer()).slice(0));
+      const rawBuf = await f.arrayBuffer();
+      if (seq !== decodeSeqRef.current) return;
+      const buf = await ctx.decodeAudioData(rawBuf);
+      if (seq !== decodeSeqRef.current) return;
       const channel = buf.getChannelData(0);
       const bars = 120;
       const step = Math.max(1, Math.floor(channel.length / bars));
@@ -95,15 +106,17 @@ export default function AudioStudioTool({
       setDuration(dur);
       setStartSec(0);
       setEndSec(dur);
-      await ctx.close();
     } catch {
-      setPeaks([]);
+      if (seq === decodeSeqRef.current) setPeaks([]);
+    } finally {
+      await ctx.close().catch(() => {});
     }
   };
 
   const loadFiles = useCallback((incoming: File[]) => {
     const f = incoming[0];
     if (!f) return;
+    const seq = ++decodeSeqRef.current;
     if (urlsRef.current.src) URL.revokeObjectURL(urlsRef.current.src);
     if (urlsRef.current.out) URL.revokeObjectURL(urlsRef.current.out);
 
@@ -115,9 +128,10 @@ export default function AudioStudioTool({
     setOutUrl(null);
     setError(null);
     setPeaks([]);
+    setDuration(0);
     setStartSec(0);
     setEndSec(0);
-    void decodeWaveform(f);
+    void decodeWaveform(f, seq);
   }, []);
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, loadFiles);
@@ -251,6 +265,7 @@ export default function AudioStudioTool({
   };
 
   const handleReset = () => {
+    decodeSeqRef.current += 1;
     abortRef.current?.abort();
     if (urlsRef.current.src) URL.revokeObjectURL(urlsRef.current.src);
     if (urlsRef.current.out) URL.revokeObjectURL(urlsRef.current.out);

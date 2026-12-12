@@ -800,8 +800,36 @@ export default function DocScannerTool({
     setCapturingStill(false);
   }, [stopCameraTracksOnly]);
 
+  const pagesStateRef = useRef<ScannedPage[]>([]);
+  pagesStateRef.current = pages;
+  const preMergeStateRef = useRef<ScannedPage[] | null>(null);
+  preMergeStateRef.current = preMergePages;
+
+  const releaseAllSessionCanvases = useCallback(() => {
+    const unique = new Set<HTMLCanvasElement>();
+    for (const p of pagesStateRef.current) {
+      unique.add(p.rawCanvas);
+      unique.add(p.enhancedCanvas);
+    }
+    if (preMergeStateRef.current) {
+      for (const p of preMergeStateRef.current) {
+        unique.add(p.rawCanvas);
+        unique.add(p.enhancedCanvas);
+      }
+    }
+    if (flatCache.current?.flat) {
+      unique.add(flatCache.current.flat);
+    }
+    for (const c of unique) {
+      c.width = 0;
+      c.height = 0;
+    }
+    flatCache.current = null;
+  }, []);
+
   useUnmountCleanup(() => {
     stopCameraTracksOnly();
+    releaseAllSessionCanvases();
     if (probeCanvasRef.current) {
       probeCanvasRef.current.width = 0;
       probeCanvasRef.current.height = 0;
@@ -814,6 +842,10 @@ export default function DocScannerTool({
   const getFlat = useCallback((raw: HTMLCanvasElement, corners: QuadCorners) => {
     const cached = flatCache.current;
     if (cached?.raw === raw && cached.corners === corners) return cached.flat;
+    if (cached?.flat && cached.flat !== cached.raw) {
+      cached.flat.width = 0;
+      cached.flat.height = 0;
+    }
     const flat = warpPerspectiveDocument(raw, corners);
     flatCache.current = { raw, corners, flat };
     return flat;
@@ -923,6 +955,8 @@ export default function DocScannerTool({
           );
           if (i + 1 < valid.length) await nextFrame();
         }
+      } catch (err) {
+        console.error('[DocScanner] Failed to load image:', err);
       } finally {
         setProcessingPage(false);
       }
@@ -951,7 +985,7 @@ export default function DocScannerTool({
   }, [addFiles]);
 
   const clearCurrentSession = useCallback(() => {
-    flatCache.current = null;
+    releaseAllSessionCanvases();
     mergedPageIdRef.current = null;
     setPreMergePages(null);
     setPages([]);
@@ -960,7 +994,7 @@ export default function DocScannerTool({
     setOcrText(null);
     setSavedNotes({});
     setEditingTitle(false);
-  }, []);
+  }, [releaseAllSessionCanvases]);
 
   // Deterministic hierarchical Android Back-button interceptor:
   // Live Camera -> Crop/Stitch Mode -> Document Workbench (back to launcher) -> App Home!
@@ -2223,6 +2257,8 @@ export default function DocScannerTool({
     try {
       const pdfFile = await buildPdfFile(pages, activeDocTitle);
       downloadBlob(pdfFile, pdfFile.name);
+    } catch (err) {
+      console.error('[DocScanner] PDF export failed:', err);
     } finally {
       setExportingPdf(false);
     }
@@ -2231,9 +2267,13 @@ export default function DocScannerTool({
   const handleDownloadImages = async () => {
     if (pages.length === 0) return;
     if (pages.length === 1) {
-      const p0 = pages[0].needsEnhance ? ensurePageProcessed(pages[0]) : pages[0];
-      const blob = await canvasToPngBlob(p0.enhancedCanvas);
-      downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
+      try {
+        const p0 = pages[0].needsEnhance ? ensurePageProcessed(pages[0]) : pages[0];
+        const blob = await canvasToPngBlob(p0.enhancedCanvas);
+        downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
+      } catch (err) {
+        console.error('[DocScanner] Image export failed:', err);
+      }
       return;
     }
     setExportingZip(true);
@@ -2246,6 +2286,8 @@ export default function DocScannerTool({
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       downloadBlob(zipBlob, `${activeDocTitle || 'ZeroDrop-Scans'}-${pages.length}p.zip`);
+    } catch (err) {
+      console.error('[DocScanner] ZIP export failed:', err);
     } finally {
       setExportingZip(false);
     }

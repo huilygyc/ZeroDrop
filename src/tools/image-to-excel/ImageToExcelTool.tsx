@@ -414,9 +414,10 @@ export default function ImageToExcelTool({
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, loadFiles);
 
-  // Instant Ctrl+V / ⌘V screenshot paste (when not typing inside spreadsheet cells)
+  // Instant Ctrl+V / ⌘V screenshot paste (ignored while OCR is running or typing in spreadsheet cells)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (running) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
       for (const item of Array.from(e.clipboardData?.items || [])) {
@@ -431,7 +432,7 @@ export default function ImageToExcelTool({
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [loadSourceCanvas]);
+  }, [loadSourceCanvas, running]);
 
   const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = previewCanvasRef.current!;

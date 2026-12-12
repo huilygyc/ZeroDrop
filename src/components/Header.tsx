@@ -63,7 +63,7 @@ export function Header({
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.isDesktop);
   const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
-  const currentVersion = desktopBridge?.appVersion || '1.4.2';
+  const currentVersion = desktopBridge?.appVersion || '1.4.3';
 
   const isMac =
     typeof navigator !== 'undefined' &&
@@ -243,7 +243,7 @@ export function Header({
             </button>
 
             {showPrivacyPopover && (
-              <div className="absolute right-0 top-11 z-50 w-80 rounded-2xl border border-slate-900/10 bg-white p-4 shadow-xl dark:border-white/10 dark:bg-[#151820]">
+              <div className="fixed inset-x-3 top-16 z-50 rounded-2xl border border-slate-900/10 bg-white p-4 shadow-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-11 sm:w-80 dark:border-white/10 dark:bg-[#151820]">
                 <div className="flex items-start gap-2.5">
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
                     <ShieldCheck className="h-4 w-4" />

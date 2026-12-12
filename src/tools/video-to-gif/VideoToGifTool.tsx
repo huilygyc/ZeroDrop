@@ -10,6 +10,7 @@ import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import {
   isFFmpegLoaded,
+  isNativeFFmpegAvailable,
   runFFmpegTask,
   VIDEO_LARGE_FILE_THRESHOLD,
 } from '../../lib/ffmpeg';
@@ -218,7 +219,7 @@ export default function VideoToGifTool({
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left Video Source + Generated GIF */}
       <div className="space-y-5 lg:col-span-8">
-        {file.size > VIDEO_LARGE_FILE_THRESHOLD && (
+        {!isNativeFFmpegAvailable() && file.size > VIDEO_LARGE_FILE_THRESHOLD && (
           <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] p-4 text-xs text-amber-800 dark:text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>

@@ -58,44 +58,114 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+// Serialize native Android share/download calls to prevent concurrent Share.share rejections
+let nativeShareQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Memory-safe chunked Base64 write (2 MB slices) into Capacitor Cache so large files (50-200 MB+)
+ * never spike 4-6x RAM or crash Android WebView with OOM, plus automatic pruning of old cache files.
+ */
+async function writeBlobToCapacitorCacheChunked(
+  blob: Blob,
+  safeName: string
+): Promise<{ uri: string }> {
+  const { Filesystem, Directory } = await import('@capacitor/filesystem');
+  const dirPath = 'zerodrop';
+
+  // Prune old cached share exports (keep max 6 most recent so cache never bloats storage)
+  try {
+    const listed = await Filesystem.readdir({ path: dirPath, directory: Directory.Cache });
+    const oldFiles = listed.files
+      .filter((f) => f.type === 'file')
+      .sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
+    while (oldFiles.length > 6) {
+      const oldest = oldFiles.shift();
+      if (oldest) {
+        await Filesystem.deleteFile({
+          path: `${dirPath}/${oldest.name}`,
+          directory: Directory.Cache,
+        }).catch(() => {});
+      }
+    }
+  } catch {
+    // Directory may not exist yet
+  }
+
+  const targetPath = `${dirPath}/${Date.now()}-${safeName}`;
+  const CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB chunks (~2.67 MiB Base64 each — 100% OOM-safe!)
+
+  if (blob.size <= CHUNK_BYTES) {
+    const base64 = await blobToBase64(blob);
+    return Filesystem.writeFile({
+      path: targetPath,
+      data: base64,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+  }
+
+  let offset = 0;
+  let resultUri = '';
+  while (offset < blob.size) {
+    const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_BYTES));
+    const chunkBase64 = await blobToBase64(slice);
+    if (offset === 0) {
+      const written = await Filesystem.writeFile({
+        path: targetPath,
+        data: chunkBase64,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      resultUri = written.uri;
+    } else {
+      await Filesystem.appendFile({
+        path: targetPath,
+        data: chunkBase64,
+        directory: Directory.Cache,
+      });
+    }
+    offset += CHUNK_BYTES;
+  }
+
+  return { uri: resultUri };
+}
+
 export function downloadBlob(blob: Blob, filename: string): void {
   const safeName = sanitizeFilename(filename);
 
-  // On Android / iOS Capacitor native apps, write to app cache and open system Share / Save sheet
-  void (async () => {
-    try {
-      if (Capacitor.isNativePlatform()) {
-        const [{ Filesystem, Directory }, { Share }] = await Promise.all([
-          import('@capacitor/filesystem'),
+  // On Android / iOS Capacitor native apps, write in 2 MB OOM-safe chunks to cache & open system Share / Save sheet
+  if (Capacitor.isNativePlatform()) {
+    const runNativeShare = async () => {
+      try {
+        const [{ Share }, saved] = await Promise.all([
           import('@capacitor/share'),
+          writeBlobToCapacitorCacheChunked(blob, safeName),
         ]);
-        const base64 = await blobToBase64(blob);
-        const saved = await Filesystem.writeFile({
-          path: `zerodrop/${Date.now()}-${safeName}`,
-          data: base64,
-          directory: Directory.Cache,
-          recursive: true,
-        });
         await Share.share({
           title: safeName,
           url: saved.uri,
           dialogTitle: safeName,
         });
-        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Ignore user canceling the Android system share sheet; log genuine export failures clearly
+        if (!/cancel|dismiss/i.test(msg)) {
+          console.error('[ZeroDrop] Native download/share failed:', err);
+        }
       }
-    } catch {
-      // Fall through to standard browser download
-    }
+    };
+    nativeShareQueue = nativeShareQueue.then(runNativeShare, runNativeShare);
+    return;
+  }
 
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = safeName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  })();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 export async function copyImageBlobToClipboard(blob: Blob): Promise<boolean> {
@@ -110,16 +180,21 @@ export async function copyImageBlobToClipboard(blob: Blob): Promise<boolean> {
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return false;
-      ctx.drawImage(bitmap, 0, 0);
-      bitmap.close();
-      pngBlob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob(
-          (b) => (b ? resolve(b) : reject(new Error('PNG conversion failed'))),
-          'image/png'
-        );
-      });
+      try {
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return false;
+        ctx.drawImage(bitmap, 0, 0);
+        pngBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('PNG conversion failed'))),
+            'image/png'
+          );
+        });
+      } finally {
+        bitmap.close();
+        canvas.width = 0;
+        canvas.height = 0;
+      }
     }
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
     return true;

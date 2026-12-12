@@ -164,13 +164,17 @@ function encodeAudioBufferToWav(audioBuf: AudioBuffer, targetChannels: AudioChan
  */
 async function tryFastWebAudioWav(
   file: File,
-  options: AudioConvertOptions
+  options: AudioConvertOptions,
+  signal?: AbortSignal
 ): Promise<Blob | null> {
+  if (signal?.aborted) {
+    throw new DOMException('Task aborted', 'AbortError');
+  }
   if (typeof AudioContext === 'undefined' && typeof (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext === 'undefined') {
     return null;
   }
-  // Skip fast path if user requested resampling or if file is very large (> 60MB PCM RAM)
-  if (options.sampleRate !== 'keep' || file.size > 60 * 1024 * 1024) {
+  // Cap fast WebAudio path at 12 MB (~12 min MP3) to prevent >1 GB float32 PCM OOM spikes on mobile WebViews!
+  if (options.sampleRate !== 'keep' || file.size > 12 * 1024 * 1024) {
     return null;
   }
   const ext = getFileExtension(file.name);
@@ -183,9 +187,20 @@ async function tryFastWebAudioWav(
   const ctx = new Ctx();
   try {
     const raw = await file.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(raw.slice(0));
+    if (signal?.aborted) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
+    const decoded = await ctx.decodeAudioData(raw);
+    if (signal?.aborted) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
+    // Preserve surround (>2ch) by falling back to FFmpeg when user chose 'keep'
+    if (options.channels === 'keep' && decoded.numberOfChannels > 2) {
+      return null;
+    }
     return encodeAudioBufferToWav(decoded, options.channels);
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
     return null;
   } finally {
     void ctx.close().catch(() => {});
@@ -238,7 +253,7 @@ export async function convertAudioFile(
     !isNativeFFmpegAvailable() &&
     !isFFmpegLoaded()
   ) {
-    const fastWav = await tryFastWebAudioWav(file, options);
+    const fastWav = await tryFastWebAudioWav(file, options, callbacks?.signal);
     if (fastWav) {
       callbacks?.onProgress?.(100);
       return { blob: fastWav, ext: meta.ext, mime: meta.mime };
@@ -249,12 +264,19 @@ export async function convertAudioFile(
   const inputName = `conv_in.${inExt}`;
   const outputName = `conv_out.${meta.ext}`;
 
-  const args: string[] = ['-i', inputName, '-vn', '-map_metadata', '0'];
+  // Strip video, subtitle, and data streams (-vn -sn -dn) so MKV/MOV subtitle/timecode streams never break audio muxing
+  const args: string[] = ['-i', inputName, '-vn', '-sn', '-dn', '-map_metadata', '0'];
 
-  // Sample rate (Opus spec requires 48000 / 24000 / 16000 / 12000 / 8000 Hz)
+  const nativeDesktop = isNativeFFmpegAvailable();
+  // Sample rate:
+  // - Native Desktop libopus supports 48000 / 24000 / 16000 / 12000 / 8000 Hz
+  // - WASM built-in pure-C `opus` encoder ONLY supports 48000 Hz and <= 2 channels (otherwise crashes EXIT=-22!)
   if (options.format === 'opus') {
-    const opusRate = options.sampleRate === 22050 ? 24000 : 48000;
+    const opusRate = nativeDesktop ? (options.sampleRate === 22050 ? 24000 : 48000) : 48000;
     args.push('-ar', String(opusRate));
+    if (!nativeDesktop && options.channels === 'keep') {
+      args.push('-ac', '2');
+    }
   } else if (options.sampleRate !== 'keep') {
     args.push('-ar', String(options.sampleRate));
   }

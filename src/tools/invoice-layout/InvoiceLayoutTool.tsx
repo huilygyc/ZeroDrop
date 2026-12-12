@@ -15,7 +15,7 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { downloadBlob, getFileExtension } from '../../lib/format';
-import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
+import { loadEditablePdfDocument, openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
 import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
@@ -231,7 +231,12 @@ export default function InvoiceLayoutTool({
         if (tile.kind === 'pdf' && tile.pdfBytes && tile.pageIndex !== undefined) {
           let srcDoc = pdfCache.get(tile.pdfBytes);
           if (!srcDoc) {
-            srcDoc = await PDFDocument.load(tile.pdfBytes, { ignoreEncryption: true });
+            const loaded = await loadEditablePdfDocument(tile.pdfBytes, {
+              scale: 2.2,
+              maxSidePx: 2200,
+              jpegQuality: 0.93,
+            });
+            srcDoc = loaded.pdfDoc;
             pdfCache.set(tile.pdfBytes, srcDoc);
           }
           const srcPage = srcDoc.getPage(tile.pageIndex);
@@ -297,9 +302,12 @@ export default function InvoiceLayoutTool({
   const handleExportPdf = async () => {
     if (tiles.length === 0 || exporting) return;
     setExporting(true);
+    setError(null);
     try {
       const file = await buildImposedPdfFile();
       downloadBlob(file, file.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
     }

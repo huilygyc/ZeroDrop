@@ -316,72 +316,88 @@ export default function FileToMarkdownTool({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const optionsRef = useRef({ includeFrontmatter, includePageBreaks, enableOcr });
   optionsRef.current = { includeFrontmatter, includePageBreaks, enableOcr };
+  const extractQueueRef = useRef<ExtractQueueItem[]>([]);
+  const extractRunningRef = useRef(false);
 
-  const extractList = useCallback(async (targets: ExtractQueueItem[]) => {
-    if (targets.length === 0) return;
+  const drainExtractQueue = useCallback(async () => {
+    if (extractRunningRef.current) return;
+    extractRunningRef.current = true;
     setProcessing(true);
 
-    for (const item of targets) {
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === item.id
-            ? { ...it, status: 'extracting', progress: 8, progressLabel: 'reading', error: undefined }
-            : it
-        )
-      );
-
-      try {
-        const opts = optionsRef.current;
-        const res = await extractFileToMarkdown(item.file, {
-          includeFrontmatter: opts.includeFrontmatter,
-          includePageBreaks: opts.includePageBreaks,
-          enableOcr: opts.enableOcr,
-          onProgress: (pct, label) => {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === item.id ? { ...it, progress: pct, progressLabel: label } : it
-              )
-            );
-          },
-        });
-
+    try {
+      while (extractQueueRef.current.length > 0) {
+        const item = extractQueueRef.current.shift()!;
         setItems((prev) =>
           prev.map((it) =>
             it.id === item.id
-              ? {
-                  ...it,
-                  status: 'done',
-                  progress: 100,
-                  progressLabel: 'done',
-                  markdown: res.markdown,
-                  title: res.title,
-                  charCount: res.charCount,
-                  wordCount: res.wordCount,
-                  usedOcr: res.usedOcr,
-                  warnings: res.warnings,
-                  error: undefined,
-                }
+              ? { ...it, status: 'extracting', progress: 8, progressLabel: 'reading', error: undefined }
               : it
           )
         );
-      } catch (err) {
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  status: 'error',
-                  progress: 0,
-                  error: err instanceof Error ? err.message : String(err),
-                }
-              : it
-          )
-        );
+
+        try {
+          const opts = optionsRef.current;
+          const res = await extractFileToMarkdown(item.file, {
+            includeFrontmatter: opts.includeFrontmatter,
+            includePageBreaks: opts.includePageBreaks,
+            enableOcr: opts.enableOcr,
+            onProgress: (pct, label) => {
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === item.id ? { ...it, progress: pct, progressLabel: label } : it
+                )
+              );
+            },
+          });
+
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'done',
+                    progress: 100,
+                    progressLabel: 'done',
+                    markdown: res.markdown,
+                    title: res.title,
+                    charCount: res.charCount,
+                    wordCount: res.wordCount,
+                    usedOcr: res.usedOcr,
+                    warnings: res.warnings,
+                    error: undefined,
+                  }
+                : it
+            )
+          );
+        } catch (err) {
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'error',
+                    progress: 0,
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                : it
+            )
+          );
+        }
       }
+    } finally {
+      extractRunningRef.current = false;
+      setProcessing(false);
     }
-
-    setProcessing(false);
   }, []);
+
+  const extractList = useCallback(
+    (targets: ExtractQueueItem[]) => {
+      if (targets.length === 0) return;
+      extractQueueRef.current.push(...targets);
+      void drainExtractQueue();
+    },
+    [drainExtractQueue]
+  );
 
   const addFiles = useCallback(
     (incoming: File[]) => {

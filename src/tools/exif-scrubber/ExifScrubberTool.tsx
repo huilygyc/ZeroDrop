@@ -186,10 +186,17 @@ export default function ExifScrubberTool({
     }
   };
 
+  const getCleanExt = (item: PhotoItem): string => {
+    const mime = item.scrubbed?.blob.type;
+    if (mime === 'image/png') return 'png';
+    if (mime === 'image/webp') return 'webp';
+    if (mime === 'image/jpeg') return 'jpg';
+    return getFileExtension(item.file.name) || 'jpg';
+  };
+
   const downloadOne = (item: PhotoItem) => {
     if (!item.scrubbed) return;
-    const ext = getFileExtension(item.file.name) || 'jpg';
-    downloadBlob(item.scrubbed.blob, `${getBaseName(item.file.name)}-clean.${ext}`);
+    downloadBlob(item.scrubbed.blob, `${getBaseName(item.file.name)}-clean.${getCleanExt(item)}`);
   };
 
   const downloadAllZip = async () => {
@@ -205,8 +212,7 @@ export default function ExifScrubberTool({
       for (let idx = 0; idx < ready.length; idx++) {
         const it = ready[idx];
         if (!it.scrubbed) continue;
-        const ext = getFileExtension(it.file.name) || 'jpg';
-        zip.file(`${getBaseName(it.file.name)}-clean-${idx + 1}.${ext}`, it.scrubbed.blob);
+        zip.file(`${getBaseName(it.file.name)}-clean-${idx + 1}.${getCleanExt(it)}`, it.scrubbed.blob);
       }
       const blob = await zip.generateAsync({ type: 'blob' });
       downloadBlob(blob, `zerodrop-privacy-clean-${ready.length}.zip`);
@@ -295,7 +301,7 @@ export default function ExifScrubberTool({
                   <MobileSaveToVaultButton
                     sourceToolId="exif-scrubber"
                     blob={selected.scrubbed.blob}
-                    filename={`${getBaseName(selected.file.name)}-clean.${getFileExtension(selected.file.name) || 'jpg'}`}
+                    filename={`${getBaseName(selected.file.name)}-clean.${getCleanExt(selected)}`}
                   />
                 </div>
               ) : (

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../i18n/LanguageContext';
 import { registerBackHandler } from '../lib/backHandler';
-import { downloadBlob, formatBytes } from '../lib/format';
+import { downloadBlob, formatBytes, sanitizeFilename } from '../lib/format';
 import {
   clearMobileVault,
   deleteMobileVaultFiles,
@@ -59,6 +59,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [zipping, setZipping] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
 
   // Fullscreen preview modal
   const [previewItem, setPreviewItem] = useState<MobileVaultItem | null>(null);
@@ -151,6 +152,16 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
     });
   }, [items, filter, query]);
 
+  // Clear selection whenever category tab or search query changes so hidden items are never acted on
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [filter, query]);
+
+  const visibleSelectedItems = useMemo(
+    () => visibleItems.filter((item) => selectedIds.has(item.id)),
+    [visibleItems, selectedIds]
+  );
+
   const handoffTools = useMemo(() => {
     if (!handoffItem) return [];
     const file = new File([handoffItem.blob], handoffItem.name, { type: handoffItem.mimeType });
@@ -167,27 +178,46 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
   };
 
   const handleBatchDelete = async () => {
-    if (selectedIds.size === 0) return;
-    await deleteMobileVaultFiles(Array.from(selectedIds));
-    setSelectedIds(new Set());
-    setSelectMode(false);
+    if (visibleSelectedItems.length === 0) return;
+    setVaultError(null);
+    try {
+      await deleteMobileVaultFiles(visibleSelectedItems.map((i) => i.id));
+      setSelectedIds(new Set());
+      setSelectMode(false);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '批量删除失败'
+            : 'Batch delete failed'
+      );
+    }
   };
 
   const handleBatchZip = async () => {
-    const chosen = items.filter((i) => selectedIds.has(i.id));
-    if (chosen.length === 0) return;
+    if (visibleSelectedItems.length === 0) return;
     setZipping(true);
+    setVaultError(null);
     try {
       const zip = new JSZip();
       const used = new Map<string, number>();
-      for (const item of chosen) {
+      for (const item of visibleSelectedItems) {
         const n = used.get(item.name) || 0;
         used.set(item.name, n + 1);
         const entryName = n === 0 ? item.name : `${n + 1}-${item.name}`;
         zip.file(entryName, item.blob);
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(zipBlob, `zerodrop-vault-${chosen.length}-files.zip`);
+      downloadBlob(zipBlob, `zerodrop-vault-${visibleSelectedItems.length}-files.zip`);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '打包 ZIP 失败，文件过大或内存不足'
+            : 'Failed to build ZIP archive'
+      );
     } finally {
       setZipping(false);
     }
@@ -195,9 +225,10 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
 
   const handleRenameSubmit = async () => {
     if (!renamingItem || !renameDraft.trim()) return;
-    await renameMobileVaultFile(renamingItem.id, renameDraft.trim());
+    const clean = sanitizeFilename(renameDraft.trim());
+    await renameMobileVaultFile(renamingItem.id, clean);
     if (previewItem?.id === renamingItem.id) {
-      setPreviewItem({ ...previewItem, name: renameDraft.trim() });
+      setPreviewItem({ ...previewItem, name: clean });
     }
     setRenamingItem(null);
   };
@@ -345,13 +376,28 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
         ))}
       </div>
 
+      {/* Error Feedback Banner */}
+      {vaultError && (
+        <div className="mb-3.5 flex items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+          <span className="min-w-0 flex-1 break-words">{vaultError}</span>
+          <button
+            type="button"
+            onClick={() => setVaultError(null)}
+            className="shrink-0 rounded-md p-0.5 hover:bg-rose-500/15"
+            aria-label="Dismiss error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Multi-Select Batch Action Bar */}
       {selectMode && (
         <div className="mb-3.5 flex items-center justify-between gap-2 rounded-2xl border border-blue-500/25 bg-blue-500/[0.08] px-3.5 py-2.5">
           <button
             type="button"
             onClick={() => {
-              if (selectedIds.size === visibleItems.length) {
+              if (visibleItems.length > 0 && visibleSelectedItems.length === visibleItems.length) {
                 setSelectedIds(new Set());
               } else {
                 setSelectedIds(new Set(visibleItems.map((i) => i.id)));
@@ -359,7 +405,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
             }}
             className="text-xs font-semibold text-blue-700 dark:text-blue-300"
           >
-            {selectedIds.size === visibleItems.length
+            {visibleItems.length > 0 && visibleSelectedItems.length === visibleItems.length
               ? locale === 'zh'
                 ? '取消全选'
                 : 'Deselect All'
@@ -371,16 +417,16 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={selectedIds.size === 0 || zipping}
+              disabled={visibleSelectedItems.length === 0 || zipping}
               onClick={() => void handleBatchZip()}
               className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
             >
               {zipping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-              <span>{locale === 'zh' ? `打包 (${selectedIds.size})` : `ZIP (${selectedIds.size})`}</span>
+              <span>{locale === 'zh' ? `打包 (${visibleSelectedItems.length})` : `ZIP (${visibleSelectedItems.length})`}</span>
             </button>
             <button
               type="button"
-              disabled={selectedIds.size === 0}
+              disabled={visibleSelectedItems.length === 0}
               onClick={() => void handleBatchDelete()}
               className="inline-flex items-center gap-1 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
             >
@@ -641,22 +687,30 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="grid max-h-[50vh] grid-cols-2 gap-2 overflow-y-auto">
-              {handoffTools.map((tool) => {
-                const Icon = tool.icon;
-                return (
-                  <button
-                    key={tool.id}
-                    type="button"
-                    onClick={() => handleSendToTool(handoffItem, tool)}
-                    className="flex items-center gap-2 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:border-blue-500/40 dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
-                  >
-                    <Icon className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                    <span className="truncate">{tool.shortAction[locale]}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {handoffTools.length === 0 ? (
+              <p className="rounded-xl border border-slate-900/[0.07] bg-well-light px-4 py-6 text-center text-xs text-slate-500 dark:border-white/[0.07] dark:bg-well-dark dark:text-slate-400">
+                {locale === 'zh'
+                  ? '暂无支持继续编辑此文件格式的工具，你可以先导出或分享该文件。'
+                  : 'No compatible follow-up tools for this file format yet. You can export or share it directly.'}
+              </p>
+            ) : (
+              <div className="grid max-h-[50vh] grid-cols-2 gap-2 overflow-y-auto">
+                {handoffTools.map((tool) => {
+                  const Icon = tool.icon;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => handleSendToTool(handoffItem, tool)}
+                      className="flex items-center gap-2 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:border-blue-500/40 dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
+                    >
+                      <Icon className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                      <span className="truncate">{tool.shortAction[locale]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}

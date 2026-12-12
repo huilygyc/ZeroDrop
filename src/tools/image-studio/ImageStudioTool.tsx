@@ -609,57 +609,76 @@ export default function ImageStudioTool({
       );
 
       if (stitchDir === 'vertical') {
-        const targetW = Math.min(
+        const baseW = Math.min(
           maxWidthCap,
           Math.max(...decoded.map((im) => im.naturalWidth || im.width))
         );
         const scaledHeights = decoded.map((im) =>
-          Math.max(1, Math.round(((im.naturalHeight || im.height) / Math.max(1, im.naturalWidth || im.width)) * targetW))
+          Math.max(1, Math.round(((im.naturalHeight || im.height) / Math.max(1, im.naturalWidth || im.width)) * baseW))
         );
         const totalH =
           scaledHeights.reduce((a, b) => a + b, 0) + stitchGap * Math.max(0, decoded.length - 1);
+        // Uniformly scale BOTH width & height when exceeding 16000px so long stitches never distort/squish!
+        const fitScale = totalH > 16000 ? 16000 / totalH : 1;
+        const drawW = Math.max(1, Math.round(baseW * fitScale));
+        const gapPx = Math.round(stitchGap * fitScale);
+        const drawHeights = scaledHeights.map((h) => Math.max(1, Math.round(h * fitScale)));
+        const finalH = drawHeights.reduce((a, b) => a + b, 0) + gapPx * Math.max(0, decoded.length - 1);
+
         const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = Math.min(16000, totalH);
+        canvas.width = drawW;
+        canvas.height = Math.max(1, Math.min(16000, finalH));
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return null;
+        if (!ctx) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return null;
+        }
         if (stitchBg !== 'transparent') {
           ctx.fillStyle = stitchBg;
           ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
-        const yScale = canvas.height / Math.max(1, totalH);
         let y = 0;
         decoded.forEach((im, idx) => {
-          const h = Math.round(scaledHeights[idx] * yScale);
-          ctx.drawImage(im, 0, y, targetW, h);
-          y += h + Math.round(stitchGap * yScale);
+          const h = drawHeights[idx];
+          ctx.drawImage(im, 0, y, drawW, h);
+          y += h + gapPx;
         });
         return canvas;
       } else {
-        const targetH = Math.min(
+        const baseH = Math.min(
           maxWidthCap,
           Math.max(...decoded.map((im) => im.naturalHeight || im.height))
         );
         const scaledWidths = decoded.map((im) =>
-          Math.max(1, Math.round(((im.naturalWidth || im.width) / Math.max(1, im.naturalHeight || im.height)) * targetH))
+          Math.max(1, Math.round(((im.naturalWidth || im.width) / Math.max(1, im.naturalHeight || im.height)) * baseH))
         );
         const totalW =
           scaledWidths.reduce((a, b) => a + b, 0) + stitchGap * Math.max(0, decoded.length - 1);
+        const fitScale = totalW > 16000 ? 16000 / totalW : 1;
+        const drawH = Math.max(1, Math.round(baseH * fitScale));
+        const gapPx = Math.round(stitchGap * fitScale);
+        const drawWidths = scaledWidths.map((w) => Math.max(1, Math.round(w * fitScale)));
+        const finalW = drawWidths.reduce((a, b) => a + b, 0) + gapPx * Math.max(0, decoded.length - 1);
+
         const canvas = document.createElement('canvas');
-        canvas.width = Math.min(16000, totalW);
-        canvas.height = targetH;
+        canvas.width = Math.max(1, Math.min(16000, finalW));
+        canvas.height = drawH;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return null;
+        if (!ctx) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return null;
+        }
         if (stitchBg !== 'transparent') {
           ctx.fillStyle = stitchBg;
           ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
-        const xScale = canvas.width / Math.max(1, totalW);
         let x = 0;
         decoded.forEach((im, idx) => {
-          const w = Math.round(scaledWidths[idx] * xScale);
-          ctx.drawImage(im, x, 0, w, targetH);
-          x += w + Math.round(stitchGap * xScale);
+          const w = drawWidths[idx];
+          ctx.drawImage(im, x, 0, w, drawH);
+          x += w + gapPx;
         });
         return canvas;
       }
@@ -931,7 +950,15 @@ export default function ImageStudioTool({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setItems([])}
+                    onClick={() => {
+                      setItems((prev) => {
+                        for (const x of prev) {
+                          if (x.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(x.thumbUrl);
+                        }
+                        return [];
+                      });
+                      decodedItemCacheRef.current.clear();
+                    }}
                     className="rounded-lg border border-slate-900/10 px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-500 dark:border-white/10"
                   >
                     {locale === 'zh' ? '清空' : 'Clear'}
@@ -959,7 +986,11 @@ export default function ImageStudioTool({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setItems((prev) => prev.filter((x) => x.id !== it.id))}
+                      onClick={() => {
+                        if (it.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(it.thumbUrl);
+                        decodedItemCacheRef.current.delete(it.id);
+                        setItems((prev) => prev.filter((x) => x.id !== it.id));
+                      }}
                       className="rounded-lg p-1.5 text-slate-400 hover:text-rose-500"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

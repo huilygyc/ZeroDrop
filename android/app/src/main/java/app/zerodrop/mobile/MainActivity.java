@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
     @SuppressWarnings("deprecation")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(VideoCompressorPlugin.class);
         super.onCreate(savedInstanceState);
 
         // Unified edge-to-edge across Android 7-16 with explicit native safe-area padding

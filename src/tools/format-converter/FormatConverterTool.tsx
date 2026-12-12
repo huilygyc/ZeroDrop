@@ -149,6 +149,13 @@ function makeUniqueNames(items: Array<{ base: string; ext: string }>): string[] 
   });
 }
 
+function getZipExtLabel(exts: string[], fallback: string): string {
+  const unique = Array.from(new Set(exts.map((e) => e.toLowerCase()).filter(Boolean)));
+  if (unique.length === 1) return unique[0];
+  if (unique.length > 1) return 'mixed';
+  return fallback;
+}
+
 export default function FormatConverterTool({
   initialFiles,
   onConsumeInitialFiles,
@@ -164,6 +171,7 @@ export default function FormatConverterTool({
   const [matteColor, setMatteColor] = useState<string>('#FFFFFF');
   const [resizeMode, setResizeMode] = useState<ImageResizeMode>('keep');
   const [maxSide, setMaxSide] = useState<number>(1920);
+  const [maxSideDraft, setMaxSideDraft] = useState<string>('1920');
   const [scalePercent, setScalePercent] = useState<number>(75);
   const [svgScale, setSvgScale] = useState<number>(2);
   const [icoSize, setIcoSize] = useState<'multi' | 256 | 128 | 64 | 32>('multi');
@@ -197,6 +205,9 @@ export default function FormatConverterTool({
   const audAbortRef = useRef<AbortController | null>(null);
   const imgItemsRef = useRef<ImageQueueItem[]>([]);
   const audItemsRef = useRef<AudioQueueItem[]>([]);
+  const unmountedRef = useRef(false);
+  const imgClearSeqRef = useRef(0);
+  const audClearSeqRef = useRef(0);
   imgItemsRef.current = imgItems;
   audItemsRef.current = audItems;
 
@@ -205,6 +216,9 @@ export default function FormatConverterTool({
   }, []);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    imgClearSeqRef.current += 1;
+    audClearSeqRef.current += 1;
     audAbortRef.current?.abort();
     for (const item of imgItemsRef.current) {
       URL.revokeObjectURL(item.thumbUrl);
@@ -218,22 +232,35 @@ export default function FormatConverterTool({
   // ── Ingest Files (Smart Auto-Routing for Image / Audio / Mixed) ──
   const addImageFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
+    const seq = imgClearSeqRef.current;
     const created: ImageQueueItem[] = [];
     for (const file of files) {
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
+        return;
+      }
       const id = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const srcExt = (getFileExtension(file.name) || file.type.split('/')[1] || 'img').toUpperCase();
-      const thumbUrl = URL.createObjectURL(file);
       let width = 0;
       let height = 0;
       let isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
       try {
         const meta = await decodeImageFile(file, 1);
-        width = meta.width;
-        height = meta.height;
-        isSvg = meta.isSvg;
+        try {
+          width = meta.width;
+          height = meta.height;
+          isSvg = meta.isSvg;
+        } finally {
+          meta.cleanup();
+        }
       } catch {
         // Keep 0x0 if preview metadata decode fails
       }
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
+        return;
+      }
+      const thumbUrl = URL.createObjectURL(file);
       created.push({
         id,
         file,
@@ -248,6 +275,10 @@ export default function FormatConverterTool({
         outWidth: 0,
         outHeight: 0,
       });
+    }
+    if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+      for (const it of created) URL.revokeObjectURL(it.thumbUrl);
+      return;
     }
     setImgItems((prev) => [...prev, ...created]);
   }, []);
@@ -438,15 +469,14 @@ export default function FormatConverterTool({
   };
 
   const removeImgItem = (id: string) => {
-    setImgItems((prev) => {
-      const target = prev.find((it) => it.id === id);
-      if (target) URL.revokeObjectURL(target.thumbUrl);
-      return prev.filter((it) => it.id !== id);
-    });
+    const target = imgItemsRef.current.find((it) => it.id === id);
+    if (target) URL.revokeObjectURL(target.thumbUrl);
+    setImgItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const clearImgItems = () => {
-    for (const it of imgItems) URL.revokeObjectURL(it.thumbUrl);
+    imgClearSeqRef.current += 1;
+    for (const it of imgItemsRef.current) URL.revokeObjectURL(it.thumbUrl);
     setImgItems([]);
   };
 
@@ -476,7 +506,8 @@ export default function FormatConverterTool({
         if (it.outBlob) zip.file(names[idx], it.outBlob);
       });
       const blob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(blob, `zerodrop-images-${imgFormat}.zip`);
+      const label = getZipExtLabel(doneImgItems.map((it) => it.outExt), imgFormat);
+      downloadBlob(blob, `zerodrop-images-${label}.zip`);
     } finally {
       setImgZipping(false);
     }
@@ -488,6 +519,7 @@ export default function FormatConverterTool({
     audAbortRef.current?.abort();
     const controller = new AbortController();
     audAbortRef.current = controller;
+    const seq = audClearSeqRef.current;
 
     setAudConverting(true);
     const snapshot = [...audItems];
@@ -545,11 +577,20 @@ export default function FormatConverterTool({
           }
         );
 
+        if (
+          unmountedRef.current ||
+          seq !== audClearSeqRef.current ||
+          !audItemsRef.current.some((it) => it.id === item.id)
+        ) {
+          continue;
+        }
+        const prevItem = audItemsRef.current.find((it) => it.id === item.id);
+        const oldOutUrl = prevItem?.outUrl ?? null;
         const nextOutUrl = URL.createObjectURL(res.blob);
+        if (oldOutUrl) URL.revokeObjectURL(oldOutUrl);
         setAudItems((prev) =>
           prev.map((it) => {
             if (it.id !== item.id) return it;
-            if (it.outUrl) URL.revokeObjectURL(it.outUrl);
             return {
               ...it,
               status: 'done',
@@ -596,19 +637,18 @@ export default function FormatConverterTool({
   };
 
   const removeAudItem = (id: string) => {
-    setAudItems((prev) => {
-      const target = prev.find((it) => it.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.srcUrl);
-        if (target.outUrl) URL.revokeObjectURL(target.outUrl);
-      }
-      return prev.filter((it) => it.id !== id);
-    });
+    const target = audItemsRef.current.find((it) => it.id === id);
+    if (target) {
+      URL.revokeObjectURL(target.srcUrl);
+      if (target.outUrl) URL.revokeObjectURL(target.outUrl);
+    }
+    setAudItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const clearAudItems = () => {
+    audClearSeqRef.current += 1;
     audAbortRef.current?.abort();
-    for (const it of audItems) {
+    for (const it of audItemsRef.current) {
       URL.revokeObjectURL(it.srcUrl);
       if (it.outUrl) URL.revokeObjectURL(it.outUrl);
     }
@@ -639,7 +679,8 @@ export default function FormatConverterTool({
         if (it.outBlob) zip.file(names[idx], it.outBlob);
       });
       const blob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(blob, `zerodrop-audio-${audFormat}.zip`);
+      const label = getZipExtLabel(doneAudItems.map((it) => it.outExt), audFormat);
+      downloadBlob(blob, `zerodrop-audio-${label}.zip`);
     } finally {
       setAudZipping(false);
     }
@@ -732,7 +773,8 @@ export default function FormatConverterTool({
         if (it.outBlob) zip.file(names[idx], it.outBlob);
       });
       const blob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(blob, `zerodrop-ebooks-${ebookFormat}.zip`);
+      const label = getZipExtLabel(doneEbookItems.map((it) => it.outExt), ebookFormat);
+      downloadBlob(blob, `zerodrop-ebooks-${label}.zip`);
     } finally {
       setEbookZipping(false);
     }
@@ -1219,7 +1261,10 @@ export default function FormatConverterTool({
                         <button
                           key={v}
                           type="button"
-                          onClick={() => setMaxSide(v)}
+                          onClick={() => {
+                            setMaxSide(v);
+                            setMaxSideDraft(String(v));
+                          }}
                           className={`rounded-lg px-2 py-1 text-[11px] font-mono font-semibold ${
                             maxSide === v
                               ? 'bg-blue-600 text-white'
@@ -1233,8 +1278,24 @@ export default function FormatConverterTool({
                         type="number"
                         min={64}
                         max={8192}
-                        value={maxSide}
-                        onChange={(e) => setMaxSide(Math.max(64, Number(e.target.value) || 1920))}
+                        value={maxSideDraft}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setMaxSideDraft(raw);
+                          const parsed = Number(raw);
+                          if (raw.trim() !== '' && Number.isFinite(parsed) && parsed >= 64 && parsed <= 8192) {
+                            setMaxSide(Math.round(parsed));
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = Number(maxSideDraft);
+                          const clamped =
+                            maxSideDraft.trim() !== '' && Number.isFinite(parsed)
+                              ? Math.max(64, Math.min(8192, Math.round(parsed)))
+                              : maxSide;
+                          setMaxSide(clamped);
+                          setMaxSideDraft(String(clamped));
+                        }}
                         className="w-20 rounded-lg border border-slate-900/10 bg-white px-2 py-1 text-xs font-mono text-slate-800 dark:border-white/15 dark:bg-white/[0.05] dark:text-slate-100"
                       />
                     </div>

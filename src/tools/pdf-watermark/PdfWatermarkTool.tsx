@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
 import {
   Archive,
@@ -15,7 +14,10 @@ import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import {
   drawDiagonalWatermarkOnContext,
+  drawImageInVisualCoords,
   generateWatermarkOverlayPng,
+  getVisualPageSize,
+  loadEditablePdfDocument,
   openPdfForRender,
   renderPdfPageToCanvas,
   type DiagonalWatermarkConfig,
@@ -87,8 +89,17 @@ export default function PdfWatermarkTool({
   const basePageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const exportedUrlsRef = useRef<string[]>([]);
 
+  const releaseBaseCanvas = () => {
+    if (basePageCanvasRef.current) {
+      basePageCanvasRef.current.width = 0;
+      basePageCanvasRef.current.height = 0;
+      basePageCanvasRef.current = null;
+    }
+  };
+
   useUnmountCleanup(() => {
     for (const u of exportedUrlsRef.current) URL.revokeObjectURL(u);
+    releaseBaseCanvas();
   });
 
   const clearExported = () => {
@@ -106,11 +117,14 @@ export default function PdfWatermarkTool({
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
       const doc = await openPdfForRender(bytes);
-      setFile(f);
-      setRawBytes(bytes);
-      setPageCount(doc.numPages);
-      setPreviewPageNum(1);
-      await doc.destroy();
+      try {
+        setFile(f);
+        setRawBytes(bytes);
+        setPageCount(doc.numPages);
+        setPreviewPageNum(1);
+      } finally {
+        await doc.destroy();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -158,9 +172,21 @@ export default function PdfWatermarkTool({
     const renderBase = async () => {
       try {
         const doc = await openPdfForRender(rawBytes);
-        const { canvas } = await renderPdfPageToCanvas(doc, previewPageNum, 1.35);
-        await doc.destroy();
-        if (cancelled) return;
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          const rendered = await renderPdfPageToCanvas(doc, previewPageNum, 1.35, 2200);
+          canvas = rendered.canvas;
+        } finally {
+          await doc.destroy();
+        }
+        if (cancelled) {
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          return;
+        }
+        releaseBaseCanvas();
         basePageCanvasRef.current = canvas;
         paintCompositePreviewRef.current();
       } catch (err) {
@@ -192,7 +218,7 @@ export default function PdfWatermarkTool({
     setError(null);
 
     try {
-      const pdfDoc = await PDFDocument.load(rawBytes, { ignoreEncryption: true });
+      const { pdfDoc } = await loadEditablePdfDocument(rawBytes);
       const pages = pdfDoc.getPages();
       const total = pages.length;
 
@@ -205,7 +231,7 @@ export default function PdfWatermarkTool({
         spacing,
       };
 
-      // Cache PNG overlays per unique page size (most PDFs share identical page dimensions!)
+      // Cache PNG overlays per unique visual page size (most PDFs share identical page dimensions!)
       const overlayCache = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
 
       for (let i = 0; i < total; i++) {
@@ -216,7 +242,7 @@ export default function PdfWatermarkTool({
           })
         );
         const page = pages[i];
-        const { width, height } = page.getSize();
+        const { width, height } = getVisualPageSize(page);
         const dimKey = `${Math.round(width)}x${Math.round(height)}`;
 
         let embeddedWatermark = overlayCache.get(dimKey);
@@ -226,7 +252,7 @@ export default function PdfWatermarkTool({
           overlayCache.set(dimKey, embeddedWatermark);
         }
 
-        page.drawImage(embeddedWatermark, {
+        drawImageInVisualCoords(page, embeddedWatermark, {
           x: 0,
           y: 0,
           width,
@@ -256,31 +282,44 @@ export default function PdfWatermarkTool({
 
     try {
       const doc = await openPdfForRender(rawBytes);
-      const total = doc.numPages;
       const results: ExportedPageImage[] = [];
+      try {
+        const total = doc.numPages;
 
-      for (let p = 1; p <= total; p++) {
-        setProgressLabel(
-          replaceTemplate(t.tools.pdfWatermark.renderingPage, {
-            current: p,
-            total,
-          })
-        );
-        const { canvas, width, height } = await renderPdfPageToCanvas(doc, p, exportScale);
-        const blob = await new Promise<Blob>((resolve, reject) => {
-          canvas.toBlob(
-            (b) => (b ? resolve(b) : reject(new Error('Image export failed'))),
-            exportFormat,
-            exportFormat === 'image/jpeg' ? jpgQuality / 100 : undefined
+        for (let p = 1; p <= total; p++) {
+          setProgressLabel(
+            replaceTemplate(t.tools.pdfWatermark.renderingPage, {
+              current: p,
+              total,
+            })
           );
-        });
-        const url = URL.createObjectURL(blob);
-        exportedUrlsRef.current.push(url);
-        results.push({ pageNum: p, url, blob, width, height });
-        setProgress(Math.round((p / total) * 100));
+          const { canvas, width, height } = await renderPdfPageToCanvas(
+            doc,
+            p,
+            exportScale,
+            3200
+          );
+          let blob: Blob;
+          try {
+            blob = await new Promise<Blob>((resolve, reject) => {
+              canvas.toBlob(
+                (b) => (b ? resolve(b) : reject(new Error('Image export failed'))),
+                exportFormat,
+                exportFormat === 'image/jpeg' ? jpgQuality / 100 : undefined
+              );
+            });
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          const url = URL.createObjectURL(blob);
+          exportedUrlsRef.current.push(url);
+          results.push({ pageNum: p, url, blob, width, height });
+          setProgress(Math.round((p / total) * 100));
+        }
+      } finally {
+        await doc.destroy();
       }
-
-      await doc.destroy();
       setExportedImages(results);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -307,7 +346,7 @@ export default function PdfWatermarkTool({
 
   const handleReset = () => {
     clearExported();
-    basePageCanvasRef.current = null;
+    releaseBaseCanvas();
     setFile(null);
     setRawBytes(null);
     setPageCount(0);

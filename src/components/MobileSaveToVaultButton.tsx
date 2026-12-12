@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, FolderDown, FolderOpen, Loader2 } from 'lucide-react';
+import { AlertCircle, Check, FolderDown, FolderOpen, Loader2 } from 'lucide-react';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useIsMobilePlatform } from '../lib/mobilePlatform';
 import {
@@ -43,10 +43,12 @@ export function MobileSaveToVaultButton({
   const { locale } = useLanguage();
   const [saving, setSaving] = useState(false);
   const [savedCount, setSavedCount] = useState<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Reset saved state when the underlying blob, filename, or resetKey changes
   useEffect(() => {
     setSavedCount(null);
+    setSaveError(null);
   }, [blob, filename, resetKey]);
 
   if (!isMobile) return null;
@@ -56,6 +58,7 @@ export function MobileSaveToVaultButton({
   const handleSave = async () => {
     if (isDisabled) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const tool = getToolById(sourceToolId);
       const zhName = tool?.name.zh || sourceToolId;
@@ -80,6 +83,20 @@ export function MobileSaveToVaultButton({
         }))
       );
       setSavedCount(valid.length);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuota =
+        (err instanceof DOMException && err.name === 'QuotaExceededError') ||
+        /quota/i.test(msg);
+      setSaveError(
+        isQuota
+          ? locale === 'zh'
+            ? '本地存储空间不足，请先清理文件库'
+            : 'Local storage full — clear vault first'
+          : locale === 'zh'
+            ? '保存失败，请重试'
+            : 'Save failed — please retry'
+      );
     } finally {
       setSaving(false);
     }
@@ -90,7 +107,7 @@ export function MobileSaveToVaultButton({
       <div className={`inline-flex items-center gap-1.5 ${className}`}>
         <button
           type="button"
-          onClick={() => void handleSave()}
+          onClick={() => requestOpenMobileVault()}
           className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/12 font-semibold text-emerald-700 transition-colors dark:text-emerald-300 ${
             compact ? 'px-2.5 py-1.5 text-[11px]' : 'flex-1 px-3 py-2 text-xs'
           }`}
@@ -121,20 +138,28 @@ export function MobileSaveToVaultButton({
   }
 
   return (
-    <button
-      type="button"
-      disabled={isDisabled}
-      onClick={() => void handleSave()}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.09] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/15 disabled:opacity-45 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-200 ${
-        compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
-      } ${className}`}
-    >
-      {saving ? (
-        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-      ) : (
-        <FolderDown className="h-3.5 w-3.5 shrink-0" />
+    <div className={`inline-flex flex-col gap-1 ${className}`}>
+      <button
+        type="button"
+        disabled={isDisabled}
+        onClick={() => void handleSave()}
+        className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.09] font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/15 disabled:opacity-45 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-200 ${
+          compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
+        }`}
+      >
+        {saving ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+        ) : (
+          <FolderDown className="h-3.5 w-3.5 shrink-0" />
+        )}
+        <span>{locale === 'zh' ? labelZh : labelEn}</span>
+      </button>
+      {saveError && (
+        <p className="flex items-center justify-center gap-1 text-[10px] font-medium text-rose-600 dark:text-rose-400">
+          <AlertCircle className="h-3 w-3 shrink-0" />
+          <span>{saveError}</span>
+        </p>
       )}
-      <span>{locale === 'zh' ? labelZh : labelEn}</span>
-    </button>
+    </div>
   );
 }

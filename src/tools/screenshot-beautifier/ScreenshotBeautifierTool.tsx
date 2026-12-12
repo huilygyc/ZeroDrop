@@ -297,12 +297,37 @@ export default function ScreenshotBeautifierTool({
   const exportHighResBlob = async (): Promise<Blob | null> => {
     if (!imageEl) return null;
     const exportCanvas = document.createElement('canvas');
-    // Keep crisp native resolution (or upscale small screenshots 2x cleanly)
-    const scale = imageEl.naturalWidth < 900 ? 2 : 1;
-    renderToCanvas(exportCanvas, scale);
-    return new Promise((resolve) => {
-      exportCanvas.toBlob((blob) => resolve(blob), 'image/png');
-    });
+    try {
+      const imgW = imageEl.naturalWidth;
+      const imgH = imageEl.naturalHeight;
+      // Keep crisp native resolution (or upscale small screenshots 2x), while capping
+      // total dimensions safely under 8192px & 33MP so tall mobile screenshots never OOM
+      let scale = imgW < 900 && imgH < 3000 ? 2 : 1;
+
+      const baseUnit = Math.max(800, Math.min(2200, imgW));
+      const baseFactor = baseUnit / 1200;
+      const estPad = Math.round(padding * baseFactor * 1.35);
+      const estTitleH = frameStyle === 'none' ? 0 : Math.round(40 * baseFactor);
+      let estW = imgW + estPad * 2;
+      let estH = imgH + estTitleH + estPad * 2;
+      if (aspect !== 'auto') {
+        const [aw, ah] = aspect.split(':').map(Number);
+        const targetRatio = aw / ah;
+        if (estW / estH > targetRatio) estH = Math.round(estW / targetRatio);
+        else estW = Math.round(estH * targetRatio);
+      }
+      const maxSideScale = 8192 / Math.max(1, estW, estH);
+      const maxAreaScale = Math.sqrt(33_000_000 / Math.max(1, estW * estH));
+      scale = Math.min(scale, maxSideScale, maxAreaScale);
+
+      renderToCanvas(exportCanvas, scale);
+      return await new Promise<Blob | null>((resolve) => {
+        exportCanvas.toBlob((blob) => resolve(blob), 'image/png');
+      });
+    } finally {
+      exportCanvas.width = 0;
+      exportCanvas.height = 0;
+    }
   };
 
   const handleDownload = async () => {

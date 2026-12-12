@@ -39,8 +39,19 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex('createdAt', 'createdAt', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error || new Error('Failed to open mobile file vault'));
+    req.onblocked = () => reject(new Error('Local file vault is busy in another tab'));
   });
 }
 
@@ -132,8 +143,19 @@ async function createImageThumbnail(blob: Blob, maxSide = 280): Promise<string |
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('thumb decode failed'));
+      const timer = window.setTimeout(() => {
+        el.onload = null;
+        el.onerror = null;
+        reject(new Error('thumb decode timeout'));
+      }, 3000);
+      el.onload = () => {
+        window.clearTimeout(timer);
+        resolve(el);
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error('thumb decode failed'));
+      };
       el.src = url;
     });
     const natW = img.naturalWidth || img.width;
@@ -145,17 +167,22 @@ async function createImageThumbnail(blob: Blob, maxSide = 280): Promise<string |
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return undefined;
-    // Preserve PNG alpha checkboard look only on light fallback for JPEG thumbs
-    if (blob.type === 'image/png' || blob.type === 'image/webp') {
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+      // Preserve PNG alpha checkboard look only on light fallback for JPEG thumbs
+      if (blob.type === 'image/png' || blob.type === 'image/webp') {
+        ctx.drawImage(img, 0, 0, w, h);
+        return canvas.toDataURL('image/png');
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      return canvas.toDataURL('image/png');
+      return canvas.toDataURL('image/jpeg', 0.78);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', 0.78);
   } catch {
     return undefined;
   } finally {
@@ -202,16 +229,20 @@ export async function saveFilesToMobileVault(
   }
 
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    for (const item of items) {
-      store.put(item);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to write mobile vault items'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const item of items) {
+        store.put(item);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to write mobile vault items'));
+      tx.onabort = () => reject(tx.error || new Error('Storage transaction aborted (quota exceeded?)'));
+    });
+  } finally {
+    db.close();
+  }
 
   notifyVaultChanged();
   return items;
@@ -220,14 +251,18 @@ export async function saveFilesToMobileVault(
 export async function listMobileVaultFiles(): Promise<MobileVaultItem[]> {
   try {
     const db = await openDb();
-    const list = await new Promise<MobileVaultItem[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).getAll();
-      req.onsuccess = () => resolve((req.result as MobileVaultItem[]) || []);
-      req.onerror = () => reject(req.error || new Error('Failed to list mobile vault'));
-    });
-    db.close();
-    return list.sort((a, b) => b.createdAt - a.createdAt);
+    try {
+      const list = await new Promise<MobileVaultItem[]>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).getAll();
+        req.onsuccess = () => resolve((req.result as MobileVaultItem[]) || []);
+        req.onerror = () => reject(req.error || new Error('Failed to list mobile vault'));
+        tx.onabort = () => reject(tx.error || new Error('Failed to list mobile vault'));
+      });
+      return list.sort((a, b) => b.createdAt - a.createdAt);
+    } finally {
+      db.close();
+    }
   } catch {
     return [];
   }
@@ -236,32 +271,36 @@ export async function listMobileVaultFiles(): Promise<MobileVaultItem[]> {
 export async function getMobileVaultSummary(): Promise<MobileVaultSummary> {
   try {
     const db = await openDb();
-    const summary = await new Promise<MobileVaultSummary>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const index = store.index('createdAt');
-      let count = 0;
-      let totalBytes = 0;
-      const recentThumbs: string[] = [];
-      const req = index.openCursor(null, 'prev');
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) {
-          resolve({ count, totalBytes, recentThumbs });
-          return;
-        }
-        const item = cursor.value as MobileVaultItem;
-        count++;
-        totalBytes += item.size || 0;
-        if (item.thumbDataUrl && recentThumbs.length < 3) {
-          recentThumbs.push(item.thumbDataUrl);
-        }
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error || new Error('Failed to summarize mobile vault'));
-    });
-    db.close();
-    return summary;
+    try {
+      const summary = await new Promise<MobileVaultSummary>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const index = store.index('createdAt');
+        let count = 0;
+        let totalBytes = 0;
+        const recentThumbs: string[] = [];
+        const req = index.openCursor(null, 'prev');
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve({ count, totalBytes, recentThumbs });
+            return;
+          }
+          const item = cursor.value as MobileVaultItem;
+          count++;
+          totalBytes += item.size || 0;
+          if (item.thumbDataUrl && recentThumbs.length < 3) {
+            recentThumbs.push(item.thumbDataUrl);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error('Failed to summarize mobile vault'));
+        tx.onabort = () => reject(tx.error || new Error('Failed to summarize mobile vault'));
+      });
+      return summary;
+    } finally {
+      db.close();
+    }
   } catch {
     return { count: 0, totalBytes: 0, recentThumbs: [] };
   }
@@ -270,48 +309,60 @@ export async function getMobileVaultSummary(): Promise<MobileVaultSummary> {
 export async function renameMobileVaultFile(id: string, nextName: string): Promise<void> {
   const clean = sanitizeFilename(nextName);
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const getReq = store.get(id);
-    getReq.onsuccess = () => {
-      const existing = getReq.result as MobileVaultItem | undefined;
-      if (existing) {
-        existing.name = clean;
-        store.put(existing);
-      }
-    };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to rename vault item'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const existing = getReq.result as MobileVaultItem | undefined;
+        if (existing) {
+          existing.name = clean;
+          store.put(existing);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to rename vault item'));
+      tx.onabort = () => reject(tx.error || new Error('Failed to rename vault item'));
+    });
+  } finally {
+    db.close();
+  }
   notifyVaultChanged();
 }
 
 export async function deleteMobileVaultFiles(ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    for (const id of ids) {
-      store.delete(id);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to delete vault items'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const id of ids) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to delete vault items'));
+      tx.onabort = () => reject(tx.error || new Error('Failed to delete vault items'));
+    });
+  } finally {
+    db.close();
+  }
   notifyVaultChanged();
 }
 
 export async function clearMobileVault(): Promise<void> {
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Failed to clear mobile vault'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to clear mobile vault'));
+      tx.onabort = () => reject(tx.error || new Error('Failed to clear mobile vault'));
+    });
+  } finally {
+    db.close();
+  }
   notifyVaultChanged();
 }

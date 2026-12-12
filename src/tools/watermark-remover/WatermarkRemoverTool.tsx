@@ -60,6 +60,7 @@ interface LastAppliedRequest {
 }
 
 const MAX_WORKING_SIDE = 2800;
+const MAX_MOBILE_WORKING_SIDE = 1600;
 const MAX_HISTORY = 20;
 
 async function decodeFileToCanvas(
@@ -209,6 +210,7 @@ export default function WatermarkRemoverTool({
   const restoreBoundsRef = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
 
   const paintRafRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
   const holdingCompareRef = useRef(false);
   holdingCompareRef.current = holdingCompare;
 
@@ -296,6 +298,7 @@ export default function WatermarkRemoverTool({
   }, []);
 
   useUnmountCleanup(() => {
+    loadSeqRef.current += 1;
     if (paintRafRef.current !== null) cancelAnimationFrame(paintRafRef.current);
     disposeBuffers();
     disposeWatermarkWorker();
@@ -307,10 +310,20 @@ export default function WatermarkRemoverTool({
         (item) => item.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|avif)$/i.test(item.name)
       );
       if (!f) return;
+      const seq = ++loadSeqRef.current;
       setError(null);
       setStatusNotice(null);
       try {
-        const { canvas: decoded } = await decodeFileToCanvas(f);
+        const maxWorkSide =
+          isMobile || (typeof window !== 'undefined' && window.innerWidth < 768)
+            ? MAX_MOBILE_WORKING_SIDE
+            : MAX_WORKING_SIDE;
+        const { canvas: decoded } = await decodeFileToCanvas(f, maxWorkSide);
+        if (seq !== loadSeqRef.current) {
+          decoded.width = 0;
+          decoded.height = 0;
+          return;
+        }
         disposeBuffers();
 
         const orig = document.createElement('canvas');
@@ -340,6 +353,7 @@ export default function WatermarkRemoverTool({
         setEditRev((r) => r + 1);
         requestAnimationFrame(() => paintDisplay());
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setError(
           err instanceof Error
             ? err.message
@@ -349,7 +363,7 @@ export default function WatermarkRemoverTool({
         );
       }
     },
-    [disposeBuffers, locale, paintDisplay]
+    [disposeBuffers, isMobile, locale, paintDisplay]
   );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
@@ -530,11 +544,10 @@ export default function WatermarkRemoverTool({
         paintDisplay();
       }
     } catch (err) {
-      if (err instanceof Error && err.message === 'CANCELLED') {
-        // Restore previous after snapshot on cancel
-        wCtx.putImageData(topHist.after, topHist.roi.x, topHist.roi.y);
-        paintDisplay();
-      } else {
+      // Always restore previous committed snapshot if retry fails or is cancelled
+      wCtx.putImageData(topHist.after, topHist.roi.x, topHist.roi.y);
+      paintDisplay();
+      if (!(err instanceof Error && err.message === 'CANCELLED')) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -693,11 +706,23 @@ export default function WatermarkRemoverTool({
         else handleUndo();
       } else if (e.code === 'Space' && zoom > 1 && !splitCompare) {
         e.preventDefault();
+        if (drawingRef.current || rectStartRef.current) {
+          drawingRef.current = false;
+          rectStartRef.current = null;
+          rectCurrentRef.current = null;
+          lastPtRef.current = null;
+          schedulePaint();
+        }
         setSpacePanning(true);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
+        if (rectStartRef.current) {
+          rectStartRef.current = null;
+          rectCurrentRef.current = null;
+          schedulePaint();
+        }
         setSpacePanning(false);
       }
     };
@@ -707,7 +732,7 @@ export default function WatermarkRemoverTool({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [file, handleRedo, handleUndo, splitCompare, zoom]);
+  }, [file, handleRedo, handleUndo, schedulePaint, splitCompare, zoom]);
 
   const toggleSplitCompare = () => {
     if (splitCompare) {

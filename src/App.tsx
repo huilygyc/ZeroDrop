@@ -74,8 +74,10 @@ export default function App() {
 
   // Sync browser / Android back navigation
   useEffect(() => {
-    const onPopState = () => {
-      setActiveToolId(readToolIdFromPath());
+    const onPopState = (e: PopStateEvent) => {
+      const nextToolId = readToolIdFromPath();
+      setActiveToolId(nextToolId);
+      setMobileVaultOpen(!nextToolId && Boolean((e.state as { mobileVault?: boolean } | null)?.mobileVault));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -110,16 +112,42 @@ export default function App() {
     if (!bridge) return;
 
     const unsubOpen = bridge.onOpenFiles?.((payloads) => {
-      const files = payloads.map(
-        (p) => new File([p.data as BlobPart], p.name, { type: p.mime })
-      );
-      if (files.length > 0) {
-        setActiveToolId(null);
-        if (window.location.pathname !== '/') {
-          window.history.pushState({}, '', '/');
+      void (async () => {
+        const files: File[] = [];
+        for (const p of payloads) {
+          try {
+            let f: File | null = null;
+            if (p.data) {
+              f = new File([p.data as BlobPart], p.name, { type: p.mime });
+            } else if (p.url) {
+              const resp = await fetch(p.url);
+              if (resp.ok) {
+                const blob = await resp.blob();
+                f = new File([blob], p.name, { type: p.mime || blob.type });
+              }
+            }
+            if (f) {
+              if (p.sourcePath) {
+                Object.defineProperty(f, '__zerodropNativePath', {
+                  value: p.sourcePath,
+                  enumerable: false,
+                  configurable: true,
+                });
+              }
+              files.push(f);
+            }
+          } catch {
+            // Skip unreadable entry
+          }
         }
-        setDesktopDroppedFiles(files);
-      }
+        if (files.length > 0) {
+          setActiveToolId(null);
+          if (window.location.pathname !== '/') {
+            window.history.pushState({}, '', '/');
+          }
+          setDesktopDroppedFiles(files);
+        }
+      })();
     });
 
     let toastTimer: number | undefined;
@@ -153,8 +181,9 @@ export default function App() {
       setActiveToolId(null);
       setHandedOffFiles([]);
       setMobileVaultOpen(true);
-      if (window.location.pathname !== '/') {
-        window.history.pushState({}, '', '/');
+      const curState = window.history.state as { mobileVault?: boolean } | null;
+      if (window.location.pathname !== '/' || !curState?.mobileVault) {
+        window.history.pushState({ mobileVault: true }, '', '/');
       }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     });
@@ -191,7 +220,8 @@ export default function App() {
     setMobileVaultOpen(false);
     setActiveToolId(null);
     setHandedOffFiles([]);
-    if (window.location.pathname !== '/') {
+    const curState = window.history.state as { mobileVault?: boolean } | null;
+    if (window.location.pathname !== '/' || curState?.mobileVault) {
       window.history.pushState({}, '', '/');
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -201,8 +231,9 @@ export default function App() {
     setActiveToolId(null);
     setHandedOffFiles([]);
     setMobileVaultOpen(true);
-    if (window.location.pathname !== '/') {
-      window.history.pushState({}, '', '/');
+    const curState = window.history.state as { mobileVault?: boolean } | null;
+    if (window.location.pathname !== '/' || !curState?.mobileVault) {
+      window.history.pushState({ mobileVault: true }, '', '/');
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
@@ -280,7 +311,7 @@ export default function App() {
       <main className="flex-1">
         {isMobile && mobileVaultOpen && !activeTool ? (
           <MobileFileVault
-            onBack={() => setMobileVaultOpen(false)}
+            onBack={goHome}
             onHandoffToTool={(tool, files) => {
               setMobileVaultOpen(false);
               navigateToTool(tool, files);

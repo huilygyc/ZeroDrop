@@ -62,6 +62,41 @@ const GRADIENT_PRESETS = [
   { id: 'pearl', label: 'Pearl', stops: ['#F8FAFC', '#CBD5E1'] },
 ] as const;
 
+async function decodeCutoutBlob(
+  blob: Blob
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        close: () => bitmap.close(),
+      };
+    } catch {
+      // Fallback for older Android 7-9 WebViews
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode cutout image'));
+      el.src = url;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => {},
+    };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function compositeCutout(
   cutoutBlob: Blob,
   bgMode: BgMode,
@@ -69,37 +104,41 @@ async function compositeCutout(
   gradientId: string
 ): Promise<Blob> {
   if (bgMode === 'transparent') return cutoutBlob;
-  const bitmap = await createImageBitmap(cutoutBlob);
+  const { source, width, height, close } = await decodeCutoutBlob(cutoutBlob);
   const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    bitmap.close();
-    return cutoutBlob;
+  canvas.width = width;
+  canvas.height = height;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return cutoutBlob;
+    }
+
+    if (bgMode === 'solid') {
+      ctx.fillStyle = solidColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    } else {
+      const preset = GRADIENT_PRESETS.find((g) => g.id === gradientId) ?? GRADIENT_PRESETS[0];
+      const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+      grad.addColorStop(0, preset.stops[0]);
+      grad.addColorStop(1, preset.stops[1]);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    ctx.drawImage(source, 0, 0);
+
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Composition failed'))),
+        'image/png'
+      );
+    });
+  } finally {
+    close();
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  if (bgMode === 'solid') {
-    ctx.fillStyle = solidColor;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  } else {
-    const preset = GRADIENT_PRESETS.find((g) => g.id === gradientId) ?? GRADIENT_PRESETS[0];
-    const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
-    grad.addColorStop(0, preset.stops[0]);
-    grad.addColorStop(1, preset.stops[1]);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
-
-  ctx.drawImage(bitmap, 0, 0);
-  bitmap.close();
-
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('Composition failed'))),
-      'image/png'
-    );
-  });
 }
 
 export default function AiBgRemoverTool({
@@ -260,6 +299,11 @@ export default function AiBgRemoverTool({
   useEffect(() => {
     const blob = selectedItem?.cutoutBlob;
     if (!blob) {
+      if (composedUrlRef.current) {
+        const stale = composedUrlRef.current;
+        composedUrlRef.current = null;
+        setTimeout(() => URL.revokeObjectURL(stale), 200);
+      }
       setComposedBlob(null);
       setComposedUrl(null);
       return;
@@ -267,7 +311,12 @@ export default function AiBgRemoverTool({
     let cancelled = false;
 
     const run = async () => {
-      const nextBlob = await compositeCutout(blob, bgMode, solidColor, gradientId);
+      let nextBlob: Blob;
+      try {
+        nextBlob = await compositeCutout(blob, bgMode, solidColor, gradientId);
+      } catch {
+        nextBlob = blob;
+      }
       if (cancelled) return;
       const nextUrl = URL.createObjectURL(nextBlob);
       const old = composedUrlRef.current;
@@ -306,6 +355,7 @@ export default function AiBgRemoverTool({
   };
 
   const rerunAllWithModel = (nextModel: 'isnet_quint8' | 'isnet_fp16') => {
+    if (nextModel === modelVariant) return;
     setModelVariant(nextModel);
     if (itemsRef.current.length === 0) return;
     setItems((prev) => {
@@ -320,11 +370,10 @@ export default function AiBgRemoverTool({
 
   const removeItem = (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
-    setItems((prev) => {
-      const next = prev.filter((i) => i.id !== id);
-      if (selectedId === id) setSelectedId(next[0]?.id ?? null);
-      return next;
-    });
+    const next = itemsRef.current.filter((i) => i.id !== id);
+    itemsRef.current = next;
+    setItems(next);
+    if (selectedId === id) setSelectedId(next[0]?.id ?? null);
     if (target) setTimeout(() => URL.revokeObjectURL(target.sourceUrl), 200);
   };
 
@@ -334,6 +383,7 @@ export default function AiBgRemoverTool({
       URL.revokeObjectURL(composedUrlRef.current);
       composedUrlRef.current = null;
     }
+    itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
     setComposedUrl(null);
@@ -834,7 +884,7 @@ export default function AiBgRemoverTool({
               </button>
               <button
                 type="button"
-                disabled={!composedBlob}
+                disabled={items.length > 1 ? !composedBlob : false}
                 onClick={items.length > 1 ? handleDownloadSelected : handleReset}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/[0.08] bg-well-light px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >

@@ -93,6 +93,11 @@ export function useToolOrder(registry: ToolDefinition[]) {
       const swapWithId = visibleIds[targetIdx];
 
       updatePrefs((prev) => {
+        // Keep moves strictly inside the same partition (pinned vs unpinned) so cards never teleport
+        const srcPinned = prev.pinned.includes(toolId);
+        const dstPinned = prev.pinned.includes(swapWithId);
+        if (srcPinned !== dstPinned) return prev;
+
         const base = prev.order.length > 0 ? [...prev.order] : [...defaultIds];
         // Ensure all defaultIds exist
         for (const id of defaultIds) {
@@ -112,6 +117,11 @@ export function useToolOrder(registry: ToolDefinition[]) {
     (sourceId: string, targetId: string) => {
       if (!sourceId || !targetId || sourceId === targetId) return;
       updatePrefs((prev) => {
+        // Keep drag-reorder strictly inside the same partition (pinned vs unpinned)
+        const srcPinned = prev.pinned.includes(sourceId);
+        const dstPinned = prev.pinned.includes(targetId);
+        if (srcPinned !== dstPinned) return prev;
+
         const base = prev.order.length > 0 ? [...prev.order] : [...defaultIds];
         for (const id of defaultIds) {
           if (!base.includes(id)) base.push(id);

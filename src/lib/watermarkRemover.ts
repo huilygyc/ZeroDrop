@@ -57,6 +57,11 @@ function getWorker(): Worker | null {
     };
     w.onerror = () => {
       workerFailed = true;
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
       workerInstance = null;
       for (const [, p] of pendingJobs) {
         p.reject(new Error('WORKER_UNAVAILABLE'));
@@ -223,10 +228,10 @@ export async function removeWatermarkAsync(
         elapsedMs: performance.now() - t0,
       };
     } catch (err) {
-      if (err instanceof Error && err.message === 'CANCELLED') {
+      if (!(err instanceof Error && err.message === 'WORKER_UNAVAILABLE')) {
         throw err;
       }
-      // Graceful fallback to synchronous main-thread execution if Worker failed
+      // Graceful fallback to synchronous main-thread execution ONLY when Worker cannot start
     }
   }
 
@@ -303,7 +308,7 @@ export async function removeFullImageTiledWatermarkAsync(
         elapsedMs: performance.now() - t0,
       };
     } catch (err) {
-      if (err instanceof Error && err.message === 'CANCELLED') {
+      if (!(err instanceof Error && err.message === 'WORKER_UNAVAILABLE')) {
         throw err;
       }
     }
