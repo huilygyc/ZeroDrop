@@ -48,6 +48,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       // Ignore bridge errors on web/desktop
     }
     try {
+      window.zeroDropDesktop?.setTheme?.(theme);
+    } catch {
+      // Ignore bridge errors on web/mobile
+    }
+    try {
       localStorage.setItem(STORAGE_KEY, theme);
     } catch {
       // Ignore storage quota errors

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } = require('electron');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const http = require('node:http');
 const fs = require('node:fs');
@@ -197,6 +197,7 @@ const MIME_TYPES = {
 let staticServer = null;
 let mainWindow = null;
 let rendererReady = false;
+let pendingRevealWindow = null;
 const pendingOpenFilePaths = [];
 const activeFFmpegJobs = new Map();
 const canceledFFmpegTasks = new Set();
@@ -241,6 +242,32 @@ function sanitizeOutputFilename(name) {
   return String(name || 'zerodrop-output.mp4').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'zerodrop-output.mp4';
 }
 
+function sanitizeSubfolderName(name) {
+  return (
+    String(name || '')
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+      .replace(/^\.+|\.+$/g, '')
+      .trim() || 'ZeroDrop-Batch'
+  );
+}
+
+function getDefaultSaveDir() {
+  return path.join(app.getPath('downloads'), 'ZeroDrop');
+}
+
+function getEffectiveSaveDir() {
+  const custom = typeof desktopSettings.saveDir === 'string' ? desktopSettings.saveDir.trim() : '';
+  return custom || getDefaultSaveDir();
+}
+
+function getSettingsSnapshot() {
+  return {
+    ...desktopSettings,
+    defaultSaveDir: getDefaultSaveDir(),
+    effectiveSaveDir: getEffectiveSaveDir(),
+  };
+}
+
 function getSettingsPath() {
   return path.join(app.getPath('userData'), 'zerodrop-settings.json');
 }
@@ -249,9 +276,13 @@ function readDesktopSettings() {
   try {
     const raw = fs.readFileSync(getSettingsPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    return { quickSave: Boolean(parsed.quickSave) };
+    const theme = parsed.theme === 'dark' || parsed.theme === 'light' ? parsed.theme : null;
+    const saveDir = typeof parsed.saveDir === 'string' ? parsed.saveDir.trim() : '';
+    const autoBatchSubfolder =
+      typeof parsed.autoBatchSubfolder === 'boolean' ? parsed.autoBatchSubfolder : true;
+    return { quickSave: Boolean(parsed.quickSave), theme, saveDir, autoBatchSubfolder };
   } catch {
-    return { quickSave: false };
+    return { quickSave: false, theme: null, saveDir: '', autoBatchSubfolder: true };
   }
 }
 
@@ -263,7 +294,13 @@ function writeDesktopSettings(next) {
   }
 }
 
-let desktopSettings = { quickSave: false };
+let desktopSettings = { quickSave: false, theme: null, saveDir: '', autoBatchSubfolder: true };
+
+function resolveWindowBackgroundColor() {
+  if (desktopSettings.theme === 'dark') return '#0B0C0F';
+  if (desktopSettings.theme === 'light') return '#FAFAFB';
+  return nativeTheme.shouldUseDarkColors ? '#0B0C0F' : '#FAFAFB';
+}
 
 function getDistDir() {
   return path.join(__dirname, '..', 'dist');
@@ -576,6 +613,16 @@ function getUniqueDownloadPath(dir, filename) {
   return candidate;
 }
 
+function getUniqueDirPath(parentDir, folderName) {
+  const safe = sanitizeSubfolderName(folderName);
+  let candidate = path.join(parentDir, safe);
+  let counter = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(parentDir, `${safe}_${counter++}`);
+  }
+  return candidate;
+}
+
 function startLocalServer() {
   return new Promise((resolve, reject) => {
     const distDir = path.resolve(getDistDir());
@@ -819,12 +866,53 @@ function startLocalServer() {
 }
 
 function registerIpcHandlers() {
-  ipcMain.handle('zerodrop:settings:get', () => desktopSettings);
+  ipcMain.handle('zerodrop:settings:get', () => getSettingsSnapshot());
 
   ipcMain.handle('zerodrop:settings:set-quicksave', (_event, enabled) => {
     desktopSettings = { ...desktopSettings, quickSave: Boolean(enabled) };
     writeDesktopSettings(desktopSettings);
-    return desktopSettings;
+    return getSettingsSnapshot();
+  });
+
+  ipcMain.handle('zerodrop:settings:update', (_event, patch) => {
+    if (patch && typeof patch === 'object') {
+      const next = { ...desktopSettings };
+      if (typeof patch.quickSave === 'boolean') next.quickSave = patch.quickSave;
+      if (typeof patch.autoBatchSubfolder === 'boolean') {
+        next.autoBatchSubfolder = patch.autoBatchSubfolder;
+      }
+      if (typeof patch.saveDir === 'string') {
+        next.saveDir = patch.saveDir.trim();
+      }
+      desktopSettings = next;
+      writeDesktopSettings(desktopSettings);
+    }
+    return getSettingsSnapshot();
+  });
+
+  ipcMain.handle('zerodrop:settings:pick-save-dir', async () => {
+    const startDir = getEffectiveSaveDir();
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      defaultPath: fs.existsSync(startDir) ? startDir : app.getPath('downloads'),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths || !res.filePaths[0]) {
+      return { canceled: true, settings: getSettingsSnapshot() };
+    }
+    desktopSettings = { ...desktopSettings, saveDir: res.filePaths[0] };
+    writeDesktopSettings(desktopSettings);
+    return { canceled: false, settings: getSettingsSnapshot() };
+  });
+
+  ipcMain.on('zerodrop:settings:set-theme', (_event, theme) => {
+    if (theme !== 'dark' && theme !== 'light') return;
+    if (desktopSettings.theme !== theme) {
+      desktopSettings = { ...desktopSettings, theme };
+      writeDesktopSettings(desktopSettings);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(theme === 'dark' ? '#0B0C0F' : '#FAFAFB');
+    }
   });
 
   ipcMain.handle('zerodrop:shell:show-item', (_event, filePath) => {
@@ -833,8 +921,85 @@ function registerIpcHandlers() {
     }
   });
 
+  ipcMain.handle('zerodrop:shell:open-dir', async (_event, dirPath) => {
+    const target = typeof dirPath === 'string' && dirPath.trim() ? dirPath.trim() : getEffectiveSaveDir();
+    try {
+      fs.mkdirSync(target, { recursive: true });
+      await shell.openPath(target);
+    } catch {
+      // ignore shell open errors
+    }
+  });
+
+  ipcMain.handle('zerodrop:fs:save-files', async (_event, payload) => {
+    const files = Array.isArray(payload?.files) ? payload.files : [];
+    if (files.length === 0) {
+      throw new Error('No files provided to save');
+    }
+    const baseDir = getEffectiveSaveDir();
+    fs.mkdirSync(baseDir, { recursive: true });
+
+    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const savedPaths = [];
+    for (const item of files) {
+      const safeName = sanitizeOutputFilename(item?.name || `zerodrop-${Date.now()}.bin`);
+      const targetPath = getUniqueDownloadPath(targetDir, safeName);
+      const buf = Buffer.from(item.data);
+      await fs.promises.writeFile(targetPath, buf);
+      savedPaths.push(targetPath);
+    }
+
+    if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0) {
+      mainWindow.webContents.send('zerodrop:download-complete', {
+        filename:
+          savedPaths.length > 1
+            ? `${path.basename(targetDir)} (${savedPaths.length})`
+            : path.basename(savedPaths[0]),
+        savedPath: savedPaths[0],
+        savedDir: targetDir,
+        count: savedPaths.length,
+      });
+    }
+
+    return { savedDir: targetDir, savedPaths, count: savedPaths.length };
+  });
+
+  ipcMain.handle('zerodrop:fs:save-native-ffmpeg', async (_event, payload) => {
+    const token = payload?.token;
+    const entry = typeof token === 'string' ? nativeFFmpegOutputs.get(token) : null;
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      throw new Error('Processed output file expired — please run again.');
+    }
+    const baseDir = getEffectiveSaveDir();
+    fs.mkdirSync(baseDir, { recursive: true });
+
+    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const safeName = sanitizeOutputFilename(payload?.filename || 'zerodrop-video.mp4');
+    const targetPath = getUniqueDownloadPath(targetDir, safeName);
+    await fs.promises.copyFile(entry.filePath, targetPath);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('zerodrop:download-complete', {
+        filename: path.basename(targetPath),
+        savedPath: targetPath,
+        savedDir: targetDir,
+        count: 1,
+      });
+    }
+    return { savedDir: targetDir, savedPaths: [targetPath], count: 1 };
+  });
+
   ipcMain.on('zerodrop:renderer-ready', () => {
     rendererReady = true;
+    if (typeof pendingRevealWindow === 'function') {
+      pendingRevealWindow();
+    }
     if (pendingOpenFilePaths.length > 0) {
       const queued = pendingOpenFilePaths.splice(0, pendingOpenFilePaths.length);
       dispatchOpenFilesToRenderer(queued);
@@ -1132,14 +1297,15 @@ function registerIpcHandlers() {
     }
 
     const safeName = sanitizeOutputFilename(filename);
-    const downloadsDir = app.getPath('downloads');
+    const saveBaseDir = desktopSettings.saveDir ? getEffectiveSaveDir() : app.getPath('downloads');
+    fs.mkdirSync(saveBaseDir, { recursive: true });
     let targetPath;
 
     if (desktopSettings.quickSave) {
-      targetPath = getUniqueDownloadPath(downloadsDir, safeName);
+      targetPath = getUniqueDownloadPath(saveBaseDir, safeName);
     } else {
       const res = await dialog.showSaveDialog(mainWindow || undefined, {
-        defaultPath: path.join(downloadsDir, safeName),
+        defaultPath: path.join(saveBaseDir, safeName),
       });
       if (res.canceled || !res.filePath) {
         return { canceled: true };
@@ -1227,13 +1393,14 @@ async function createWindow() {
     process.platform === 'win32' ? 'icon.ico' : 'icon.png'
   );
 
+  rendererReady = false;
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
     minWidth: 900,
     minHeight: 620,
     title: 'ZeroDrop',
-    backgroundColor: '#0B0C0F',
+    backgroundColor: resolveWindowBackgroundColor(),
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
     show: false,
@@ -1255,13 +1422,29 @@ async function createWindow() {
   });
 
   let shown = false;
+  let readyToShowFired = false;
+  let revealFallbackTimer = null;
   const revealWindow = () => {
     if (shown || !mainWindow || mainWindow.isDestroyed()) return;
     shown = true;
+    pendingRevealWindow = null;
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
     mainWindow.show();
   };
-  mainWindow.once('ready-to-show', revealWindow);
-  setTimeout(revealWindow, 3000);
+  const tryRevealWhenPainted = () => {
+    if (readyToShowFired && rendererReady) {
+      revealWindow();
+    }
+  };
+  pendingRevealWindow = tryRevealWhenPainted;
+  mainWindow.once('ready-to-show', () => {
+    readyToShowFired = true;
+    tryRevealWhenPainted();
+  });
+  revealFallbackTimer = setTimeout(revealWindow, 2500);
 
   let lastKnownUrl = targetUrl;
   let recentCrashTimes = [];
@@ -1328,15 +1511,16 @@ async function createWindow() {
   });
 
   mainWindow.webContents.session.on('will-download', (_event, item) => {
-    const downloadsDir = app.getPath('downloads');
+    const saveBaseDir = desktopSettings.saveDir ? getEffectiveSaveDir() : app.getPath('downloads');
     const filename = item.getFilename();
 
     if (desktopSettings.quickSave) {
-      const targetPath = getUniqueDownloadPath(downloadsDir, filename);
+      fs.mkdirSync(saveBaseDir, { recursive: true });
+      const targetPath = getUniqueDownloadPath(saveBaseDir, filename);
       item.setSavePath(targetPath);
     } else {
       item.setSaveDialogOptions({
-        defaultPath: path.join(downloadsDir, filename),
+        defaultPath: path.join(saveBaseDir, filename),
       });
     }
 
@@ -1355,6 +1539,11 @@ async function createWindow() {
 
   mainWindow.on('closed', () => {
     rendererReady = false;
+    pendingRevealWindow = null;
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
     mainWindow = null;
   });
 }

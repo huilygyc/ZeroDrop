@@ -43,7 +43,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 
 ---
 
-## Built-in Tools (25 Essential Local Utilities)
+## Built-in Tools (27 Essential Local Utilities)
 
 | Category | Tool | Engine | Key Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -53,7 +53,9 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **Image** | **Smart Watermark Remover** | Off-Thread Web Worker PatchMatch + Criminisi Priority + Poisson Seamless Blend + Inverse-Alpha | Auto-detects light/dark/colored translucent watermarks preserving background details, 1-click full-image tiled sweep, local Restore Brush, Retry texture seed, 1–3× zoom pan & split compare |
 | **Image** | **ID Photo & Print Layout** | Local AI Cutout + Canvas + Binary-Search JPG | Standard 1-inch / 2-inch / Passport / Visa presets, red/blue/gradient/white bg, target KB size cap (`≤50/100/200KB`), 4×6" 300 DPI printable sheet with cut lines |
 | **Image** | **Image Studio & Long Stitch** | HTML5 Canvas 2D + JSZip | 4-in-1 studio: batch format convert & resize (ZIP), social aspect crop & rotate/flip, long image stitch & 9-grid slice (ZIP), anti-theft ID card diagonal watermark |
-| **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG with independent 0-tag re-verification |
+| **Image** | **Batch Image Workflow** | Composable 17-Tool Pipeline (Canvas 2D + Local ONNX AI Cutout + `applyScanFilter` + Tiled WM Sweep + `upng-js` + Lossless Scrubber + `JSZip`) | Freely combine & drag-reorder 17 local photo tools (Resize, Crop, Rotate, Flip, AI Cutout, Fill BG, Screenshot Mockup, Tone/Filter, Document Scan Enhance, Border, Watermark, Auto Watermark Removal, Privacy Blur, EXIF/AI Strip, Compress, Convert, Batch Rename) + saved custom flows; click-only save into one dedicated local subfolder or ZIP |
+| **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG/WebP with independent 0-tag re-verification |
+| **Image** | **AI Image Metadata Cleaner** | Pure-TS PNG/JPEG/WebP Binary Parser & Stripper + `exifr` | Inspect ComfyUI workflows, SD/Forge/Midjourney/NovelAI prompts, C2PA Content Credentials (`caBX`/`APP11`/`C2PA`) & AIGC declarations, back up prompts/workflow JSON, and strip 100% bit-exact losslessly with ICC preservation & binary re-verification |
 | **Image** | **Screenshot Beautifier** | HTML5 Canvas 2D | Studio gradients, rounded corners, realistic shadows, macOS window chrome, custom title, 1-click Copy PNG |
 | **Image** | **Privacy Blur & Mosaic** | Pure-JS 3-Pass Box Blur + Canvas | Box-select & freehand brush mosaic, GPU-safe Gaussian blur, solid redaction, Undo/Redo, lossless HD PNG export |
 | **Video & Audio** | **Video Compressor** | Native Multi-Core FFmpeg (Desktop) / `FFmpeg.wasm` (Web) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, 5–10× desktop multi-core acceleration |

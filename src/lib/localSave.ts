@@ -1,0 +1,672 @@
+import { Capacitor } from '@capacitor/core';
+import JSZip from 'jszip';
+import { downloadBlob, sanitizeFilename } from './format';
+import { saveFilesToMobileVault } from './mobileFileVault';
+import { isMobilePlatform } from './mobilePlatform';
+
+const SETTINGS_STORAGE_KEY = 'zerodrop-local-save-settings-v1';
+const SETTINGS_CHANGED_EVENT = 'zerodrop-local-save-settings-changed';
+const WEB_DIR_DB_NAME = 'ZeroDropLocalSaveHandlesV1';
+const WEB_DIR_STORE = 'handles';
+const WEB_DIR_KEY = 'save-dir';
+
+export interface LocalSaveSettings {
+  /** Automatically create a dedicated subfolder when saving multiple files or batch runs */
+  autoBatchSubfolder: boolean;
+  /** Desktop Electron: skip Save-As dialog on regular Download clicks */
+  quickSave: boolean;
+  /** Desktop Electron: custom save directory (empty string = default Downloads/ZeroDrop) */
+  desktopSaveDir: string;
+  /** Desktop Electron: resolved effective save path */
+  desktopEffectiveSaveDir: string;
+  /** Desktop Electron: default save path */
+  desktopDefaultSaveDir: string;
+  /** Web (Chrome/Edge): chosen FileSystemDirectoryHandle name */
+  webDirName: string | null;
+  /** Android native: subfolder inside public Documents/ (default 'ZeroDrop') */
+  androidSubfolder: string;
+  /** Android native: also copy saved outputs into in-app Local File Vault */
+  androidAlsoSaveToVault: boolean;
+}
+
+export interface SaveOutputItem {
+  blob: Blob;
+  filename: string;
+}
+
+export interface SaveOutputsOptions {
+  sourceToolId: string;
+  sourceToolNameZh: string;
+  sourceToolNameEn: string;
+  locale: 'zh' | 'en';
+  files?: SaveOutputItem[];
+  /** Optional zero-copy native FFmpeg token on Desktop Electron for giant videos */
+  nativeToken?: string;
+  nativeFilename?: string;
+  /** Optional explicit subfolder name (e.g. from Custom Batch Workflow) */
+  subfolderName?: string;
+  /** Force creating a dedicated subfolder even for 1 file (e.g. Custom Batch Workflow) */
+  forceSubfolder?: boolean;
+}
+
+export interface SaveOutputsResult {
+  count: number;
+  mode: 'electron-fs' | 'web-fs' | 'android-fs' | 'mobile-vault' | 'browser-download';
+  /** Human-readable destination label (folder name or path) */
+  locationLabel: string;
+  /** Full path on Electron Desktop for opening Explorer/Finder */
+  savedPath?: string;
+  savedDir?: string;
+  /** Whether files were also indexed into Mobile File Vault */
+  savedToVault?: boolean;
+}
+
+interface WebDirHandleLike {
+  name: string;
+  queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<string>;
+  requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<string>;
+  getDirectoryHandle: (
+    name: string,
+    opts?: { create?: boolean }
+  ) => Promise<WebDirHandleLike>;
+  getFileHandle: (
+    name: string,
+    opts?: { create?: boolean }
+  ) => Promise<{
+    createWritable: () => Promise<{
+      write: (data: Blob | Uint8Array) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  }>;
+}
+
+interface StoredPrefs {
+  autoBatchSubfolder: boolean;
+  androidSubfolder: string;
+  androidAlsoSaveToVault: boolean;
+}
+
+export function getAppVersion(): string {
+  if (typeof window !== 'undefined' && window.zeroDropDesktop?.appVersion) {
+    return window.zeroDropDesktop.appVersion;
+  }
+  return typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.5.0';
+}
+
+export function isElectronDesktop(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.zeroDropDesktop?.isDesktop);
+}
+
+export function isAndroidNative(): boolean {
+  return Capacitor.isNativePlatform();
+}
+
+export function supportsWebDirectoryPicker(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    !isElectronDesktop() &&
+    !isAndroidNative() &&
+    !isMobilePlatform() &&
+    typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
+  );
+}
+
+export function sanitizeFolderSegment(name: string, fallback = 'ZeroDrop'): string {
+  const cleaned = String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+export function sanitizeAndroidSubfolderPath(raw: string): string {
+  const parts = String(raw || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => sanitizeFolderSegment(seg, ''))
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join('/') : 'ZeroDrop';
+}
+
+export function buildBatchFolderName(baseLabel: string): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+  return `${sanitizeFolderSegment(baseLabel, 'Batch')}_${stamp}`;
+}
+
+function readStoredPrefs(): StoredPrefs {
+  if (typeof window === 'undefined') {
+    return {
+      autoBatchSubfolder: true,
+      androidSubfolder: 'ZeroDrop',
+      androidAlsoSaveToVault: true,
+    };
+  }
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return {
+        autoBatchSubfolder: true,
+        androidSubfolder: 'ZeroDrop',
+        androidAlsoSaveToVault: true,
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<StoredPrefs>;
+    return {
+      autoBatchSubfolder:
+        typeof parsed.autoBatchSubfolder === 'boolean' ? parsed.autoBatchSubfolder : true,
+      androidSubfolder: sanitizeAndroidSubfolderPath(parsed.androidSubfolder || 'ZeroDrop'),
+      androidAlsoSaveToVault:
+        typeof parsed.androidAlsoSaveToVault === 'boolean' ? parsed.androidAlsoSaveToVault : true,
+    };
+  } catch {
+    return {
+      autoBatchSubfolder: true,
+      androidSubfolder: 'ZeroDrop',
+      androidAlsoSaveToVault: true,
+    };
+  }
+}
+
+function writeStoredPrefs(next: StoredPrefs): void {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function notifySettingsChanged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT));
+  }
+}
+
+export function subscribeLocalSaveSettings(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(SETTINGS_CHANGED_EVENT, listener);
+  return () => window.removeEventListener(SETTINGS_CHANGED_EVENT, listener);
+}
+
+// --- IndexedDB persistence for Chrome/Edge FileSystemDirectoryHandle ---
+function openHandleDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(WEB_DIR_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(WEB_DIR_STORE)) {
+        db.createObjectStore(WEB_DIR_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open handle store'));
+  });
+}
+
+let cachedWebDirHandle: WebDirHandleLike | null | undefined = undefined;
+
+async function getStoredWebDirHandle(): Promise<WebDirHandleLike | null> {
+  if (!supportsWebDirectoryPicker()) return null;
+  if (cachedWebDirHandle !== undefined) return cachedWebDirHandle;
+  try {
+    const db = await openHandleDb();
+    try {
+      const handle = await new Promise<WebDirHandleLike | null>((resolve) => {
+        const tx = db.transaction(WEB_DIR_STORE, 'readonly');
+        const req = tx.objectStore(WEB_DIR_STORE).get(WEB_DIR_KEY);
+        req.onsuccess = () => resolve((req.result as WebDirHandleLike) || null);
+        req.onerror = () => resolve(null);
+      });
+      cachedWebDirHandle = handle;
+      return handle;
+    } finally {
+      db.close();
+    }
+  } catch {
+    cachedWebDirHandle = null;
+    return null;
+  }
+}
+
+async function storeWebDirHandle(handle: WebDirHandleLike | null): Promise<void> {
+  cachedWebDirHandle = handle;
+  try {
+    const db = await openHandleDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(WEB_DIR_STORE, 'readwrite');
+        const store = tx.objectStore(WEB_DIR_STORE);
+        if (handle) store.put(handle, WEB_DIR_KEY);
+        else store.delete(WEB_DIR_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('Failed to store folder handle'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // ignore handle persistence error
+  }
+}
+
+async function ensureWebDirPermission(handle: WebDirHandleLike): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({ mode: 'readwrite' });
+      if (current === 'granted') return true;
+    }
+    if (typeof handle.requestPermission === 'function') {
+      const granted = await handle.requestPermission({ mode: 'readwrite' });
+      return granted === 'granted';
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function pickWebSaveDirectory(): Promise<WebDirHandleLike | null> {
+  if (!supportsWebDirectoryPicker()) return null;
+  const picker = (
+    window as Window & {
+      showDirectoryPicker?: (opts?: { id?: string; mode?: 'readwrite' }) => Promise<WebDirHandleLike>;
+    }
+  ).showDirectoryPicker;
+  if (!picker) return null;
+  try {
+    const handle = await picker({ id: 'zerodrop-save-dir', mode: 'readwrite' });
+    await storeWebDirHandle(handle);
+    notifySettingsChanged();
+    return handle;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function clearWebSaveDirectory(): Promise<void> {
+  await storeWebDirHandle(null);
+  notifySettingsChanged();
+}
+
+export async function loadLocalSaveSettings(): Promise<LocalSaveSettings> {
+  const stored = readStoredPrefs();
+  if (isElectronDesktop() && window.zeroDropDesktop?.getSettings) {
+    try {
+      const ds = await window.zeroDropDesktop.getSettings();
+      return {
+        autoBatchSubfolder:
+          typeof ds.autoBatchSubfolder === 'boolean'
+            ? ds.autoBatchSubfolder
+            : stored.autoBatchSubfolder,
+        quickSave: Boolean(ds.quickSave),
+        desktopSaveDir: ds.saveDir || '',
+        desktopEffectiveSaveDir: ds.effectiveSaveDir || ds.defaultSaveDir || '',
+        desktopDefaultSaveDir: ds.defaultSaveDir || '',
+        webDirName: null,
+        androidSubfolder: stored.androidSubfolder,
+        androidAlsoSaveToVault: stored.androidAlsoSaveToVault,
+      };
+    } catch {
+      // fallback below
+    }
+  }
+
+  const webHandle = await getStoredWebDirHandle();
+  return {
+    autoBatchSubfolder: stored.autoBatchSubfolder,
+    quickSave: false,
+    desktopSaveDir: '',
+    desktopEffectiveSaveDir: '',
+    desktopDefaultSaveDir: '',
+    webDirName: webHandle?.name || null,
+    androidSubfolder: stored.androidSubfolder,
+    androidAlsoSaveToVault: stored.androidAlsoSaveToVault,
+  };
+}
+
+export async function updateLocalSaveSettings(patch: {
+  autoBatchSubfolder?: boolean;
+  quickSave?: boolean;
+  desktopSaveDir?: string;
+  androidSubfolder?: string;
+  androidAlsoSaveToVault?: boolean;
+}): Promise<LocalSaveSettings> {
+  const cur = readStoredPrefs();
+  const nextStored: StoredPrefs = {
+    autoBatchSubfolder:
+      typeof patch.autoBatchSubfolder === 'boolean'
+        ? patch.autoBatchSubfolder
+        : cur.autoBatchSubfolder,
+    androidSubfolder:
+      typeof patch.androidSubfolder === 'string'
+        ? sanitizeAndroidSubfolderPath(patch.androidSubfolder)
+        : cur.androidSubfolder,
+    androidAlsoSaveToVault:
+      typeof patch.androidAlsoSaveToVault === 'boolean'
+        ? patch.androidAlsoSaveToVault
+        : cur.androidAlsoSaveToVault,
+  };
+  writeStoredPrefs(nextStored);
+
+  if (isElectronDesktop() && window.zeroDropDesktop) {
+    if (window.zeroDropDesktop.updateSettings) {
+      await window.zeroDropDesktop.updateSettings({
+        quickSave: patch.quickSave,
+        saveDir: patch.desktopSaveDir,
+        autoBatchSubfolder: patch.autoBatchSubfolder,
+      });
+    } else if (typeof patch.quickSave === 'boolean') {
+      await window.zeroDropDesktop.setQuickSave(patch.quickSave);
+    }
+  }
+
+  notifySettingsChanged();
+  return loadLocalSaveSettings();
+}
+
+export async function pickDesktopSaveDir(): Promise<{
+  canceled: boolean;
+  settings: LocalSaveSettings;
+}> {
+  if (isElectronDesktop() && window.zeroDropDesktop?.pickSaveDir) {
+    const res = await window.zeroDropDesktop.pickSaveDir();
+    notifySettingsChanged();
+    return { canceled: res.canceled, settings: await loadLocalSaveSettings() };
+  }
+  return { canceled: true, settings: await loadLocalSaveSettings() };
+}
+
+export async function openDesktopSaveFolder(dirPath?: string): Promise<void> {
+  if (!isElectronDesktop()) return;
+  if (window.zeroDropDesktop?.openFolder) {
+    await window.zeroDropDesktop.openFolder(dirPath);
+  } else if (dirPath && window.zeroDropDesktop?.showItemInFolder) {
+    await window.zeroDropDesktop.showItemInFolder(dirPath);
+  }
+}
+
+export function getSaveLocationSummarySync(settings: LocalSaveSettings, locale: 'zh' | 'en'): string {
+  if (isElectronDesktop()) {
+    return settings.desktopEffectiveSaveDir || (locale === 'zh' ? '系统下载/ZeroDrop' : 'Downloads/ZeroDrop');
+  }
+  if (isAndroidNative()) {
+    return `Documents/${settings.androidSubfolder}`;
+  }
+  if (supportsWebDirectoryPicker()) {
+    return settings.webDirName
+      ? settings.webDirName
+      : locale === 'zh'
+        ? '未绑定目录（点击保存时选择）'
+        : 'Not set (pick on first save)';
+  }
+  if (isMobilePlatform()) {
+    return locale === 'zh' ? '应用内本地文件库' : 'In-App Local Vault';
+  }
+  return locale === 'zh' ? '浏览器默认下载目录' : 'Browser Downloads folder';
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function writeBlobToAndroidDocumentsChunked(
+  blob: Blob,
+  relativePath: string
+): Promise<void> {
+  const { Filesystem, Directory } = await import('@capacitor/filesystem');
+  const CHUNK_BYTES = 2 * 1024 * 1024;
+  if (blob.size <= CHUNK_BYTES) {
+    const base64 = await blobToBase64(blob);
+    await Filesystem.writeFile({
+      path: relativePath,
+      data: base64,
+      directory: Directory.Documents,
+      recursive: true,
+    });
+    return;
+  }
+
+  let offset = 0;
+  while (offset < blob.size) {
+    const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_BYTES));
+    const chunkBase64 = await blobToBase64(slice);
+    if (offset === 0) {
+      await Filesystem.writeFile({
+        path: relativePath,
+        data: chunkBase64,
+        directory: Directory.Documents,
+        recursive: true,
+      });
+    } else {
+      await Filesystem.appendFile({
+        path: relativePath,
+        data: chunkBase64,
+        directory: Directory.Documents,
+      });
+    }
+    offset += CHUNK_BYTES;
+  }
+}
+
+function dedupeBatchFilenames(items: SaveOutputItem[]): SaveOutputItem[] {
+  const used = new Map<string, number>();
+  return items.map((item) => {
+    const safe = sanitizeFilename(item.filename);
+    const key = safe.toLowerCase();
+    const count = used.get(key) || 0;
+    used.set(key, count + 1);
+    if (count === 0) return { blob: item.blob, filename: safe };
+    const dot = safe.lastIndexOf('.');
+    const uniqueName =
+      dot > 0 ? `${safe.slice(0, dot)} (${count})${safe.slice(dot)}` : `${safe} (${count})`;
+    return { blob: item.blob, filename: uniqueName };
+  });
+}
+
+/**
+ * Unified local save action — ONLY triggered when the user explicitly clicks「保存本地」.
+ * Automatically organizes multi-file / batch saves into one dedicated subfolder when enabled.
+ */
+export async function saveOutputsToLocal(
+  options: SaveOutputsOptions
+): Promise<SaveOutputsResult> {
+  const settings = await loadLocalSaveSettings();
+  const validFiles = dedupeBatchFilenames(
+    (options.files || []).filter((item) => item && item.blob && item.blob.size > 0)
+  );
+  const totalCount = options.nativeToken ? 1 : validFiles.length;
+  if (totalCount === 0) {
+    throw new Error(options.locale === 'zh' ? '没有可保存的文件' : 'No files to save');
+  }
+
+  const shouldUseSubfolder =
+    Boolean(options.forceSubfolder) || (totalCount > 1 && settings.autoBatchSubfolder);
+  const defaultToolLabel =
+    options.locale === 'zh' ? options.sourceToolNameZh : options.sourceToolNameEn;
+  const resolvedSubfolder = shouldUseSubfolder
+    ? sanitizeFolderSegment(
+        options.subfolderName?.trim() || buildBatchFolderName(defaultToolLabel),
+        buildBatchFolderName('Batch')
+      )
+    : undefined;
+
+  // 1. Electron Desktop: write straight into user's configured folder (or dedicated batch subfolder!)
+  if (isElectronDesktop() && window.zeroDropDesktop) {
+    if (options.nativeToken && window.zeroDropDesktop.saveNativeFFmpegToLocal) {
+      const res = await window.zeroDropDesktop.saveNativeFFmpegToLocal({
+        token: options.nativeToken,
+        filename: options.nativeFilename || 'zerodrop-video.mp4',
+        subfolder: resolvedSubfolder,
+      });
+      return {
+        count: res.count,
+        mode: 'electron-fs',
+        locationLabel: res.savedDir,
+        savedDir: res.savedDir,
+        savedPath: res.savedPaths[0],
+      };
+    }
+
+    if (window.zeroDropDesktop.saveFilesToLocal) {
+      const payloadFiles: Array<{ name: string; data: Uint8Array }> = [];
+      for (const item of validFiles) {
+        const ab = await item.blob.arrayBuffer();
+        payloadFiles.push({ name: item.filename, data: new Uint8Array(ab) });
+      }
+      const res = await window.zeroDropDesktop.saveFilesToLocal({
+        files: payloadFiles,
+        subfolder: resolvedSubfolder,
+      });
+      return {
+        count: res.count,
+        mode: 'electron-fs',
+        locationLabel: res.savedDir,
+        savedDir: res.savedDir,
+        savedPath: res.savedPaths[0],
+      };
+    }
+  }
+
+  // 2. Android Native APK: write to real Documents/<androidSubfolder>/<batchSubfolder?> + optional Vault
+  if (isAndroidNative()) {
+    const baseSub = sanitizeAndroidSubfolderPath(settings.androidSubfolder);
+    const targetFolder = resolvedSubfolder ? `${baseSub}/${resolvedSubfolder}` : baseSub;
+    let wroteNativeFs = false;
+
+    try {
+      for (const item of validFiles) {
+        await writeBlobToAndroidDocumentsChunked(item.blob, `${targetFolder}/${item.filename}`);
+      }
+      wroteNativeFs = true;
+    } catch (err) {
+      console.warn('[ZeroDrop] Android Documents write fallback to Vault:', err);
+    }
+
+    let savedToVault = false;
+    if (settings.androidAlsoSaveToVault || !wroteNativeFs) {
+      try {
+        await saveFilesToMobileVault(
+          validFiles.map((item) => ({
+            blob: item.blob,
+            filename: resolvedSubfolder ? `${resolvedSubfolder}_${item.filename}` : item.filename,
+            sourceToolId: options.sourceToolId,
+            sourceToolNameZh: options.sourceToolNameZh,
+            sourceToolNameEn: options.sourceToolNameEn,
+          }))
+        );
+        savedToVault = true;
+      } catch (err) {
+        if (!wroteNativeFs) throw err;
+      }
+    }
+
+    return {
+      count: validFiles.length,
+      mode: wroteNativeFs ? 'android-fs' : 'mobile-vault',
+      locationLabel: wroteNativeFs
+        ? `Documents/${targetFolder}`
+        : options.locale === 'zh'
+          ? '本地文件库'
+          : 'Local Vault',
+      savedToVault,
+    };
+  }
+
+  // 3. Mobile Web Browser (non-APK): save to in-app IndexedDB Local File Vault
+  if (isMobilePlatform()) {
+    await saveFilesToMobileVault(
+      validFiles.map((item) => ({
+        blob: item.blob,
+        filename: item.filename,
+        sourceToolId: options.sourceToolId,
+        sourceToolNameZh: options.sourceToolNameZh,
+        sourceToolNameEn: options.sourceToolNameEn,
+      }))
+    );
+    return {
+      count: validFiles.length,
+      mode: 'mobile-vault',
+      locationLabel: options.locale === 'zh' ? '本地文件库' : 'Local Vault',
+      savedToVault: true,
+    };
+  }
+
+  // 4. Modern Desktop Web Browser (Chrome / Edge): write directly via File System Access API
+  if (supportsWebDirectoryPicker()) {
+    let dirHandle = await getStoredWebDirHandle();
+    if (dirHandle) {
+      const ok = await ensureWebDirPermission(dirHandle);
+      if (!ok) dirHandle = null;
+    }
+    if (!dirHandle) {
+      dirHandle = await pickWebSaveDirectory();
+      if (!dirHandle) {
+        throw new Error('USER_CANCELED');
+      }
+      const ok = await ensureWebDirPermission(dirHandle);
+      if (!ok) {
+        throw new Error(
+          options.locale === 'zh' ? '未获得该文件夹写入权限' : 'Folder write permission denied'
+        );
+      }
+    }
+
+    const targetDir = resolvedSubfolder
+      ? await dirHandle.getDirectoryHandle(resolvedSubfolder, { create: true })
+      : dirHandle;
+
+    for (const item of validFiles) {
+      const fileHandle = await targetDir.getFileHandle(item.filename, { create: true });
+      const writable = await fileHandle.createWritable();
+      try {
+        await writable.write(item.blob);
+      } finally {
+        await writable.close();
+      }
+    }
+
+    return {
+      count: validFiles.length,
+      mode: 'web-fs',
+      locationLabel: resolvedSubfolder ? `${dirHandle.name}/${resolvedSubfolder}` : dirHandle.name,
+    };
+  }
+
+  // 5. Fallback Desktop Web Browser (Firefox / Safari without directory picker):
+  // Pack multi-file batch into ONE clean ZIP so browser Downloads never gets flooded with loose files!
+  if (validFiles.length === 1) {
+    downloadBlob(validFiles[0].blob, validFiles[0].filename);
+    return {
+      count: 1,
+      mode: 'browser-download',
+      locationLabel: options.locale === 'zh' ? '浏览器下载目录' : 'Browser Downloads',
+    };
+  }
+
+  const zip = new JSZip();
+  const folder = resolvedSubfolder ? zip.folder(resolvedSubfolder) || zip : zip;
+  for (const item of validFiles) {
+    folder.file(item.filename, item.blob);
+  }
+  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  const zipName = `${resolvedSubfolder || buildBatchFolderName('ZeroDrop')}.zip`;
+  downloadBlob(zipBlob, zipName);
+  return {
+    count: validFiles.length,
+    mode: 'browser-download',
+    locationLabel: zipName,
+  };
+}

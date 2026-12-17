@@ -8,7 +8,13 @@ export interface MarkdownExtractOptions {
   includeFrontmatter?: boolean;
   includePageBreaks?: boolean;
   enableOcr?: boolean;
+  /** Optional 1-based inclusive PDF page range (defaults to all pages, no 15-page cap) */
+  pdfPageRange?: { start: number; end: number };
+  /** Mutable cancellation flag checked between PDF pages */
+  signal?: { aborted: boolean };
   onProgress?: (percent: number, label: string) => void;
+  /** Called immediately after each PDF page completes for real-time page-by-page streaming */
+  onPartialMarkdown?: (partialMarkdown: string, completedPages: number, totalPages: number) => void;
 }
 
 export interface MarkdownExtractResult {
@@ -121,14 +127,26 @@ async function extractPdfToMarkdown(
 
   try {
     const totalPages = doc.numPages;
+    const startPage = options.pdfPageRange
+      ? Math.max(1, Math.min(totalPages, options.pdfPageRange.start))
+      : 1;
+    const endPage = options.pdfPageRange
+      ? Math.max(startPage, Math.min(totalPages, options.pdfPageRange.end))
+      : totalPages;
+    const targetCount = endPage - startPage + 1;
     const pageMarkdowns: string[] = [];
-    const maxOcrPages = 15;
-    let ocrPagesDone = 0;
+    const sep = options.includePageBreaks ? '\n\n---\n\n' : '\n\n';
+    let completedCount = 0;
 
-    for (let p = 1; p <= totalPages; p++) {
+    for (let idx = 0; idx < targetCount; idx++) {
+      if (options.signal?.aborted) {
+        warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+        break;
+      }
+      const p = startPage + idx;
       options.onProgress?.(
-        Math.round(((p - 1) / Math.max(1, totalPages)) * 90),
-        `PDF ${p}/${totalPages}`
+        Math.round((idx / Math.max(1, targetCount)) * 92),
+        `PDF ${p}/${endPage}`
       );
       const page = await doc.getPage(p);
       let pageText = '';
@@ -210,27 +228,26 @@ async function extractPdfToMarkdown(
         page.cleanup();
       }
 
-      // If page appears to be a scanned image and OCR fallback is enabled
+      // If page appears to be a scanned image and OCR fallback is enabled (no 15-page cap!)
       if (pageText.replace(/\s+/g, '').length < 12 && options.enableOcr) {
-        if (ocrPagesDone < maxOcrPages) {
-          ocrPagesDone++;
-          usedOcr = true;
-          const { canvas } = await renderPdfPageToCanvas(doc, p, 1.6, 1500);
-          try {
-            const res = await runPaddleOcrOnCanvas(canvas, 0.45, (pct) => {
-              const overall = Math.round(((p - 1 + pct / 100) / Math.max(1, totalPages)) * 95);
-              options.onProgress?.(overall, `OCR ${p}/${totalPages}`);
-            });
-            if (res.text.trim()) {
-              pageText = res.text.trim();
-            }
-          } finally {
-            canvas.width = 0;
-            canvas.height = 0;
+        if (options.signal?.aborted) {
+          warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+          break;
+        }
+        usedOcr = true;
+        const { canvas } = await renderPdfPageToCanvas(doc, p, 1.6, 1500);
+        try {
+          const res = await runPaddleOcrOnCanvas(canvas, 0.45, (pct) => {
+            if (options.signal?.aborted) return;
+            const overall = Math.round(((idx + pct / 100) / Math.max(1, targetCount)) * 96);
+            options.onProgress?.(overall, `OCR ${p}/${endPage}`);
+          });
+          if (res.text.trim()) {
+            pageText = res.text.trim();
           }
-        } else if (ocrPagesDone === maxOcrPages) {
-          ocrPagesDone++;
-          warnings.push(`扫描 PDF 页数超过 ${maxOcrPages} 页，仅对前 ${maxOcrPages} 页扫描页执行了本地 OCR。`);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
       }
 
@@ -240,6 +257,24 @@ async function extractPdfToMarkdown(
         } else {
           pageMarkdowns.push(pageText);
         }
+      }
+
+      completedCount = idx + 1;
+      if (options.onPartialMarkdown && pageMarkdowns.length > 0) {
+        const baseTitle = getBaseName(file.name) || 'Untitled';
+        const bodySoFar = pageMarkdowns.join(sep).trim();
+        const partialMd = /^#\s+/.test(bodySoFar) ? bodySoFar : `# ${baseTitle}\n\n${bodySoFar}`;
+        options.onPartialMarkdown(partialMd, completedCount, targetCount);
+      }
+
+      // Yield briefly so UI renders streamed pages and stop button clicks respond immediately
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      if (options.signal?.aborted) {
+        if (completedCount < targetCount) {
+          warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+        }
+        break;
       }
     }
 
@@ -251,7 +286,6 @@ async function extractPdfToMarkdown(
       );
     }
 
-    const sep = options.includePageBreaks ? '\n\n---\n\n' : '\n\n';
     return { body: pageMarkdowns.join(sep), usedOcr, warnings };
   } finally {
     await doc.destroy();

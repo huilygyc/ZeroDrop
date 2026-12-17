@@ -154,6 +154,310 @@ function morphCloseChannel(src: Float32Array, w: number, h: number, r: number): 
   return morph1D(dilated, w, h, r, false);
 }
 
+/** Fast precomputed sRGB (0..255) -> linear RGB LUT & cube-root LUT for zero-overhead CIE Lab */
+const SRGB_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  SRGB_TO_LIN[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+const LAB_F_SIZE = 2048;
+const LAB_F_MAX = 1.05;
+const LAB_F_SCALE = (LAB_F_SIZE - 1) / LAB_F_MAX;
+const LAB_F_LUT = new Float32Array(LAB_F_SIZE);
+for (let i = 0; i < LAB_F_SIZE; i++) {
+  const t = i / LAB_F_SCALE;
+  LAB_F_LUT[i] = t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+}
+
+function labF(t: number): number {
+  if (t <= 0) return 16 / 116;
+  if (t >= LAB_F_MAX) return Math.cbrt(t);
+  return LAB_F_LUT[(t * LAB_F_SCALE + 0.5) | 0];
+}
+
+interface LabColor {
+  L: number;
+  a: number;
+  b: number;
+}
+
+function rgbToLab(r: number, g: number, b: number): LabColor {
+  const rl = SRGB_TO_LIN[r < 0 ? 0 : r > 255 ? 255 : (r + 0.5) | 0];
+  const gl = SRGB_TO_LIN[g < 0 ? 0 : g > 255 ? 255 : (g + 0.5) | 0];
+  const bl = SRGB_TO_LIN[b < 0 ? 0 : b > 255 ? 255 : (b + 0.5) | 0];
+  const x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) * 1.0521111;
+  const y = rl * 0.2126729 + gl * 0.7151522 + bl * 0.072175;
+  const z = (rl * 0.0193339 + gl * 0.119192 + bl * 0.9503041) * 0.918417;
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+  return {
+    L: 116 * fy - 16,
+    a: 500 * (fx - fy),
+    b: 200 * (fy - fz),
+  };
+}
+
+/** Zero-allocation helper writing CIE Lab into a reusable 3-slot Float32Array */
+function rgbToLabOut(r: number, g: number, b: number, out: Float32Array, offset = 0): void {
+  const rl = SRGB_TO_LIN[r < 0 ? 0 : r > 255 ? 255 : (r + 0.5) | 0];
+  const gl = SRGB_TO_LIN[g < 0 ? 0 : g > 255 ? 255 : (g + 0.5) | 0];
+  const bl = SRGB_TO_LIN[b < 0 ? 0 : b > 255 ? 255 : (b + 0.5) | 0];
+  const x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) * 1.0521111;
+  const y = rl * 0.2126729 + gl * 0.7151522 + bl * 0.072175;
+  const z = (rl * 0.0193339 + gl * 0.119192 + bl * 0.9503041) * 0.918417;
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+  out[offset] = 116 * fy - 16;
+  out[offset + 1] = 500 * (fx - fy);
+  out[offset + 2] = 200 * (fy - fz);
+}
+
+function labDist(
+  L1: number,
+  a1: number,
+  b1: number,
+  L2: number,
+  a2: number,
+  b2: number
+): number {
+  const dL = L1 - L2;
+  const da = a1 - a2;
+  const db = b1 - b2;
+  // Slightly up-weight chromaticity (a, b) so white-vs-beige & cool-vs-warm transitions stand out under shadows
+  return Math.sqrt(dL * dL + 1.35 * (da * da + db * db));
+}
+
+function medianOf(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((x, y) => x - y);
+  return sorted[sorted.length >> 1];
+}
+
+/** Separable fast 3x3 binary morphological closing (dilate -> erode) */
+function closeBinaryMask(src: Uint8Array, w: number, h: number): Uint8Array {
+  const n = w * h;
+  const tmp = new Uint8Array(n);
+  const dil = new Uint8Array(n);
+  // Horizontal dilate
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmp[row] = src[row] | src[row + 1];
+    for (let x = 1; x < w - 1; x++) {
+      tmp[row + x] = src[row + x - 1] | src[row + x] | src[row + x + 1];
+    }
+    tmp[row + w - 1] = src[row + w - 2] | src[row + w - 1];
+  }
+  // Vertical dilate
+  for (let x = 0; x < w; x++) {
+    dil[x] = tmp[x] | tmp[w + x];
+    for (let y = 1; y < h - 1; y++) {
+      const p = y * w + x;
+      dil[p] = tmp[p - w] | tmp[p] | tmp[p + w];
+    }
+    const last = (h - 1) * w + x;
+    dil[last] = tmp[last - w] | tmp[last];
+  }
+  // Horizontal erode
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmp[row] = dil[row] & dil[row + 1];
+    for (let x = 1; x < w - 1; x++) {
+      tmp[row + x] = dil[row + x - 1] & dil[row + x] & dil[row + x + 1];
+    }
+    tmp[row + w - 1] = dil[row + w - 2] & dil[row + w - 1];
+  }
+  // Vertical erode (reuse dil as output)
+  for (let x = 0; x < w; x++) {
+    dil[x] = tmp[x] & tmp[w + x];
+    for (let y = 1; y < h - 1; y++) {
+      const p = y * w + x;
+      dil[p] = tmp[p - w] & tmp[p] & tmp[p + w];
+    }
+    const last = (h - 1) * w + x;
+    dil[last] = tmp[last - w] & tmp[last];
+  }
+  return dil;
+}
+
+/**
+ * Fast Minimum Barrier Distance (MBD) foreground saliency from the image perimeter in CIE Lab space.
+ * Any background object touching the frame border (wood desk, white laptop stand, dark floor,
+ * mousepad) gets ~0 barrier cost, while a document enclosed by physical edges forms a sharp plateau.
+ * When `paperProto` is supplied, border pixels matching the center paper prototype are skipped if at
+ * least 2 other borders are non-paper, supporting close-up documents touching 1-2 frame edges.
+ */
+function computeMinimumBarrierMap(
+  cL: Float32Array,
+  cA: Float32Array,
+  cB: Float32Array,
+  w: number,
+  h: number,
+  paperProto?: LabColor
+): { map: Float32Array; usedSelective: boolean } {
+  const n = w * h;
+  const distMap = new Float32Array(n);
+  const minL = new Float32Array(n);
+  const maxL = new Float32Array(n);
+  const minA = new Float32Array(n);
+  const maxA = new Float32Array(n);
+  const minB = new Float32Array(n);
+  const maxB = new Float32Array(n);
+
+  distMap.fill(1e6);
+
+  // Determine if we can safely exclude paper-colored border pixels (when a close-up sheet touches 1 side)
+  let skipPaperBorder = false;
+  if (paperProto) {
+    let nonPaperBorders = 0;
+    const sampleSide = (getIdx: (k: number) => number, count: number) => {
+      let farCnt = 0;
+      for (let k = 0; k < count; k++) {
+        const p = getIdx(k);
+        if (labDist(cL[p], cA[p], cB[p], paperProto.L, paperProto.a, paperProto.b) > 13) {
+          farCnt++;
+        }
+      }
+      return farCnt >= count * 0.45;
+    };
+    if (sampleSide((k) => k, w)) nonPaperBorders++;
+    if (sampleSide((k) => (h - 1) * w + k, w)) nonPaperBorders++;
+    if (sampleSide((k) => k * w, h)) nonPaperBorders++;
+    if (sampleSide((k) => k * w + (w - 1), h)) nonPaperBorders++;
+    skipPaperBorder = nonPaperBorders >= 2;
+  }
+
+  let seeded = 0;
+  let skippedAny = false;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (x !== 0 && x !== w - 1 && y !== 0 && y !== h - 1) continue;
+      const p = y * w + x;
+      if (
+        skipPaperBorder &&
+        paperProto &&
+        labDist(cL[p], cA[p], cB[p], paperProto.L, paperProto.a, paperProto.b) < 9.5
+      ) {
+        skippedAny = true;
+        continue;
+      }
+      distMap[p] = 0;
+      minL[p] = maxL[p] = cL[p];
+      minA[p] = maxA[p] = cA[p];
+      minB[p] = maxB[p] = cB[p];
+      seeded++;
+    }
+  }
+
+  // Fallback: always seed full perimeter if selective seeding left too few border seeds
+  if (seeded < (w + h) * 0.4) {
+    skippedAny = false;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x !== 0 && x !== w - 1 && y !== 0 && y !== h - 1) continue;
+        const p = y * w + x;
+        distMap[p] = 0;
+        minL[p] = maxL[p] = cL[p];
+        minA[p] = maxA[p] = cA[p];
+        minB[p] = maxB[p] = cB[p];
+      }
+    }
+  }
+
+  const relax = (p: number, q: number) => {
+    if (distMap[q] >= 9e5) return;
+    const lp = cL[p];
+    const ap = cA[p];
+    const bp = cB[p];
+    const nMinL = minL[q] < lp ? minL[q] : lp;
+    const nMaxL = maxL[q] > lp ? maxL[q] : lp;
+    const nMinA = minA[q] < ap ? minA[q] : ap;
+    const nMaxA = maxA[q] > ap ? maxA[q] : ap;
+    const nMinB = minB[q] < bp ? minB[q] : bp;
+    const nMaxB = maxB[q] > bp ? maxB[q] : bp;
+    const cost = (nMaxL - nMinL) * 0.95 + (nMaxA - nMinA) * 1.45 + (nMaxB - nMinB) * 1.45;
+    if (cost < distMap[p]) {
+      distMap[p] = cost;
+      minL[p] = nMinL;
+      maxL[p] = nMaxL;
+      minA[p] = nMinA;
+      maxA[p] = nMaxA;
+      minB[p] = nMinB;
+      maxB[p] = nMaxB;
+    }
+  };
+
+  // 3 alternating raster passes converge fast in ~1ms on 200x150
+  for (let pass = 0; pass < 3; pass++) {
+    if ((pass & 1) === 0) {
+      for (let y = 1; y < h - 1; y++) {
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const p = row + x;
+          relax(p, p - 1);
+          relax(p, p - w);
+        }
+      }
+    } else {
+      for (let y = h - 2; y >= 1; y--) {
+        const row = y * w;
+        for (let x = w - 2; x >= 1; x--) {
+          const p = row + x;
+          relax(p, p + 1);
+          relax(p, p + w);
+        }
+      }
+    }
+  }
+
+  // Normalize to 0..100 with a 48-Lab saturation ceiling so dark headers/photos printed on a page
+  // don't compress the white paper sheet down into the background range!
+  let maxD = 1;
+  for (let p = 0; p < n; p++) {
+    if (distMap[p] < 9e5 && distMap[p] > maxD) maxD = distMap[p];
+  }
+  const out = new Float32Array(n);
+  const inv = 100 / Math.min(48, Math.max(10, maxD));
+  for (let p = 0; p < n; p++) {
+    out[p] = distMap[p] >= 9e5 ? 100 : Math.min(100, distMap[p] * inv);
+  }
+  return { map: out, usedSelective: skippedAny };
+}
+
+/** Estimates the brightest-half median Lab paper color inside a normalized bounding box */
+function estimateCenterPaperPrototype(
+  cL: Float32Array,
+  cA: Float32Array,
+  cB: Float32Array,
+  w: number,
+  h: number
+): LabColor {
+  const x0 = Math.floor(w * 0.32);
+  const x1 = Math.ceil(w * 0.68);
+  const y0 = Math.floor(h * 0.32);
+  const y1 = Math.ceil(h * 0.68);
+  const samples: Array<{ L: number; a: number; b: number }> = [];
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 14));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 14));
+  for (let y = y0; y < y1; y += stepY) {
+    const row = y * w;
+    for (let x = x0; x < x1; x += stepX) {
+      const p = row + x;
+      samples.push({ L: cL[p], a: cA[p], b: cB[p] });
+    }
+  }
+  if (samples.length === 0) return { L: 85, a: 0, b: 0 };
+  samples.sort((u, v) => v.L - u.L);
+  const topHalf = samples.slice(0, Math.max(4, Math.ceil(samples.length * 0.55)));
+  return {
+    L: medianOf(topHalf.map((s) => s.L)),
+    a: medianOf(topHalf.map((s) => s.a)),
+    b: medianOf(topHalf.map((s) => s.b)),
+  };
+}
+
 /** Light 3x3 Gaussian smoothing */
 function gaussian3x3(src: Float32Array, w: number, h: number): Float32Array {
   const out = src.slice();
@@ -382,26 +686,26 @@ function findHoughQuadCandidates(
   const leftLines: PolarLine[] = [];
   const rightLines: PolarLine[] = [];
 
-  for (const line of rawPeaks.slice(0, 48)) {
+  for (const line of rawPeaks.slice(0, 56)) {
     const deg = (line.theta * 180) / Math.PI;
-    if (deg >= 55 && deg <= 125) {
+    if (deg >= 48 && deg <= 132) {
       const sinT = Math.sin(line.theta);
       if (Math.abs(sinT) < 0.2) continue;
       const yMid = (line.rho - w * 0.5 * Math.cos(line.theta)) / sinT;
-      if (yMid >= -h * 0.04 && yMid < h * 0.62 && topLines.length < 6) {
+      if (yMid >= -h * 0.04 && yMid < h * 0.62 && topLines.length < 7) {
         topLines.push(line);
       }
-      if (yMid > h * 0.38 && yMid <= h * 1.04 && botLines.length < 6) {
+      if (yMid > h * 0.38 && yMid <= h * 1.04 && botLines.length < 7) {
         botLines.push(line);
       }
-    } else if (deg <= 35 || deg >= 145) {
+    } else if (deg <= 42 || deg >= 138) {
       const cosT = Math.cos(line.theta);
       if (Math.abs(cosT) < 0.2) continue;
       const xMid = (line.rho - h * 0.5 * Math.sin(line.theta)) / cosT;
-      if (xMid >= -w * 0.04 && xMid < w * 0.58 && leftLines.length < 6) {
+      if (xMid >= -w * 0.04 && xMid < w * 0.58 && leftLines.length < 7) {
         leftLines.push(line);
       }
-      if (xMid > w * 0.42 && xMid <= w * 1.04 && rightLines.length < 6) {
+      if (xMid > w * 0.42 && xMid <= w * 1.04 && rightLines.length < 7) {
         rightLines.push(line);
       }
     }
@@ -536,15 +840,20 @@ function extractQuadsFromMask(bin: Uint8Array, w: number, h: number, maxComps = 
 }
 
 /**
- * Dual-Cue Closed-Paper Segmentation:
- * 1. Shadow-Immune Chromaticity Neutrality Mask (unites shadowed + sunlit white paper into ONE
- *    connected region while cleanly rejecting sunlit light-beige/wooden desks!)
- * 2. Classic Closed-Brightness & Border-Contrast Mask (handles white paper on dark neutral gray/black pads)
+ * Multi-Cue Closed-Paper & Foreground-Background Segmentation:
+ * 1. Minimum Barrier Distance (MBD) in CIE Lab space (separates paper from multi-colored/cluttered
+ *    backgrounds like white laptop stands + wooden desks + mousepads + dark floors simultaneously!)
+ * 2. Multi-Zone Border-Palette vs Center-Paper Prototype in CIE Lab (works on warm 3000K lamp light,
+ *    cool blue shadows, cream/yellow paper, and white paper alike!)
+ * 3. Shadow-Immune Chromaticity Neutrality Mask (fast extra cue for white paper on warm wood)
  */
 function findClosedPaperCandidates(
-  closedR: Float32Array,
-  closedG: Float32Array,
-  closedB: Float32Array,
+  cL: Float32Array,
+  cA: Float32Array,
+  cB: Float32Array,
+  mbdMap: Float32Array,
+  mbdSelectiveMap: Float32Array,
+  paperProto: LabColor,
   satArr: Float32Array,
   warmArr: Float32Array,
   w: number,
@@ -552,131 +861,266 @@ function findClosedPaperCandidates(
 ): QuadCorners[] {
   const n = w * h;
   const results: QuadCorners[] = [];
+  const fastMode = Math.max(w, h) <= 210;
 
-  // --- Cue A: Shadow-Immune Neutral Paper Segmentation ---
-  // Neutral paper (even in dark shadow!) has low saturation & near-zero R-B warmth,
-  // whereas beige/wood/colored desks have noticeably higher saturation & warm R-B shift.
+  // --- Cue A: Minimum Barrier Distance (MBD) Salient Document Segmentation ---
+  const mbdMaps = mbdSelectiveMap === mbdMap ? [mbdMap] : [mbdMap, mbdSelectiveMap];
+  const mbdMults = fastMode ? [0.92] : [1.0, 0.78];
+  for (const map of mbdMaps) {
+    const mbdU8 = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      mbdU8[p] = Math.max(0, Math.min(255, Math.round(map[p] * 2.55)));
+    }
+    const otsuMbd = computeOtsuThreshold(mbdU8);
+    for (const mult of mbdMults) {
+      const thresh = Math.max(22, Math.round(otsuMbd * mult));
+      const rawBin = new Uint8Array(n);
+      for (let p = 0; p < n; p++) rawBin[p] = mbdU8[p] >= thresh ? 1 : 0;
+      const cleanBin = closeBinaryMask(rawBin, w, h);
+      results.push(...extractQuadsFromMask(cleanBin, w, h, 2));
+    }
+  }
+
+  // --- Cue B: Multi-Zone Border Palette vs Center Paper Prototype in CIE Lab ---
+  const band = Math.max(3, Math.round(Math.min(w, h) * 0.05));
+  const zoneDefs: Array<[number, number, number, number]> = [
+    [0, Math.floor(w * 0.34), 0, band],
+    [Math.floor(w * 0.33), Math.floor(w * 0.67), 0, band],
+    [Math.floor(w * 0.66), w, 0, band],
+    [0, Math.floor(w * 0.34), h - band, h],
+    [Math.floor(w * 0.33), Math.floor(w * 0.67), h - band, h],
+    [Math.floor(w * 0.66), w, h - band, h],
+    [0, band, Math.floor(h * 0.25), Math.floor(h * 0.75)],
+    [w - band, w, Math.floor(h * 0.25), Math.floor(h * 0.75)],
+  ];
+
+  const allZoneProtos: LabColor[] = [];
+  for (const [x0, x1, y0, y1] of zoneDefs) {
+    const ls: number[] = [];
+    const as: number[] = [];
+    const bs: number[] = [];
+    for (let y = y0; y < y1; y++) {
+      const row = y * w;
+      for (let x = x0; x < x1; x++) {
+        const p = row + x;
+        ls.push(cL[p]);
+        as.push(cA[p]);
+        bs.push(cB[p]);
+      }
+    }
+    if (ls.length > 0) {
+      allZoneProtos.push({ L: medianOf(ls), a: medianOf(as), b: medianOf(bs) });
+    }
+  }
+
+  // Keep background zones distinct from center paper if at least 3 distinct zones exist
+  const distinctBgZones = allZoneProtos.filter(
+    (z) => labDist(z.L, z.a, z.b, paperProto.L, paperProto.a, paperProto.b) > 10
+  );
+  const bgZones = distinctBgZones.length >= 3 ? distinctBgZones : allZoneProtos;
+
+  if (bgZones.length > 0) {
+    const rawScore = new Float32Array(n);
+    let minS = Infinity;
+    let maxS = -Infinity;
+    for (let p = 0; p < n; p++) {
+      const L = cL[p];
+      const a = cA[p];
+      const b = cB[p];
+      let minBgDist = Infinity;
+      for (let z = 0; z < bgZones.length; z++) {
+        const bg = bgZones[z];
+        const d = labDist(L, a, b, bg.L, bg.a, bg.b);
+        if (d < minBgDist) minBgDist = d;
+      }
+      const paperDist = labDist(L, a, b, paperProto.L, paperProto.a, paperProto.b);
+      const s = minBgDist * 1.05 - paperDist * 0.85 + mbdSelectiveMap[p] * 0.22;
+      rawScore[p] = s;
+      if (s < minS) minS = s;
+      if (s > maxS) maxS = s;
+    }
+
+    const range = Math.max(1, maxS - minS);
+    const scoreU8 = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      scoreU8[p] = Math.round(((rawScore[p] - minS) / range) * 255);
+    }
+
+    const otsu = computeOtsuThreshold(scoreU8);
+    const zeroThresh = Math.max(16, Math.min(240, Math.round(((0 - minS) / range) * 255)));
+    for (const thresh of [otsu, zeroThresh]) {
+      const rawBin = new Uint8Array(n);
+      for (let p = 0; p < n; p++) rawBin[p] = scoreU8[p] >= thresh ? 1 : 0;
+      const cleanBin = closeBinaryMask(rawBin, w, h);
+      results.push(...extractQuadsFromMask(cleanBin, w, h, 2));
+    }
+  }
+
+  // --- Cue C: Shadow-Immune Neutral Paper Segmentation (backup for white paper on warm beige wood) ---
   const neutralMasks: Array<{ maxSat: number; maxAbsWarm: number }> = [
-    { maxSat: 0.078, maxAbsWarm: 0.028 },
-    { maxSat: 0.104, maxAbsWarm: 0.038 },
+    { maxSat: 0.085, maxAbsWarm: 0.036 },
+    { maxSat: 0.12, maxAbsWarm: 0.055 },
   ];
   for (const cfg of neutralMasks) {
     const bin = new Uint8Array(n);
     for (let p = 0; p < n; p++) {
-      const lum = closedR[p] * 0.299 + closedG[p] * 0.587 + closedB[p] * 0.114;
-      if (lum > 55 && satArr[p] <= cfg.maxSat && Math.abs(warmArr[p]) <= cfg.maxAbsWarm) {
+      if (cL[p] > 28 && satArr[p] <= cfg.maxSat && Math.abs(warmArr[p]) <= cfg.maxAbsWarm) {
         bin[p] = 1;
       }
     }
-    results.push(...extractQuadsFromMask(bin, w, h, 3));
-  }
-
-  // --- Cue B: Brightness + Border-Color Distance Segmentation (for neutral dark desks) ---
-  let bgR = 0;
-  let bgG = 0;
-  let bgB = 0;
-  let bgCnt = 0;
-  const band = Math.max(2, Math.round(Math.min(w, h) * 0.04));
-  for (let y = 0; y < h; y++) {
-    const onRow = y < band || y >= h - band;
-    for (let x = 0; x < w; x++) {
-      if (!onRow && x >= band && x < w - band) continue;
-      const p = y * w + x;
-      bgR += closedR[p];
-      bgG += closedG[p];
-      bgB += closedB[p];
-      bgCnt++;
-    }
-  }
-  if (bgCnt > 0) {
-    bgR /= bgCnt;
-    bgG /= bgCnt;
-    bgB /= bgCnt;
-  }
-
-  const rawScore = new Float32Array(n);
-  let minS = Infinity;
-  let maxS = -Infinity;
-  for (let p = 0; p < n; p++) {
-    const r = closedR[p];
-    const g = closedG[p];
-    const b = closedB[p];
-    const lum = r * 0.299 + g * 0.587 + b * 0.114;
-    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-    const colDist = Math.hypot(r - bgR, g - bgG, b - bgB);
-    const s = lum * 0.72 - chroma * 1.15 + colDist * 0.65;
-    rawScore[p] = s;
-    if (s < minS) minS = s;
-    if (s > maxS) maxS = s;
-  }
-
-  const range = Math.max(1, maxS - minS);
-  const scoreU8 = new Uint8Array(n);
-  for (let p = 0; p < n; p++) {
-    scoreU8[p] = Math.round(((rawScore[p] - minS) / range) * 255);
-  }
-
-  const otsu = computeOtsuThreshold(scoreU8);
-  for (const mult of [1.0, 0.88]) {
-    const thresh = Math.max(20, Math.round(otsu * mult));
-    const bin = new Uint8Array(n);
-    for (let p = 0; p < n; p++) bin[p] = scoreU8[p] >= thresh ? 1 : 0;
-    results.push(...extractQuadsFromMask(bin, w, h, 2));
+    results.push(...extractQuadsFromMask(closeBinaryMask(bin, w, h), w, h, 2));
   }
 
   return results;
 }
 
+const SCRATCH_GRID_N = 36;
+const SCRATCH_L = new Float32Array(SCRATCH_GRID_N);
+const SCRATCH_A = new Float32Array(SCRATCH_GRID_N);
+const SCRATCH_B = new Float32Array(SCRATCH_GRID_N);
+const SCRATCH_IDX = new Uint8Array(SCRATCH_GRID_N);
+
 /**
- * Multi-Cue Document Quad Scorer (Shadow-Split Immune + Document-Ink Aware):
- * 1. Oriented Canny edge continuity along ALL 4 sides
- * 2. Both RGB luminance AND shadow-immune chromaticity/warmth step across all 4 borders
- * 3. Cast-shadow cut penalty: rejects sides that slice through uniform neutral white paper
- * 4. Interior paper neutrality & printed-ink presence (distinguishes real documents from blank desks/printers)
+ * Multi-Cue Adaptive Document Quad Scorer (CIE Lab + MBD Saliency + Interior Homogeneity):
+ * 1. Oriented Canny edge continuity along all 4 sides
+ * 2. Perceptual CIE Lab color step (ΔE) across visible borders (works for white, warm-lit, cool-shaded & cream paper!)
+ * 3. Minimum Barrier Distance foreground-vs-background separation (rejects white laptop stands / clutter on edges!)
+ * 4. Interior paper-base homogeneity with chroma outlier guard (rejects quads leaking onto desk/mousepad/floor)
+ * 5. Anti-internal-table, anti-shadow-cut & anti-fake-frame-border penalties
+ * 6. Printed-ink density bonus (distinguishes real documents from blank desk patches)
  */
 function scoreRealDocumentQuad(
   q: QuadCorners,
   edges: Uint8Array,
   gxArr: Float32Array,
   gyArr: Float32Array,
-  closedR: Float32Array,
-  closedG: Float32Array,
-  closedB: Float32Array,
-  satArr: Float32Array,
-  warmArr: Float32Array,
+  cL: Float32Array,
+  cA: Float32Array,
+  cB: Float32Array,
+  mbdFull: Float32Array,
+  mbdSelective: Float32Array,
   inkMap: Float32Array,
   w: number,
   h: number
 ): number {
   const area = quadArea(q);
   if (
-    area < 0.08 ||
+    area < 0.07 ||
     area > 0.96 ||
-    dist(q[0], q[1]) < 0.16 ||
-    dist(q[2], q[3]) < 0.16 ||
-    dist(q[0], q[3]) < 0.16 ||
-    dist(q[1], q[2]) < 0.16
+    dist(q[0], q[1]) < 0.15 ||
+    dist(q[2], q[3]) < 0.15 ||
+    dist(q[0], q[3]) < 0.15 ||
+    dist(q[1], q[2]) < 0.15
   ) {
     return -1;
   }
 
-  let cx = 0;
-  let cy = 0;
-  for (const pt of q) {
-    cx += pt.x;
-    cy += pt.y;
-  }
-  cx *= 0.25;
-  cy *= 0.25;
-
-  const sideCovs: number[] = [];
-  let totalContrast = 0;
-  let totalChromaStep = 0;
-  let totalInLum = 0;
-  let totalBorderStep = 0;
-  let shadowCutPenalty = 0;
   let borderTouchCount = 0;
+  for (let sIdx = 0; sIdx < 4; sIdx++) {
+    const a = q[sIdx];
+    const b = q[(sIdx + 1) % 4];
+    if (
+      (a.x < 0.02 && b.x < 0.02) ||
+      (a.x > 0.98 && b.x > 0.98) ||
+      (a.y < 0.02 && b.y < 0.02) ||
+      (a.y > 0.98 && b.y > 0.98)
+    ) {
+      borderTouchCount++;
+    }
+  }
+  if (borderTouchCount >= 3) return -1;
+
+  // Use full-perimeter MBD for interior quads (gives 0 to monitor stands/clutter touching borders);
+  // use selective MBD only when the candidate itself hugs 1-2 frame borders.
+  const mbdMap = borderTouchCount === 0 ? mbdFull : mbdSelective;
+
+  const cx = (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25;
+  const cy = (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25;
+
+  // 1. Sample 6x6 interior grid with ZERO heap allocations
+  const gridN = 6;
+  let mbdInSum = 0;
+  let inkSum = 0;
+  let count = 0;
+  for (let gy = 1; gy <= gridN; gy++) {
+    const v = gy / (gridN + 1);
+    const lx = q[0].x * (1 - v) + q[3].x * v;
+    const ly = q[0].y * (1 - v) + q[3].y * v;
+    const rx = q[1].x * (1 - v) + q[2].x * v;
+    const ry = q[1].y * (1 - v) + q[2].y * v;
+    for (let gx = 1; gx <= gridN; gx++) {
+      const u = gx / (gridN + 1);
+      const sx = Math.max(0, Math.min(w - 1, ((lx * (1 - u) + rx * u) * w + 0.5) | 0));
+      const sy = Math.max(0, Math.min(h - 1, ((ly * (1 - u) + ry * u) * h + 0.5) | 0));
+      const p = sy * w + sx;
+      SCRATCH_L[count] = cL[p];
+      SCRATCH_A[count] = cA[p];
+      SCRATCH_B[count] = cB[p];
+      SCRATCH_IDX[count] = count;
+      mbdInSum += mbdMap[p];
+      inkSum += inkMap[p];
+      count++;
+    }
+  }
+
+  // Insertion sort indices by descending L (36 elements -> ~200ns, 0 GC)
+  for (let i = 1; i < count; i++) {
+    const key = SCRATCH_IDX[i];
+    const keyL = SCRATCH_L[key];
+    let j = i - 1;
+    while (j >= 0 && SCRATCH_L[SCRATCH_IDX[j]] < keyL) {
+      SCRATCH_IDX[j + 1] = SCRATCH_IDX[j];
+      j--;
+    }
+    SCRATCH_IDX[j + 1] = key;
+  }
+
+  // Brightest 60% trimmed mean gives the true paper base even on dense printed documents / dark banners
+  const topK = Math.max(6, Math.ceil(count * 0.6));
+  let pLSum = 0;
+  let pASum = 0;
+  let pBSum = 0;
+  for (let i = 0; i < topK; i++) {
+    const idx = SCRATCH_IDX[i];
+    pLSum += SCRATCH_L[idx];
+    pASum += SCRATCH_A[idx];
+    pBSum += SCRATCH_B[idx];
+  }
+  const paperL = pLSum / topK;
+  const paperA = pASum / topK;
+  const paperB = pBSum / topK;
+
+  // Reject dark non-paper regions (black mousepads / chairs / dark voids)
+  if (paperL < 34) return -1;
+
+  let spreadSum = 0;
+  let outlierCount = 0;
+  for (let i = 0; i < count; i++) {
+    const sL = SCRATCH_L[i];
+    const sA = SCRATCH_A[i];
+    const sB = SCRATCH_B[i];
+    const d = labDist(sL, sA, sB, paperL, paperA, paperB);
+    const chromaDiff = Math.hypot(sA - paperA, sB - paperB);
+    spreadSum += d;
+    // Flag warm/colored desk leakage via chromaDiff while tolerating neutral cast shadows on paper
+    if (d > 16 || chromaDiff > 8.0) outlierCount++;
+  }
+  const avgSpread = spreadSum / count;
+  const outlierFrac = outlierCount / count;
+  const avgMbdIn = mbdInSum / count;
+  const avgInk = inkSum / count;
+
+  // 2. Evaluate all 4 sides: oriented edge continuity, Lab contrast, MBD separation & anti-cut penalty
+  const sideCovs: number[] = [];
+  let visibleSideCount = 0;
+  let totalLabStep = 0;
+  let totalLumStep = 0;
+  let totalMbdOut = 0;
+  let internalCutPenalty = 0;
+  let borderNonPaperPenalty = 0;
   const samples = 20;
+  const stepNear = Math.max(3, Math.round(Math.min(w, h) * 0.026));
+  const stepFar = Math.max(5, Math.round(Math.min(w, h) * 0.05));
 
   for (let sIdx = 0; sIdx < 4; sIdx++) {
     const a = q[sIdx];
@@ -698,21 +1142,33 @@ function scoreRealDocumentQuad(
       (a.x > 0.98 && b.x > 0.98) ||
       (a.y < 0.02 && b.y < 0.02) ||
       (a.y > 0.98 && b.y > 0.98);
-    if (onImageBorder) borderTouchCount++;
 
     let edgeHits = 0;
-    let sideStep = 0;
-    let sideColorStep = 0;
-    let sideChromaStep = 0;
-    let shadowLikeSamples = 0;
+    let sideLabSum = 0;
+    let sideLumSum = 0;
+    let sideMbdOutSum = 0;
+    let samePaperOutHits = 0;
+    let shadowCutHits = 0;
     let outInkHits = 0;
+    let borderNonPaperInHits = 0;
 
     for (let k = 1; k < samples; k++) {
       const t = k / samples;
       const px = (a.x + dx * t) * w;
       const py = (a.y + dy * t) * h;
 
-      // 1. Check oriented Canny edge within ±3px along normal
+      const inX = Math.max(0, Math.min(w - 1, Math.round(px - nx * stepNear)));
+      const inY = Math.max(0, Math.min(h - 1, Math.round(py - ny * stepNear)));
+      const inP = inY * w + inX;
+
+      if (onImageBorder) {
+        // A legitimate border-hugging side must have actual paper right inside that border, NOT desk/monitor!
+        const inToPaper = labDist(cL[inP], cA[inP], cB[inP], paperL, paperA, paperB);
+        if (inToPaper > 11.5) borderNonPaperInHits++;
+        continue;
+      }
+
+      // Oriented Canny edge within ±3px along normal
       let hit = false;
       for (let off = -3; off <= 3 && !hit; off++) {
         const ex = Math.max(0, Math.min(w - 1, Math.round(px + nx * off)));
@@ -722,124 +1178,108 @@ function scoreRealDocumentQuad(
           const gLen = Math.hypot(gxArr[p], gyArr[p]);
           if (gLen > 1e-3) {
             const align = Math.abs((gxArr[p] * nx + gyArr[p] * ny) / gLen);
-            if (align >= 0.80) hit = true;
+            if (align >= 0.78) hit = true;
           }
         }
       }
       if (hit) edgeHits++;
 
-      // 2. Inside vs outside step on closed RGB + shadow-invariant chromaticity
-      const stepPx = Math.max(4, Math.round(Math.min(w, h) * 0.03));
-      const inX = Math.max(0, Math.min(w - 1, Math.round(px - nx * stepPx)));
-      const inY = Math.max(0, Math.min(h - 1, Math.round(py - ny * stepPx)));
-      const outX = Math.max(0, Math.min(w - 1, Math.round(px + nx * stepPx)));
-      const outY = Math.max(0, Math.min(h - 1, Math.round(py + ny * stepPx)));
-      const inP = inY * w + inX;
+      const outX = Math.max(0, Math.min(w - 1, Math.round(px + nx * stepNear)));
+      const outY = Math.max(0, Math.min(h - 1, Math.round(py + ny * stepNear)));
+      const outFarX = Math.max(0, Math.min(w - 1, Math.round(px + nx * stepFar)));
+      const outFarY = Math.max(0, Math.min(h - 1, Math.round(py + ny * stepFar)));
+
       const outP = outY * w + outX;
+      const outFarP = outFarY * w + outFarX;
 
-      const inLum = closedR[inP] * 0.299 + closedG[inP] * 0.587 + closedB[inP] * 0.114;
-      const outLum = closedR[outP] * 0.299 + closedG[outP] * 0.587 + closedB[outP] * 0.114;
-      totalInLum += inLum;
-      sideStep += inLum - outLum;
-      sideColorStep += Math.hypot(
-        closedR[inP] - closedR[outP],
-        closedG[inP] - closedG[outP],
-        closedB[inP] - closedB[outP]
-      );
+      const dE = labDist(cL[inP], cA[inP], cB[inP], cL[outP], cA[outP], cB[outP]);
+      const dEFar = labDist(cL[inP], cA[inP], cB[inP], cL[outFarP], cA[outFarP], cB[outFarP]);
+      sideLabSum += Math.max(dE, dEFar * 0.85);
+      sideLumSum += cL[inP] - cL[outP];
+      sideMbdOutSum += mbdMap[outP];
 
-      const dSat = satArr[outP] - satArr[inP]; // desk usually more saturated than white paper
-      const dWarm = Math.abs(warmArr[inP] - warmArr[outP]);
-      const chromaDiff = Math.max(0, dSat) * 260 + dWarm * 420;
-      sideChromaStep += chromaDiff;
-
-      // Detect cast-shadow cutting across the middle of a neutral white sheet!
-      if (
-        !onImageBorder &&
-        satArr[inP] < 0.095 &&
-        satArr[outP] < 0.095 &&
-        dWarm < 0.022 &&
-        outLum > 70 &&
-        Math.abs(inLum - outLum) > 22
-      ) {
-        shadowLikeSamples++;
+      // Check if IDENTICAL paper continues outside (internal table line / box) without penalizing white-on-near-white desks
+      const outToPaper = labDist(cL[outFarP], cA[outFarP], cB[outFarP], paperL, paperA, paperB);
+      const lumDropFar = cL[inP] - cL[outFarP];
+      if (outToPaper < 6.0 && dEFar < 5.0 && lumDropFar < 3.0) {
+        samePaperOutHits++;
       }
-      if (!onImageBorder && inkMap[outP] > 14 && satArr[outP] < 0.1) {
+      // Check cast-shadow cutting through same-chromaticity paper (same a,b, only L shifts)
+      const chromaDiff = Math.hypot(cA[inP] - cA[outP], cB[inP] - cB[outP]);
+      if (chromaDiff < 3.2 && cL[outP] > 32 && Math.abs(cL[inP] - cL[outP]) > 9 && outToPaper < 18) {
+        shadowCutHits++;
+      }
+      if (inkMap[outP] > 14 && outToPaper < 10) {
         outInkHits++;
       }
     }
 
     const nS = samples - 1;
-    const cov = onImageBorder ? 0.32 : edgeHits / nS;
-    sideCovs.push(cov);
-    totalBorderStep += sideStep / nS;
-    totalContrast += sideColorStep / nS;
-    totalChromaStep += sideChromaStep / nS;
-
-    // Heavily penalize sides that slice right through a cast shadow on the same white paper
-    if (shadowLikeSamples / nS > 0.45) {
-      shadowCutPenalty += 26;
-    }
-    // Also penalize cutting off printed text on neutral paper just outside the border!
-    if (outInkHits / nS > 0.22) {
-      shadowCutPenalty += 14;
-    }
-  }
-
-  // Sample 5x5 interior grid: check paper chromatic neutrality & real document text density
-  let interiorNeutralCount = 0;
-  let interiorNonPaperCount = 0;
-  let interiorInkSum = 0;
-  const gridN = 5;
-  for (let gy = 1; gy <= gridN; gy++) {
-    const v = gy / (gridN + 1);
-    const lx = q[0].x * (1 - v) + q[3].x * v;
-    const ly = q[0].y * (1 - v) + q[3].y * v;
-    const rx = q[1].x * (1 - v) + q[2].x * v;
-    const ry = q[1].y * (1 - v) + q[2].y * v;
-    for (let gx = 1; gx <= gridN; gx++) {
-      const u = gx / (gridN + 1);
-      const sx = Math.max(0, Math.min(w - 1, Math.round((lx * (1 - u) + rx * u) * w)));
-      const sy = Math.max(0, Math.min(h - 1, Math.round((ly * (1 - u) + ry * u) * h)));
-      const p = sy * w + sx;
-      if (satArr[p] < 0.115 && Math.abs(warmArr[p]) < 0.042) {
-        interiorNeutralCount++;
-      } else if (satArr[p] > 0.135) {
-        interiorNonPaperCount++;
+    if (onImageBorder) {
+      sideCovs.push(0.24);
+      if (borderNonPaperInHits / nS > 0.35) {
+        borderNonPaperPenalty += 30;
       }
-      interiorInkSum += inkMap[p];
+    } else {
+      visibleSideCount++;
+      sideCovs.push(edgeHits / nS);
+      totalLabStep += sideLabSum / nS;
+      totalLumStep += sideLumSum / nS;
+      totalMbdOut += sideMbdOutSum / nS;
+
+      if (samePaperOutHits / nS > 0.5) {
+        internalCutPenalty += 26;
+      } else if (shadowCutHits / nS > 0.55) {
+        internalCutPenalty += 18;
+      }
+      if (outInkHits / nS > 0.25) {
+        internalCutPenalty += 12;
+      }
     }
   }
-  const gridTotal = gridN * gridN;
-  const neutralFrac = interiorNeutralCount / gridTotal;
-  const nonPaperFrac = interiorNonPaperCount / gridTotal;
-  const avgInk = interiorInkSum / gridTotal;
+
+  if (visibleSideCount === 0) return -1;
 
   const minCov = Math.min(...sideCovs);
   const avgCov = (sideCovs[0] + sideCovs[1] + sideCovs[2] + sideCovs[3]) * 0.25;
-  const avgInLum = totalInLum / (4 * (samples - 1));
-  const avgColorStep = totalContrast * 0.25;
-  const avgChromaStep = totalChromaStep * 0.25;
-  const avgLumStep = totalBorderStep * 0.25;
+  const invVis = 1 / visibleSideCount;
+  const avgLabStep = totalLabStep * invVis;
+  const avgLumStep = totalLumStep * invVis;
+  const avgMbdOut = totalMbdOut * invVis;
+  const mbdContrast = avgMbdIn - avgMbdOut;
 
-  // Reject quads with very weak edge coverage, dark non-paper interiors, or full-frame default fallback
-  if (avgCov < 0.24 || minCov < 0.10 || avgInLum < 72 || borderTouchCount >= 3) return -1;
+  // Reject quads with very weak edge support
+  if (avgCov < 0.22 || minCov < 0.08) return -1;
 
-  const edgeScore = avgCov * 52 + minCov * 42;
-  const contrastScore = Math.min(
-    36,
-    avgColorStep * 0.24 + Math.max(0, avgLumStep) * 0.18 + avgChromaStep * 0.65
-  );
-  const purityScore = neutralFrac * 18 - nonPaperFrac * 34;
+  const edgeScore = avgCov * 50 + minCov * 40;
+  const contrastScore = Math.min(38, avgLabStep * 1.1 + Math.max(0, avgLumStep) * 0.45);
+  const mbdScore = Math.max(-18, Math.min(34, mbdContrast * 0.62));
+  const homogeneityScore = Math.max(-32, 22 - avgSpread * 1.35 - outlierFrac * 40);
   const inkBonus = Math.min(12, avgInk * 0.45);
   const centerBonus = (1 - Math.hypot(cx - 0.5, cy - 0.5)) * 10;
   const areaScore = Math.sqrt(area) * 14;
+  // Modest preference for real interior paper edges over synthetic image-border fallbacks
+  const borderTouchPenalty = borderTouchCount * 10 + borderNonPaperPenalty;
+  // Penalize dark embedded boxes/photos sitting inside a much brighter background
+  const darkerThanBgPenalty = avgLumStep < -14 ? Math.min(35, (-avgLumStep - 14) * 1.4) : 0;
 
-  return edgeScore + contrastScore + purityScore + inkBonus + centerBonus + areaScore - shadowCutPenalty;
+  return (
+    edgeScore +
+    contrastScore +
+    mbdScore +
+    homogeneityScore +
+    inkBonus +
+    centerBonus +
+    areaScore -
+    internalCutPenalty -
+    borderTouchPenalty -
+    darkerThanBgPenalty
+  );
 }
 
 /**
  * Full detection API returning corners, whether a genuine document was found, and confidence 0..1.
- * Pass `maxSide = 144` for blazing-fast ~15fps live camera tracking, or `220` for photo inspection.
+ * Pass `maxSide = 144` for blazing-fast ~15fps live camera tracking, or `220..280` for photo inspection.
  */
 export function detectDocumentCornersDetailed(
   sourceCanvas: HTMLCanvasElement,
@@ -881,32 +1321,47 @@ export function detectDocumentCornersDetailed(
   const cG = gaussian3x3(morphCloseChannel(gRaw, w, h, closeR), w, h);
   const cB = gaussian3x3(morphCloseChannel(bRaw, w, h, closeR), w, h);
 
-  // Compute shadow-invariant chromaticity maps & printed-ink density map
+  // Convert closed RGB -> perceptual CIE Lab + chromaticity & printed-ink maps
+  const cL = new Float32Array(n);
+  const cA = new Float32Array(n);
+  const cBb = new Float32Array(n);
+  const aScaled = new Float32Array(n);
+  const bScaled = new Float32Array(n);
   const satArr = new Float32Array(n);
   const warmArr = new Float32Array(n);
-  const warmScaled = new Float32Array(n);
-  const satScaled = new Float32Array(n);
   const inkMap = new Float32Array(n);
 
   for (let p = 0; p < n; p++) {
     const r = cR[p];
     const g = cG[p];
     const b = cB[p];
+    const lab = rgbToLab(r, g, b);
+    cL[p] = lab.L;
+    cA[p] = lab.a;
+    cBb[p] = lab.b;
+    // Scale Lab chroma channels to match luminance gradient dynamic range
+    aScaled[p] = lab.a * 3.4;
+    bScaled[p] = lab.b * 3.4;
+
     const mx = Math.max(r, g, b);
     const mn = Math.min(r, g, b);
     const sum = Math.max(18, r + g + b);
-    const sat = mx > 12 ? (mx - mn) / mx : 0;
-    const warm = (r - b) / sum;
-    satArr[p] = sat;
-    warmArr[p] = warm;
-    // Scaled to match RGB dynamic range so white-on-beige edges pop cleanly even in shadow!
-    warmScaled[p] = warm * 1050;
-    satScaled[p] = sat * 520;
+    satArr[p] = mx > 12 ? (mx - mn) / mx : 0;
+    warmArr[p] = (r - b) / sum;
     const closedLum = r * 0.299 + g * 0.587 + b * 0.114;
     inkMap[p] = Math.max(0, closedLum - rawLum[p]);
   }
 
-  // 2. Multi-channel Color + Shadow-Immune Chromaticity Sobel gradient
+  // 2. Minimum Barrier Distance (MBD) foreground-vs-background saliency maps in CIE Lab
+  const paperProto = estimateCenterPaperPrototype(cL, cA, cBb, w, h);
+  const mbdSelectiveRes = computeMinimumBarrierMap(cL, cA, cBb, w, h, paperProto);
+  const mbdSelective = mbdSelectiveRes.map;
+  // Skip redundant full-perimeter MBD when selective mode already seeded the full perimeter (~90% of images)
+  const mbdFull = mbdSelectiveRes.usedSelective
+    ? computeMinimumBarrierMap(cL, cA, cBb, w, h).map
+    : mbdSelective;
+
+  // 3. Multi-channel Perceptual CIE Lab + RGB Sobel gradient (pure physical image edges, no MBD noise amplification)
   const mag = new Float32Array(n);
   const gxArr = new Float32Array(n);
   const gyArr = new Float32Array(n);
@@ -921,7 +1376,15 @@ export function detectDocumentCornersDetailed(
 
       for (let ch = 0; ch < 5; ch++) {
         const arr =
-          ch === 0 ? cR : ch === 1 ? cG : ch === 2 ? cB : ch === 3 ? warmScaled : satScaled;
+          ch === 0
+            ? cR
+            : ch === 1
+              ? cG
+              : ch === 2
+                ? cB
+                : ch === 3
+                  ? aScaled
+                  : bScaled;
         const gx =
           -arr[p - w - 1] +
           arr[p - w + 1] -
@@ -949,7 +1412,7 @@ export function detectDocumentCornersDetailed(
     }
   }
 
-  // 3. Canny 4-direction Non-Maximum Suppression
+  // 4. Canny 4-direction Non-Maximum Suppression
   const nms = new Float32Array(n);
   const nonZeroMags: number[] = [];
   for (let y = 2; y < h - 2; y++) {
@@ -987,8 +1450,8 @@ export function detectDocumentCornersDetailed(
     return { corners: DEFAULT_INSET_CORNERS, found: false, confidence: 0 };
   }
   nonZeroMags.sort((a, b) => a - b);
-  const highT = Math.max(18, nonZeroMags[Math.floor(nonZeroMags.length * 0.83)]);
-  const lowT = highT * 0.4;
+  const highT = Math.max(15, nonZeroMags[Math.floor(nonZeroMags.length * 0.78)]);
+  const lowT = highT * 0.38;
 
   // Hysteresis thresholding
   const edges = new Uint8Array(n);
@@ -1021,9 +1484,20 @@ export function detectDocumentCornersDetailed(
   }
   for (let p = 0; p < n; p++) edges[p] = edges[p] === 2 ? 1 : 0;
 
-  // 4. Collect candidates from BOTH Chromaticity-Hough & Shadow-Immune Closed-Paper Segmentation
+  // 5. Collect candidates from MBD Saliency + Multi-Zone Lab Segmentation + Neutral Mask + Lab Hough
+  const segQuads = findClosedPaperCandidates(
+    cL,
+    cA,
+    cBb,
+    mbdFull,
+    mbdSelective,
+    paperProto,
+    satArr,
+    warmArr,
+    w,
+    h
+  );
   const houghQuads = findHoughQuadCandidates(edges, mag, gxArr, gyArr, w, h);
-  const segQuads = findClosedPaperCandidates(cR, cG, cB, satArr, warmArr, w, h);
   const allCandidates = [...segQuads, ...houghQuads];
 
   let bestQuad: QuadCorners | null = null;
@@ -1035,11 +1509,11 @@ export function detectDocumentCornersDetailed(
       edges,
       gxArr,
       gyArr,
-      cR,
-      cG,
-      cB,
-      satArr,
-      warmArr,
+      cL,
+      cA,
+      cBb,
+      mbdFull,
+      mbdSelective,
       inkMap,
       w,
       h
@@ -1050,55 +1524,163 @@ export function detectDocumentCornersDetailed(
     }
   }
 
-  if (!bestQuad || bestScore < 44) {
+  if (!bestQuad || bestScore < 46) {
     return { corners: DEFAULT_INSET_CORNERS, found: false, confidence: 0 };
   }
 
   return {
     corners: bestQuad,
     found: true,
-    confidence: Math.max(0, Math.min(1, bestScore / 110)),
+    confidence: Math.max(0, Math.min(1, bestScore / 135)),
+  };
+}
+
+/**
+ * Adaptive CIE Lab interior paper color estimator on RGBA ImageData (brightest-half median
+ * of a 6x6 interior grid — ignores dark printed text and works for white, warm-lit & cream paper).
+ */
+function estimateQuadPaperLab(
+  quad: QuadCorners,
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number
+): LabColor {
+  const samples: LabColor[] = [];
+  const gridN = 6;
+  for (let gy = 1; gy <= gridN; gy++) {
+    const v = gy / (gridN + 1);
+    const lx = quad[0].x * (1 - v) + quad[3].x * v;
+    const ly = quad[0].y * (1 - v) + quad[3].y * v;
+    const rx = quad[1].x * (1 - v) + quad[2].x * v;
+    const ry = quad[1].y * (1 - v) + quad[2].y * v;
+    for (let gx = 1; gx <= gridN; gx++) {
+      const u = gx / (gridN + 1);
+      const sx = Math.max(0, Math.min(w - 1, Math.round((lx * (1 - u) + rx * u) * w)));
+      const sy = Math.max(0, Math.min(h - 1, Math.round((ly * (1 - u) + ry * u) * h)));
+      const idx = (sy * w + sx) * 4;
+      samples.push(rgbToLab(pixels[idx], pixels[idx + 1], pixels[idx + 2]));
+    }
+  }
+  samples.sort((u, v) => v.L - u.L);
+  const top = samples.slice(0, Math.max(6, Math.ceil(samples.length * 0.6)));
+  return {
+    L: medianOf(top.map((s) => s.L)),
+    a: medianOf(top.map((s) => s.a)),
+    b: medianOf(top.map((s) => s.b)),
   };
 }
 
 /**
  * Directional sub-pixel edge refiner (works at 960px for still photos and 200px for live preview).
- * Distinguishes true paper-to-desk / paper-to-shadow transitions from outer shadow-to-desk edges,
- * preventing warm wooden desks or drop shadows from leaking inside the cropped document.
+ * Uses an adaptive CIE Lab interior paper model + 3-point tangent-averaged strips so warm-lit,
+ * cool-shaded, and cream paper refine accurately while strictly rejecting internal printed table lines
+ * and outer cast-shadow edges.
  */
 export function refineQuadOnImageData(
   coarseCorners: QuadCorners,
   pixels: Uint8ClampedArray,
   w: number,
   h: number,
-  inwardTrimFrac = 0.0038
+  inwardTrimFrac = 0.0034
 ): QuadCorners {
   if (Math.min(w, h) < 48) return coarseCorners;
   const pts = coarseCorners.map((p) => ({ x: p.x * w, y: p.y * h }));
-  const radius = Math.min(42, Math.max(5, Math.round(Math.min(w, h) * 0.046)));
-  const offNear = Math.max(1, Math.round(Math.min(w, h) * 0.003));
-  const offFar = Math.max(2, Math.round(Math.min(w, h) * 0.0075));
-  const trimPx = Math.min(6, Math.max(0.6, Math.min(w, h) * inwardTrimFrac));
+  const minDim = Math.min(w, h);
+  const radius = Math.min(44, Math.max(6, Math.round(minDim * 0.048)));
+  const offNear = Math.max(1, Math.round(minDim * 0.0032));
+  const offFar = Math.max(3, Math.round(minDim * 0.0085));
+  const tangStep = Math.max(1, Math.round(minDim * 0.0035));
+  const trimPx = Math.min(5, Math.max(0.5, minDim * inwardTrimFrac));
 
-  const sampleStats = (sx: number, sy: number) => {
-    const ix = Math.max(0, Math.min(w - 1, Math.round(sx)));
-    const iy = Math.max(0, Math.min(h - 1, Math.round(sy)));
-    const idx = (iy * w + ix) * 4;
-    const r = pixels[idx];
-    const g = pixels[idx + 1];
-    const b = pixels[idx + 2];
-    const mx = Math.max(r, g, b);
-    const mn = Math.min(r, g, b);
-    const sat = mx > 12 ? (mx - mn) / mx : 0;
-    const warm = (r - b) / Math.max(18, r + g + b);
-    const lum = r * 0.299 + g * 0.587 + b * 0.114;
-    return { r, g, b, lum, sat, warm };
+  const paperLab = estimateQuadPaperLab(coarseCorners, pixels, w, h);
+  const labBuf = new Float32Array(12); // [in1(0..2), in2(3..5), out1(6..8), out2(9..11)]
+
+  // Zero-allocation 3-point tangent max-luma sampling ignores 1-2px dark text strokes near paper margins
+  const sampleStripLabInto = (sx: number, sy: number, tx: number, ty: number, offset: number): void => {
+    let bestR = 0;
+    let bestG = 0;
+    let bestB = 0;
+    let bestLum = -1;
+    for (let s = -1; s <= 1; s++) {
+      const ix = Math.max(0, Math.min(w - 1, (sx + s * tangStep * tx + 0.5) | 0));
+      const iy = Math.max(0, Math.min(h - 1, (sy + s * tangStep * ty + 0.5) | 0));
+      const idx = (iy * w + ix) * 4;
+      const r = pixels[idx];
+      const g = pixels[idx + 1];
+      const b = pixels[idx + 2];
+      const lum = r * 0.299 + g * 0.587 + b * 0.114;
+      if (lum > bestLum) {
+        bestLum = lum;
+        bestR = r;
+        bestG = g;
+        bestB = b;
+      }
+    }
+    rgbToLabOut(bestR, bestG, bestB, labBuf, offset);
   };
+
+  const scoreOffset = (x: number, y: number, d: number, nx: number, ny: number, tx: number, ty: number): number => {
+    const cx = x + d * nx;
+    const cy = y + d * ny;
+    if (cx < offFar + 1 || cy < offFar + 1 || cx >= w - offFar - 1 || cy >= h - offFar - 1) {
+      return -1;
+    }
+
+    sampleStripLabInto(cx + offNear * nx, cy + offNear * ny, tx, ty, 0);
+    sampleStripLabInto(cx + offFar * nx, cy + offFar * ny, tx, ty, 3);
+    sampleStripLabInto(cx - offNear * nx, cy - offNear * ny, tx, ty, 6);
+    sampleStripLabInto(cx - offFar * nx, cy - offFar * ny, tx, ty, 9);
+
+    const in1L = labBuf[0];
+    const in1A = labBuf[1];
+    const in1B = labBuf[2];
+    const in2L = labBuf[3];
+    const in2A = labBuf[4];
+    const in2B = labBuf[5];
+    const out1L = labBuf[6];
+    const out1A = labBuf[7];
+    const out1B = labBuf[8];
+    const out2L = labBuf[9];
+    const out2A = labBuf[10];
+    const out2B = labBuf[11];
+
+    const inL = (in1L + in2L) * 0.5;
+    const inA = (in1A + in2A) * 0.5;
+    const inB = (in1B + in2B) * 0.5;
+
+    // Reject if inside strip falls into dark void or non-paper background
+    if (inL < 28) return -1;
+    const inPaperDist = labDist(inL, inA, inB, paperLab.L, paperLab.a, paperLab.b);
+    const outFarPaperDist = labDist(out2L, out2A, out2B, paperLab.L, paperLab.a, paperLab.b);
+    if (inPaperDist > 26 && inPaperDist > outFarPaperDist) return -1;
+
+    // Reject outer shadow -> sunlit desk transition (inside is darker shadow, outside is desk)
+    if (out2L > inL + 8 && inPaperDist > outFarPaperDist + 4) return -1;
+
+    const edgeDeltaNear = labDist(in1L, in1A, in1B, out1L, out1A, out1B);
+    const edgeDeltaFar = labDist(in2L, in2A, in2B, out2L, out2A, out2B);
+
+    // Reject internal printed table/form rules where IDENTICAL paper resumes cleanly outside
+    if (outFarPaperDist < 5.0 && inPaperDist < 8.0 && edgeDeltaFar < 4.5 && in2L - out2L < 2.8) {
+      return -1;
+    }
+
+    const lumDrop = Math.max(0, in1L - out1L);
+    const leavePaperGain = Math.max(0, outFarPaperDist - inPaperDist);
+    const rawStrength =
+      edgeDeltaNear * 1.1 + edgeDeltaFar * 0.55 + leavePaperGain * 0.75 + lumDrop * 0.45;
+    const distPrior = 1 - (0.16 * Math.abs(d)) / radius + (0.03 * d) / radius;
+    return rawStrength * distPrior;
+  };
+
+  const coarseStep = radius > 16 ? 2 : 1;
 
   const lines = pts.map((a, side) => {
     const b = pts[(side + 1) % 4];
     const length = Math.max(1, dist(a, b));
     // Clockwise [TL, TR, BR, BL]: (nx, ny) points strictly INWARD (into the paper)
+    const tx = (b.x - a.x) / length;
+    const ty = (b.y - a.y) / length;
     const nx = (a.y - b.y) / length;
     const ny = (b.x - a.x) / length;
     const points: Point2D[] = [];
@@ -1107,68 +1689,39 @@ export function refineQuadOnImageData(
       const t = (k + 2) / 39;
       const x = a.x + t * (b.x - a.x);
       const y = a.y + t * (b.y - a.y);
-      let best = 14;
+      let best = 10;
       let shift = 0;
 
-      for (let d = -radius; d <= radius; d++) {
-        const cx = x + d * nx;
-        const cy = y + d * ny;
-        if (cx < offFar + 1 || cy < offFar + 1 || cx >= w - offFar - 1 || cy >= h - offFar - 1) {
-          continue;
-        }
-
-        const in1 = sampleStats(cx + offNear * nx, cy + offNear * ny);
-        const in2 = sampleStats(cx + offFar * nx, cy + offFar * ny);
-        const out1 = sampleStats(cx - offNear * nx, cy - offNear * ny);
-        const out2 = sampleStats(cx - offFar * nx, cy - offFar * ny);
-
-        const inLum = (in1.lum + in2.lum) * 0.5;
-        const outLum = (out1.lum + out2.lum) * 0.5;
-        const inSat = (in1.sat + in2.sat) * 0.5;
-        const outSat = (out1.sat + out2.sat) * 0.5;
-        const inWarm = (in1.warm + in2.warm) * 0.5;
-        const outWarm = (out1.warm + out2.warm) * 0.5;
-
-        // Reject candidate if the "inside" strip falls on warm wooden desk or dark non-paper gap
-        if (inLum < 64 || (inSat > 0.116 && inWarm > 0.025)) continue;
-
-        // Reject outer shadow -> sunlit desk transition (where inside is darker shadow & outside is bright desk)
-        if (outLum > inLum + 14 && outSat > 0.09) continue;
-
-        const lumDrop = Math.max(0, inLum - outLum);
-        const chromaJump =
-          Math.max(0, outSat - inSat) * 340 +
-          Math.max(0, Math.abs(outWarm) - Math.abs(inWarm)) * 520 +
-          Math.abs(inWarm - outWarm) * 180;
-        const rgbStep =
-          (Math.abs(in1.r - out1.r) +
-            Math.abs(in1.g - out1.g) +
-            Math.abs(in1.b - out1.b) +
-            Math.abs(in2.r - out2.r) +
-            Math.abs(in2.g - out2.g) +
-            Math.abs(in2.b - out2.b)) /
-          6;
-
-        const rawStrength =
-          lumDrop * 1.15 + chromaJump + (inLum >= outLum - 8 ? rgbStep * 0.25 : 0);
-        const distPrior = 1 - (0.18 * Math.abs(d)) / radius + (0.04 * d) / radius;
-        const score = rawStrength * distPrior;
-
+      for (let d = -radius; d <= radius; d += coarseStep) {
+        const score = scoreOffset(x, y, d, nx, ny, tx, ty);
         if (score > best) {
           best = score;
           shift = d;
         }
       }
-      if (best > 14) points.push({ x: t, y: shift });
+      // Fine ±1px pass around coarse peak for full sub-pixel accuracy at 2x speed
+      if (coarseStep > 1 && best > 10) {
+        for (const off of [-1, 1]) {
+          const d = shift + off;
+          if (d >= -radius && d <= radius) {
+            const score = scoreOffset(x, y, d, nx, ny, tx, ty);
+            if (score > best) {
+              best = score;
+              shift = d;
+            }
+          }
+        }
+      }
+      if (best > 10) points.push({ x: t, y: shift });
     }
 
     let inliers: Point2D[] = [];
-    const tol = Math.max(1.5, Math.min(2.6, Math.min(w, h) * 0.0032));
+    const tol = Math.max(1.5, Math.min(2.6, minDim * 0.0032));
     for (let i = 0; i < points.length; i++) {
       for (let j = i + 1; j < points.length; j++) {
         const p = points[i];
         const q = points[j];
-        if (q.x - p.x < 0.32) continue;
+        if (q.x - p.x < 0.3) continue;
         const slope = (q.y - p.y) / (q.x - p.x);
         const group = points.filter((v) => Math.abs(v.y - p.y - slope * (v.x - p.x)) < tol);
         if (group.length > inliers.length) inliers = group;
@@ -1203,7 +1756,7 @@ export function refineQuadOnImageData(
   const result: Point2D[] = [];
   for (let i = 0; i < 4; i++) {
     const p = intersectPolarLines(lines[(i + 3) % 4], lines[i]);
-    if (!p || dist(p, pts[i]) > 2.1 * radius) return coarseCorners;
+    if (!p || dist(p, pts[i]) > 2.2 * radius) return coarseCorners;
     result.push({ x: Math.max(0, Math.min(1, p.x / w)), y: Math.max(0, Math.min(1, p.y / h)) });
   }
   const quad = result as QuadCorners;
@@ -1227,10 +1780,9 @@ export function isFullFrameQuad(quad: QuadCorners): boolean {
  * Validates that a detected quadrilateral sits on a genuine physical paper boundary
  * rather than an internal printed table/form box inside a full-frame sheet of paper.
  *
- * Uses 3-point tangent max-luma sampling to ignore dark printed text near margins,
- * recognizes subtle light-desk contrast, chromaticity/warmth shifts, and asymmetric
- * paper-edge drop shadows (white paper on white/sunlit desk or stacked sheets), and
- * never rejects quads whose edges closely hug the photo frame (`visible === 0`).
+ * Uses adaptive CIE Lab interior paper modeling + 3-point tangent max-luma sampling so warm-lit,
+ * cool-shaded, cream, and white-on-white documents validate cleanly while internal printed rules
+ * (where identical paper resumes outside) are strictly rejected.
  */
 export function isValidPaperBoundary(
   quad: QuadCorners,
@@ -1241,15 +1793,16 @@ export function isValidPaperBoundary(
   const minDim = Math.min(w, h);
   if (minDim < 32) return true;
 
-  // Compensate slightly for refineQuadOnImageData's ~0.4% inward trim so outside probes
-  // stay clear of curled paper lips while remaining well beyond 1-2px printed ink rules.
+  const paperLab = estimateQuadPaperLab(quad, pixels, w, h);
+  if (paperLab.L < 30) return false;
+
   const offNearIn = Math.max(2, Math.round(minDim * 0.009));
   const offNearOut = Math.max(3, Math.round(minDim * 0.014));
   const offFarIn = Math.max(4, Math.round(minDim * 0.02));
-  const offFarOut = Math.max(5, Math.round(minDim * 0.026));
+  const offFarOut = Math.max(5, Math.round(minDim * 0.028));
   const tangStep = Math.max(1, Math.round(minDim * 0.005));
 
-  const samplePaperAt = (cx: number, cy: number, tx: number, ty: number) => {
+  const samplePaperLabAt = (cx: number, cy: number, tx: number, ty: number): LabColor => {
     let bestR = 0;
     let bestG = 0;
     let bestB = 0;
@@ -1269,16 +1822,12 @@ export function isValidPaperBoundary(
         bestB = b;
       }
     }
-    const mx = bestR > bestG ? (bestR > bestB ? bestR : bestB) : bestG > bestB ? bestG : bestB;
-    const mn = bestR < bestG ? (bestR < bestB ? bestR : bestB) : bestG < bestB ? bestG : bestB;
-    const sat = mx > 12 ? (mx - mn) / mx : 0;
-    const sum = bestR + bestG + bestB;
-    const warm = (bestR - bestB) / (sum > 18 ? sum : 18);
-    return { r: bestR, g: bestG, b: bestB, lum: bestLum, sat, warm };
+    return rgbToLab(bestR, bestG, bestB);
   };
 
   let visible = 0;
   let supported = 0;
+  let samePaperSides = 0;
 
   for (let side = 0; side < 4; side++) {
     const a = quad[side];
@@ -1297,53 +1846,54 @@ export function isValidPaperBoundary(
 
     let checked = 0;
     let matches = 0;
+    let samePaperHits = 0;
     for (let k = 2; k <= 22; k++) {
       const x = a.x * w + (dx * k) / 24;
       const y = a.y * h + (dy * k) / 24;
       if (x < padX || x >= w - padX || y < padY || y >= h - padY) continue;
       checked++;
 
-      const in1 = samplePaperAt(x + offNearIn * nx, y + offNearIn * ny, tx, ty);
-      const in2 = samplePaperAt(x + offFarIn * nx, y + offFarIn * ny, tx, ty);
-      const out1 = samplePaperAt(x - offNearOut * nx, y - offNearOut * ny, tx, ty);
-      const out2 = samplePaperAt(x - offFarOut * nx, y - offFarOut * ny, tx, ty);
+      const in1 = samplePaperLabAt(x + offNearIn * nx, y + offNearIn * ny, tx, ty);
+      const in2 = samplePaperLabAt(x + offFarIn * nx, y + offFarIn * ny, tx, ty);
+      const out1 = samplePaperLabAt(x - offNearOut * nx, y - offNearOut * ny, tx, ty);
+      const out2 = samplePaperLabAt(x - offFarOut * nx, y - offFarOut * ny, tx, ty);
 
-      if (in1.lum < 60 && in2.lum < 60) continue;
+      if (in1.L < 28 && in2.L < 28) continue;
 
-      const lumDropNear = in1.lum - out1.lum;
-      const lumDropFar = in2.lum - out2.lum;
-      const rgbDiffNear =
-        Math.abs(in1.r - out1.r) + Math.abs(in1.g - out1.g) + Math.abs(in1.b - out1.b);
-      const rgbDiffFar =
-        Math.abs(in2.r - out2.r) + Math.abs(in2.g - out2.g) + Math.abs(in2.b - out2.b);
+      const dENear = labDist(in1.L, in1.a, in1.b, out1.L, out1.a, out1.b);
+      const dEFar = labDist(in2.L, in2.a, in2.b, out2.L, out2.a, out2.b);
+      const lumDropNear = in1.L - out1.L;
+      const lumDropFar = in2.L - out2.L;
+      const outFarToPaper = labDist(out2.L, out2.a, out2.b, paperLab.L, paperLab.a, paperLab.b);
 
-      const warmDiffFar = Math.abs(in2.warm - out2.warm);
-      const satJumpFar = out2.sat - in2.sat;
-      const chromaScore = Math.max(0, satJumpFar) * 280 + warmDiffFar * 450;
+      // Guard against locking onto an internal printed box/shaded header when IDENTICAL paper resumes outside
+      const samePaperResumesOutside =
+        outFarToPaper < 4.5 && dEFar < 4.5 && Math.abs(lumDropFar) < 2.2;
+      if (samePaperResumesOutside) samePaperHits++;
+      const brighterPaperOutside = out2.L > in2.L + 5 && outFarToPaper < 10;
 
-      // Guard against locking onto a shaded grey table header/box inside white paper:
-      // if the outside strip is notably brighter AND neutral white paper, reject as color step.
-      const brighterWhitePaperOutside =
-        out2.lum > in2.lum + 8 && out2.sat < 0.095 && Math.abs(out2.warm) < 0.035;
+      const sustainedLabStep =
+        dENear >= 7.5 && dEFar >= 6.8 && !brighterPaperOutside && !samePaperResumesOutside;
+      const sustainedLumDrop =
+        lumDropNear >= 4.2 && lumDropFar >= 4.2 && !samePaperResumesOutside;
+      // Physical paper-edge drop shadow (must NOT fire on 2px printed table rules where identical paper resumes right outside!)
+      const edgeDropShadow =
+        lumDropNear >= 7.5 && in1.L >= 46 && !samePaperResumesOutside;
 
-      const sustainedLumDrop = lumDropNear >= 7 && lumDropFar >= 7;
-      const sustainedRgbStep = rgbDiffNear >= 20 && rgbDiffFar >= 20 && !brighterWhitePaperOutside;
-      const chromaStep = chromaScore >= 11 && !brighterWhitePaperOutside;
-      // Physical paper edge cast drop shadow (works for white paper on sunlit/white desk or stacked sheets)
-      const edgeDropShadow = lumDropNear >= 12 && in1.lum >= 110;
-
-      if (sustainedLumDrop || sustainedRgbStep || chromaStep || edgeDropShadow) {
+      if (sustainedLabStep || sustainedLumDrop || edgeDropShadow) {
         matches++;
       }
     }
 
     if (checked < 8) continue; // Edge hugs the photo border.
     visible++;
-    if (matches >= 0.45 * checked) supported++;
+    if (matches >= 0.42 * checked) supported++;
+    if (samePaperHits >= 0.62 * checked) samePaperSides++;
   }
 
-  // If all 4 edges closely hug the photo border, it cannot be an internal printed frame.
   if (visible === 0) return true;
+  if (visible <= 2) return supported === visible && samePaperSides === 0;
+  if (samePaperSides >= Math.ceil(visible * 0.5)) return false;
   return supported >= Math.max(1, Math.ceil(visible * 0.5));
 }
 
@@ -1353,8 +1903,40 @@ export interface DetectDocumentCornersOptions {
 }
 
 /**
+ * Ultra-fast (~4ms) sub-pixel corner refiner for shutter frames when live camera tracking
+ * ALREADY locked onto the document corners — skips redundant 280px coarse detection!
+ */
+export function refineLockedCornersFast(
+  source: HTMLCanvasElement,
+  lockedCorners: QuadCorners
+): { corners: QuadCorners; valid: boolean } {
+  if (isFullFrameQuad(lockedCorners)) {
+    return { corners: lockedCorners, valid: false };
+  }
+  const scale = Math.min(1, 560 / Math.max(1, source.width, source.height));
+  const w = Math.max(1, Math.round(source.width * scale));
+  const h = Math.max(1, Math.round(source.height * scale));
+  if (Math.min(w, h) < 48) return { corners: lockedCorners, valid: false };
+
+  const probe = document.createElement('canvas');
+  probe.width = w;
+  probe.height = h;
+  const ctx = probe.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { corners: lockedCorners, valid: false };
+  ctx.drawImage(source, 0, 0, w, h);
+  const pixels = ctx.getImageData(0, 0, w, h).data;
+  probe.width = probe.height = 0;
+
+  const refined = refineQuadOnImageData(lockedCorners, pixels, w, h, 0.0042);
+  if (isValidPaperBoundary(refined, pixels, w, h)) {
+    return { corners: refined, valid: true };
+  }
+  return { corners: lockedCorners, valid: false };
+}
+
+/**
  * High-accuracy document corner detection with status flag.
- * Tries 280px then 200px (matching live-preview scale), refines on 960px pixels,
+ * Tries 280px then 200px (matching live-preview scale), refines on 720px pixels,
  * validates against internal printed table frames, and refines live-camera fallback if needed.
  */
 export function detectDocumentCornersWithStatus(
@@ -1373,7 +1955,7 @@ export function detectDocumentCornersWithStatus(
     return { corners: FULL_FRAME_CORNERS, found: false };
   }
 
-  const scale = Math.min(1, 960 / Math.max(1, source.width, source.height));
+  const scale = Math.min(1, 720 / Math.max(1, source.width, source.height));
   const probe = document.createElement('canvas');
   const w = (probe.width = Math.max(1, Math.round(source.width * scale)));
   const h = (probe.height = Math.max(1, Math.round(source.height * scale)));
