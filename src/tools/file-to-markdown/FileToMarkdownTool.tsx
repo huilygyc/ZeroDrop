@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Square,
   Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
@@ -308,43 +309,102 @@ export default function FileToMarkdownTool({
   const [includeFrontmatter, setIncludeFrontmatter] = useState<boolean>(false);
   const [includePageBreaks, setIncludePageBreaks] = useState<boolean>(true);
   const [enableOcr, setEnableOcr] = useState<boolean>(true);
+  const [pdfRangeEnabled, setPdfRangeEnabled] = useState<boolean>(false);
+  const [pdfRangeStart, setPdfRangeStart] = useState<string>('1');
+  const [pdfRangeEnd, setPdfRangeEnd] = useState<string>('');
 
   const [processing, setProcessing] = useState<boolean>(false);
+  const [stopping, setStopping] = useState<boolean>(false);
   const [zipping, setZipping] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const optionsRef = useRef({ includeFrontmatter, includePageBreaks, enableOcr });
-  optionsRef.current = { includeFrontmatter, includePageBreaks, enableOcr };
+  const optionsRef = useRef({
+    includeFrontmatter,
+    includePageBreaks,
+    enableOcr,
+    pdfRangeEnabled,
+    pdfRangeStart,
+    pdfRangeEnd,
+  });
+  optionsRef.current = {
+    includeFrontmatter,
+    includePageBreaks,
+    enableOcr,
+    pdfRangeEnabled,
+    pdfRangeStart,
+    pdfRangeEnd,
+  };
   const extractQueueRef = useRef<ExtractQueueItem[]>([]);
   const extractRunningRef = useRef(false);
+  const cancelSignalRef = useRef<{ aborted: boolean }>({ aborted: false });
 
   const drainExtractQueue = useCallback(async () => {
     if (extractRunningRef.current) return;
     extractRunningRef.current = true;
+    cancelSignalRef.current = { aborted: false };
+    setStopping(false);
     setProcessing(true);
 
     try {
       while (extractQueueRef.current.length > 0) {
+        if (cancelSignalRef.current.aborted) {
+          extractQueueRef.current = [];
+          break;
+        }
         const item = extractQueueRef.current.shift()!;
         setItems((prev) =>
           prev.map((it) =>
             it.id === item.id
-              ? { ...it, status: 'extracting', progress: 8, progressLabel: 'reading', error: undefined }
+              ? {
+                  ...it,
+                  status: 'extracting',
+                  progress: 8,
+                  progressLabel: 'reading',
+                  markdown: '',
+                  warnings: [],
+                  error: undefined,
+                }
               : it
           )
         );
 
         try {
           const opts = optionsRef.current;
+          const startNum = parseInt(opts.pdfRangeStart, 10);
+          const endNum = parseInt(opts.pdfRangeEnd, 10);
+          const pdfPageRange =
+            opts.pdfRangeEnabled && (Number.isFinite(startNum) || Number.isFinite(endNum))
+              ? {
+                  start: Number.isFinite(startNum) ? Math.max(1, startNum) : 1,
+                  end: Number.isFinite(endNum) ? Math.max(1, endNum) : 999999,
+                }
+              : undefined;
+
           const res = await extractFileToMarkdown(item.file, {
             includeFrontmatter: opts.includeFrontmatter,
             includePageBreaks: opts.includePageBreaks,
             enableOcr: opts.enableOcr,
+            pdfPageRange,
+            signal: cancelSignalRef.current,
             onProgress: (pct, label) => {
               setItems((prev) =>
                 prev.map((it) =>
                   it.id === item.id ? { ...it, progress: pct, progressLabel: label } : it
+                )
+              );
+            },
+            onPartialMarkdown: (partialMd, donePages, totalP) => {
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === item.id
+                    ? {
+                        ...it,
+                        markdown: partialMd,
+                        charCount: partialMd.length,
+                        progressLabel: `${donePages}/${totalP}`,
+                      }
+                    : it
                 )
               );
             },
@@ -386,6 +446,7 @@ export default function FileToMarkdownTool({
       }
     } finally {
       extractRunningRef.current = false;
+      setStopping(false);
       setProcessing(false);
     }
   }, []);
@@ -457,7 +518,16 @@ export default function FileToMarkdownTool({
     });
   };
 
+  const handleStopExtraction = () => {
+    if (!processing) return;
+    cancelSignalRef.current.aborted = true;
+    extractQueueRef.current = [];
+    setStopping(true);
+  };
+
   const handleClear = () => {
+    cancelSignalRef.current.aborted = true;
+    extractQueueRef.current = [];
     setItems([]);
     setSelectedId(null);
   };
@@ -568,15 +638,28 @@ export default function FileToMarkdownTool({
             <span className="text-xs font-semibold text-slate-900 dark:text-white">
               {locale === 'zh' ? 'Markdown 提取设置' : 'Extraction Options'}
             </span>
-            <button
-              type="button"
-              disabled={processing}
-              onClick={handleReExtractAll}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-200"
-            >
-              <RefreshCw className={`h-3 w-3 ${processing ? 'animate-spin' : ''}`} />
-              <span>{locale === 'zh' ? '重新提取' : 'Re-extract'}</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {processing && (
+                <button
+                  type="button"
+                  disabled={stopping}
+                  onClick={handleStopExtraction}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  <span>{locale === 'zh' ? (stopping ? '停止中' : '停止') : stopping ? 'Stopping' : 'Stop'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={processing}
+                onClick={handleReExtractAll}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-200"
+              >
+                <RefreshCw className={`h-3 w-3 ${processing ? 'animate-spin' : ''}`} />
+                <span>{locale === 'zh' ? '重新提取' : 'Re-extract'}</span>
+              </button>
+            </div>
           </div>
 
           <div className="space-y-2 text-xs text-slate-700 dark:text-slate-300">
@@ -613,10 +696,50 @@ export default function FileToMarkdownTool({
               />
               <span>
                 {locale === 'zh'
-                  ? '启用本地 OCR 识别图片与扫描 PDF'
-                  : 'Local PaddleOCR for images & scanned PDFs'}
+                  ? '启用本地 OCR 识别图片与扫描 PDF（不限页数）'
+                  : 'Local PaddleOCR for images & scanned PDFs (all pages)'}
               </span>
             </label>
+            {items.some((it) => it.srcExt === 'PDF') && (
+              <div className="space-y-1.5 rounded-xl border border-slate-900/[0.06] bg-well-light/60 p-2.5 dark:border-white/[0.06] dark:bg-well-dark/70">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={pdfRangeEnabled}
+                    disabled={processing}
+                    onChange={(e) => setPdfRangeEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-emerald-600"
+                  />
+                  <span className="font-medium">
+                    {locale === 'zh' ? '自定义 PDF 页码范围（默认全部页）' : 'Custom PDF page range'}
+                  </span>
+                </label>
+                {pdfRangeEnabled && (
+                  <div className="flex items-center gap-1.5 pl-5 text-[11px]">
+                    <span className="text-slate-500">{locale === 'zh' ? '第' : 'From'}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      disabled={processing}
+                      value={pdfRangeStart}
+                      onChange={(e) => setPdfRangeStart(e.target.value)}
+                      className="w-14 rounded-md border border-slate-900/12 bg-white px-1.5 py-0.5 text-center font-mono text-xs text-slate-900 dark:border-white/15 dark:bg-[#13151A] dark:text-white"
+                    />
+                    <span className="text-slate-500">{locale === 'zh' ? '页 至' : 'to'}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      disabled={processing}
+                      placeholder={locale === 'zh' ? '末页' : 'End'}
+                      value={pdfRangeEnd}
+                      onChange={(e) => setPdfRangeEnd(e.target.value)}
+                      className="w-14 rounded-md border border-slate-900/12 bg-white px-1.5 py-0.5 text-center font-mono text-xs text-slate-900 dark:border-white/15 dark:bg-[#13151A] dark:text-white"
+                    />
+                    <span className="text-slate-500">{locale === 'zh' ? '页' : ''}</span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -885,14 +1008,14 @@ export default function FileToMarkdownTool({
             </div>
           )}
 
-          {/* Body Content */}
-          {selectedItem?.status === 'extracting' ? (
+          {/* Body Content — streams partial pages live while PDF OCR is running */}
+          {selectedItem?.status === 'extracting' && !selectedItem.markdown ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-emerald-500" />
               <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
                 {locale === 'zh'
-                  ? `正在本地解析并生成 Markdown (${selectedItem.progress}%)...`
-                  : `Extracting Markdown locally (${selectedItem.progress}%)...`}
+                  ? `正在本地解析并生成 Markdown (${selectedItem.progress}% · ${selectedItem.progressLabel})...`
+                  : `Extracting Markdown locally (${selectedItem.progress}% · ${selectedItem.progressLabel})...`}
               </p>
             </div>
           ) : selectedItem?.status === 'error' ? (
@@ -903,18 +1026,41 @@ export default function FileToMarkdownTool({
               </p>
             </div>
           ) : selectedItem?.markdown ? (
-            viewMode === 'source' ? (
-              <textarea
-                value={selectedItem.markdown}
-                onChange={(e) => handleUpdateMarkdown(selectedItem.id, e.target.value)}
-                spellCheck={false}
-                className="min-h-[420px] w-full flex-1 resize-y rounded-xl border border-slate-900/10 bg-well-light p-4 font-mono text-xs leading-relaxed text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
-              />
-            ) : (
-              <div className="min-h-[420px] flex-1 overflow-y-auto rounded-xl border border-slate-900/10 bg-white p-5 dark:border-white/10 dark:bg-[#12151C]">
-                <SafeMarkdownPreview markdown={selectedItem.markdown} />
-              </div>
-            )
+            <div className="flex flex-1 flex-col space-y-2.5">
+              {selectedItem.status === 'extracting' && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                  <div className="flex items-center gap-2 font-medium">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      {locale === 'zh'
+                        ? `正在实时逐页输出 (${selectedItem.progress}% · ${selectedItem.progressLabel})...`
+                        : `Streaming pages live (${selectedItem.progress}% · ${selectedItem.progressLabel})...`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    onClick={handleStopExtraction}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    <span>{locale === 'zh' ? '停止' : 'Stop'}</span>
+                  </button>
+                </div>
+              )}
+              {viewMode === 'source' ? (
+                <textarea
+                  value={selectedItem.markdown}
+                  onChange={(e) => handleUpdateMarkdown(selectedItem.id, e.target.value)}
+                  spellCheck={false}
+                  className="min-h-[420px] w-full flex-1 resize-y rounded-xl border border-slate-900/10 bg-well-light p-4 font-mono text-xs leading-relaxed text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
+                />
+              ) : (
+                <div className="min-h-[420px] flex-1 overflow-y-auto rounded-xl border border-slate-900/10 bg-white p-5 dark:border-white/10 dark:bg-[#12151C]">
+                  <SafeMarkdownPreview markdown={selectedItem.markdown} />
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 text-slate-400">
               <Sparkles className="h-7 w-7" />

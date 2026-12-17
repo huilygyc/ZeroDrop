@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- ZeroDrop brand mark scaled to 52dp centered in 108dp Android 12+ SplashScreen safe zone -->
+    <group
+        android:translateX="28"
+        android:translateY="28"
+        android:scaleX="0.8125"
+        android:scaleY="0.8125">
+        <path
+            android:fillColor="#0B0C0F"
+            android:pathData="M16,0 L48,0 A16,16 0 0,1 64,16 L64,48 A16,16 0 0,1 48,64 L16,64 A16,16 0 0,1 0,48 L0,16 A16,16 0 0,1 16,0 Z" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeWidth="1.5"
+            android:strokeAlpha="0.5"
+            android:pathData="M16,1 L48,1 A15,15 0 0,1 63,16 L63,48 A15,15 0 0,1 48,63 L16,63 A15,15 0 0,1 1,48 L1,16 A15,15 0 0,1 16,1 Z">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:startX="0"
+                    android:startY="0"
+                    android:endX="64"
+                    android:endY="64"
+                    android:type="linear">
+                    <item android:color="#FFFFFFFF" android:offset="0.0" />
+                    <item android:color="#FF3B82F6" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:pathData="M32,13 C32,13 18,28.4 18,38.5 C18,46.232 24.268,52.5 32,52.5 C39.732,52.5 46,46.232 46,38.5 C46,28.4 32,13 32,13 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="18"
+                    android:startY="13"
+                    android:endX="46"
+                    android:endY="52.5"
+                    android:type="linear">
+                    <item android:color="#FF3B82F6" android:offset="0.0" />
+                    <item android:color="#FF10B981" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#520B0C0F"
+            android:pathData="M32,21.5 C32,21.5 24,31.2 24,38 C24,42.418 27.582,46 32,46 C36.418,46 40,42.418 40,38 C40,31.2 32,21.5 32,21.5 Z" />
+        <path
+            android:fillColor="#FF10B981"
+            android:pathData="M32,34.25 A4.25,4.25 0 1,0 32,42.75 A4.25,4.25 0 1,0 32,34.25 Z" />
+    </group>
+</vector>

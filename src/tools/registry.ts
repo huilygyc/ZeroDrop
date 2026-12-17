@@ -20,11 +20,13 @@ import {
   ScanLine,
   ScanText,
   Scissors,
+  ShieldCheck,
   ShieldOff,
   Sliders,
   Sparkles,
   Stamp,
   UserSquare2,
+  Workflow,
 } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { getFileExtension } from '../lib/format';
@@ -40,6 +42,12 @@ const ScreenshotBeautifierTool = lazy(
 const PrivacyBlurTool = lazy(() => import('./privacy-blur/PrivacyBlurTool'));
 const WatermarkRemoverTool = lazy(() => import('./watermark-remover/WatermarkRemoverTool'));
 const ExifScrubberTool = lazy(() => import('./exif-scrubber/ExifScrubberTool'));
+const AiMetadataCleanerTool = lazy(
+  () => import('./ai-metadata-cleaner/AiMetadataCleanerTool')
+);
+const BatchImageWorkflowTool = lazy(
+  () => import('./batch-image-workflow/BatchImageWorkflowTool')
+);
 
 const VideoCompressorTool = lazy(() => import('./video-compressor/VideoCompressorTool'));
 const VideoToolkitTool = lazy(() => import('./video-toolkit/VideoToolkitTool'));
@@ -219,6 +227,68 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: ImageStudioTool,
   },
   {
+    id: 'batch-image-workflow',
+    category: 'image',
+    icon: Workflow,
+    accent: 'blue',
+    acceptedMimeTypes: [
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/avif',
+      'image/bmp',
+      'image/gif',
+    ],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'gif'],
+    formatBadges: ['WORKFLOW', 'BATCH', 'ZIP'],
+    dropPriority: 93,
+    name: { en: 'Batch Image Workflow', zh: '自定义图片批处理流程' },
+    shortAction: { en: 'Run Custom Image Workflow', zh: '自定义图片批处理' },
+    description: {
+      en: 'Freely combine 17 local photo tools (Resize, Crop, Rotate, Flip, AI Cutout, Fill BG, Mockup, Filter, Doc Scan, Border, Watermark, Auto-Remove WM, Privacy Blur, EXIF/AI Strip, Compress, Convert, Rename) into reusable batch pipelines with 1-folder local save or ZIP.',
+      zh: '自由添加并排序 17 种本地照片工具（限制长边、居中裁剪、旋转、翻转、AI 抠图、填充背景、截图套壳、滤镜调色、文档增白、加边框、文字水印、自动去水印、隐私打码、去定位/AI 元数据、压缩、转格式、批量命名），一键同目录保存本地或打包 ZIP。',
+    },
+    keywords: {
+      en: [
+        'batch',
+        'workflow',
+        'pipeline',
+        'automation',
+        'action',
+        'macro',
+        'preset',
+        'resize',
+        'crop',
+        'watermark',
+        'rename',
+        'convert',
+        'compress',
+        'zip',
+        'folder',
+        'bulk',
+      ],
+      zh: [
+        '批处理',
+        '批量',
+        '工作流',
+        '自定义流程',
+        '流水线',
+        '自动化',
+        '预设',
+        '批量缩放',
+        '批量裁剪',
+        '批量加水印',
+        '批量重命名',
+        '批量压缩',
+        '批量转格式',
+        '同目录',
+        '保存本地',
+        'zip',
+      ],
+    },
+    component: BatchImageWorkflowTool,
+  },
+  {
     id: 'exif-scrubber',
     category: 'image',
     icon: ShieldOff,
@@ -238,6 +308,66 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
       zh: ['exif', 'gps', '定位', '隐私', '清除', '元数据', '原图', '抹除', '相机'],
     },
     component: ExifScrubberTool,
+  },
+  {
+    id: 'ai-metadata-cleaner',
+    category: 'image',
+    secondaryCategories: ['dev'],
+    icon: ShieldCheck,
+    accent: 'violet',
+    acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/avif'],
+    acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif'],
+    formatBadges: ['AI', 'C2PA', 'LOSSLESS'],
+    dropPriority: 87,
+    name: { en: 'AI Image Metadata Cleaner', zh: 'AI 图元数据无损清除' },
+    shortAction: { en: 'Strip AI Metadata', zh: '无损清除 AI 元数据' },
+    description: {
+      en: 'Inspect ComfyUI workflows, SD prompts, C2PA credentials & AIGC tags, then strip losslessly from PNG, JPEG & WebP.',
+      zh: '深度识别 ComfyUI 工作流、SD 提示词、C2PA 凭证与 AIGC 隐式标识，PNG/JPG/WebP 100% 二进制无损清零。',
+    },
+    keywords: {
+      en: [
+        'ai',
+        'aigc',
+        'metadata',
+        'prompt',
+        'comfyui',
+        'workflow',
+        'stable diffusion',
+        'sd',
+        'midjourney',
+        'novelai',
+        'c2pa',
+        'content credentials',
+        'lossless',
+        'strip',
+        'clean',
+        'png info',
+        'flux',
+      ],
+      zh: [
+        'ai',
+        'aigc',
+        '元数据',
+        '提示词',
+        'prompt',
+        'comfyui',
+        '工作流',
+        'sd',
+        'stable diffusion',
+        'midjourney',
+        'novelai',
+        'c2pa',
+        '无损',
+        '去ai',
+        '隐式标识',
+        '豆包',
+        '即梦',
+        '去参数',
+        '清除',
+      ],
+    },
+    component: AiMetadataCleanerTool,
   },
   {
     id: 'screenshot-beautifier',
@@ -705,7 +835,12 @@ function fileMatchesTool(file: File, tool: ToolDefinition): boolean {
   return false;
 }
 
-function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: Set<string>): number {
+function getEffectiveDropPriority(
+  file: File,
+  tool: ToolDefinition,
+  pinnedIds?: Set<string>,
+  fileCount = 1
+): number {
   const mime = (file.type || '').toLowerCase();
   const ext = getFileExtension(file.name);
   const isPdf = mime === 'application/pdf' || ext === 'pdf';
@@ -724,16 +859,18 @@ function getEffectiveDropPriority(file: File, tool: ToolDefinition, pinnedIds?: 
     if (tool.id === 'file-to-markdown') score = 100;
   } else if (isImage && !isSvg) {
     // Normal photos & screenshots: prioritize everyday image tools before specialized PDF/icon tools
-    if (tool.id === 'format-converter') score = 97;
+    if (tool.id === 'batch-image-workflow') score = fileCount >= 2 ? 99 : 93;
+    else if (tool.id === 'format-converter') score = 97;
     else if (tool.id === 'ai-bg-remover') score = 96;
     else if (tool.id === 'image-studio') score = 95;
     else if (tool.id === 'watermark-remover') score = 94;
-    else if (tool.id === 'privacy-blur') score = 93;
+    else if (tool.id === 'privacy-blur') score = 92;
     else if (tool.id === 'id-photo') score = 90;
     else if (tool.id === 'doc-scanner') score = 88;
     else if (tool.id === 'local-ocr') score = 86;
     else if (tool.id === 'image-to-excel') score = 85;
     else if (tool.id === 'screenshot-beautifier') score = 84;
+    else if (tool.id === 'ai-metadata-cleaner') score = 82;
     else if (tool.id === 'exif-scrubber') score = 80;
     else if (tool.id === 'images-to-pdf') score = 76;
     else if (tool.id === 'file-to-markdown') score = 72;
@@ -756,8 +893,8 @@ export function matchToolsForFiles(files: File[], pinnedIds?: Set<string>): Tool
   const primary = files[0];
   return TOOLS_REGISTRY.filter((tool) => fileMatchesTool(primary, tool)).sort(
     (a, b) =>
-      getEffectiveDropPriority(primary, b, pinnedIds) -
-      getEffectiveDropPriority(primary, a, pinnedIds)
+      getEffectiveDropPriority(primary, b, pinnedIds, files.length) -
+      getEffectiveDropPriority(primary, a, pinnedIds, files.length)
   );
 }
 

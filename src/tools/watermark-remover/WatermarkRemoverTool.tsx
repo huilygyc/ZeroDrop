@@ -1607,22 +1607,20 @@ export default function WatermarkRemoverTool({
               </button>
             </div>
 
-            {/* Mobile-only Save Locally button (strictly omitted on Desktop!) */}
-            {isMobile && (
-              <MobileSaveToVaultButton
-                sourceToolId="watermark-remover"
-                resetKey={`wm-${editRev}`}
-                labelZh="保存去水印图片到本地"
-                labelEn="Save Cleaned Image"
-                className="w-full"
-                getFiles={async () => {
-                  const work = workingCanvasRef.current;
-                  if (!work || !file) return [];
-                  const blob = await canvasToBlob(work, 'image/png');
-                  return [{ blob, filename: `${getBaseName(file.name)}-clean.png` }];
-                }}
-              />
-            )}
+            {/* Save Locally button (writes to configured folder on Desktop, Documents/Vault on Mobile) */}
+            <MobileSaveToVaultButton
+              sourceToolId="watermark-remover"
+              resetKey={`wm-${editRev}`}
+              labelZh="保存去水印图片到本地"
+              labelEn="Save Cleaned Image Locally"
+              className="w-full"
+              getFiles={async () => {
+                const work = workingCanvasRef.current;
+                if (!work || !file) return [];
+                const blob = await canvasToBlob(work, 'image/png');
+                return [{ blob, filename: `${getBaseName(file.name)}-clean.png` }];
+              }}
+            />
 
             <div className="pt-1">
               <NextToolHandoff

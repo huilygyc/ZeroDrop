@@ -49,6 +49,7 @@ import {
   FULL_FRAME_CORNERS,
   isFullFrameQuad,
   isValidPaperBoundary,
+  refineLockedCornersFast,
   refineQuadOnImageData,
   rotateCanvas90,
   rotateCorners90CW,
@@ -527,27 +528,35 @@ function probeCanvasQuality(source: HTMLCanvasElement): {
   return { meanLum: sumLum / Math.max(1, n), p85Lum, sharpness };
 }
 
-/** Non-destructive display brightness lift for dim raw captures in the 4-corner crop preview. */
-function brightenCropDisplayCanvas(canvas: HTMLCanvasElement): void {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  const img = ctx.getImageData(0, 0, w, h);
-  const d = img.data;
+/** Fast (~0.2ms) 80px brightness probe for dim raw captures in the 4-corner crop preview.
+ * Returns a GPU-accelerated ctx.filter string if lifting is needed, or null for already-bright shots. */
+function computeCropBrightnessLift(source: HTMLCanvasElement): {
+  filter: string;
+  gain: number;
+  gamma: number;
+} | null {
+  const probeSize = 80;
+  const scale = Math.min(1, probeSize / Math.max(1, source.width, source.height));
+  const pw = Math.max(16, Math.round(source.width * scale));
+  const ph = Math.max(16, Math.round(source.height * scale));
+  const tmp = document.createElement('canvas');
+  tmp.width = pw;
+  tmp.height = ph;
+  const tCtx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!tCtx) return null;
+  tCtx.drawImage(source, 0, 0, pw, ph);
+  const d = tCtx.getImageData(0, 0, pw, ph).data;
+  tmp.width = tmp.height = 0;
+
   const hist = new Int32Array(256);
-  const totalPx = w * h;
-  const step = totalPx > 300_000 ? 6 : 2;
-  let samples = 0;
-  for (let p = 0; p < totalPx; p += step) {
-    const i = p * 4;
+  const n = pw * ph;
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
     const lv = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2] + 128) >>> 8;
     hist[lv]++;
-    samples++;
   }
   let acc = 0;
   let p85 = 215;
-  const target85 = samples * 0.85;
+  const target85 = n * 0.85;
   for (let v = 0; v < 256; v++) {
     acc += hist[v];
     if (acc >= target85) {
@@ -556,13 +565,30 @@ function brightenCropDisplayCanvas(canvas: HTMLCanvasElement): void {
     }
   }
   // Only brighten genuinely dim photos (e.g. indoor under-exposed Android still captures)
-  if (p85 >= 204 || p85 < 40) return;
+  if (p85 >= 204 || p85 < 40) return null;
 
   const gain = Math.min(1.42, 220 / p85);
   const gamma = Math.max(0.82, 1 - (gain - 1) * 0.38);
+  const brightness = Math.min(1.36, Math.max(1.06, (0.72 + 0.28 * gain) * Math.pow(0.65, gamma - 1)));
+  return {
+    filter: `brightness(${brightness.toFixed(3)}) contrast(1.04)`,
+    gain,
+    gamma,
+  };
+}
+
+/** CPU LUT fallback ONLY for legacy WebViews lacking Canvas2D ctx.filter support. */
+function brightenCropDisplayCanvasFallback(
+  canvas: HTMLCanvasElement,
+  gain: number,
+  gamma: number
+): void {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
   const lut = new Uint8ClampedArray(256);
   for (let v = 0; v < 256; v++) {
-    // Gentle highlight-preserving gamma + gain curve (keeps white paper bright without clipping text)
     const lifted = Math.pow(v / 255, gamma) * 255 * (0.72 + 0.28 * gain);
     lut[v] = lifted >= 255 ? 255 : lifted <= 0 ? 0 : Math.round(lifted);
   }
@@ -581,35 +607,43 @@ function defaultDocTitle(locale: 'en' | 'zh'): string {
   return locale === 'zh' ? `扫描文档 ${stamp}` : `Scan ${stamp}`;
 }
 
+let sharedShutterAudioCtx: AudioContext | null = null;
+
 function playShutterFeedback(): void {
   try {
-    navigator.vibrate?.(45);
+    navigator.vibrate?.(35);
   } catch {
     // ignore
   }
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(1200, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(320, ctx.currentTime + 0.06);
-    gain.gain.setValueAtTime(0.14, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.07);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.075);
-    setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 200);
-  } catch {
-    // ignore audio errors
-  }
+  // Fire WebAudio asynchronously & reuse one AudioContext so tapping shutter never blocks the UI thread
+  window.setTimeout(() => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!sharedShutterAudioCtx || sharedShutterAudioCtx.state === 'closed') {
+        sharedShutterAudioCtx = new AudioCtx();
+      }
+      const ctx = sharedShutterAudioCtx;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1200, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(320, ctx.currentTime + 0.06);
+      gain.gain.setValueAtTime(0.14, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.07);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.075);
+    } catch {
+      // ignore audio errors
+    }
+  }, 0);
 }
 
 function maxCornerShift(a: QuadCorners, b: QuadCorners): number {
@@ -766,8 +800,23 @@ export default function DocScannerTool({
   const waitTurnRef = useRef(false);
   const capturingLockRef = useRef(false);
   const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cachedPhotoSettingsRef = useRef<{ imageWidth?: number; imageHeight?: number } | undefined>(
+    undefined
+  );
+  const bgStillCleanupRef = useRef<(() => void) | null>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
+  const cancelBgStillUpgrade = useCallback(() => {
+    if (bgStillCleanupRef.current) {
+      bgStillCleanupRef.current();
+      bgStillCleanupRef.current = null;
+    }
+  }, []);
 
   const stopCameraTracksOnly = useCallback(() => {
+    cancelBgStillUpgrade();
+    cachedPhotoSettingsRef.current = undefined;
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) track.stop();
       streamRef.current = null;
@@ -775,7 +824,7 @@ export default function DocScannerTool({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-  }, []);
+  }, [cancelBgStillUpgrade]);
 
   const stopLiveCamera = useCallback(() => {
     stopCameraTracksOnly();
@@ -887,7 +936,9 @@ export default function DocScannerTool({
         setActiveDocTitle(defaultDocTitle(locale));
       }
       const detected = explicitCorners ?? detectDocumentCorners(rawCanvas);
-      const tableAxes = isFullFrameQuad(detected) ? estimateTableAxes(rawCanvas) : undefined;
+      // Defer table-axis analysis until「确认拉平」when entering 4-corner crop mode first!
+      const tableAxes =
+        !openCrop && isFullFrameQuad(detected) ? estimateTableAxes(rawCanvas) : undefined;
       const chosenFilter: ScanFilterId = filterOverride || preferredPresetRef.current;
       const defaultStrength = chosenFilter === 'bw' || chosenFilter === 'photocopy' ? 68 : 65;
 
@@ -897,7 +948,7 @@ export default function DocScannerTool({
       let needsEnhance = false;
       if (openCrop) {
         enhancedCanvas = rawCanvas;
-        previewUrl = scanThumbnail(rawCanvas, 420);
+        previewUrl = scanThumbnail(rawCanvas, 240);
         needsEnhance = true;
       } else {
         const flatCanvas = getFlat(rawCanvas, detected);
@@ -985,6 +1036,7 @@ export default function DocScannerTool({
   }, [addFiles]);
 
   const clearCurrentSession = useCallback(() => {
+    cancelBgStillUpgrade();
     releaseAllSessionCanvases();
     mergedPageIdRef.current = null;
     setPreMergePages(null);
@@ -994,7 +1046,7 @@ export default function DocScannerTool({
     setOcrText(null);
     setSavedNotes({});
     setEditingTitle(false);
-  }, [releaseAllSessionCanvases]);
+  }, [cancelBgStillUpgrade, releaseAllSessionCanvases]);
 
   // Deterministic hierarchical Android Back-button interceptor:
   // Live Camera -> Crop/Stitch Mode -> Document Workbench (back to launcher) -> App Home!
@@ -1308,10 +1360,9 @@ export default function DocScannerTool({
       try {
         playShutterFeedback();
         setShutterFlash(true);
-        setTimeout(() => setShutterFlash(false), 180);
+        setTimeout(() => setShutterFlash(false), 140);
 
-        // Freeze the fallback at the shutter press. The user may move the
-        // phone while the camera processes a still or a device times out.
+        // 1. Grab crisp video frame immediately (~3-5ms, zero shutter lag, exact viewfinder FOV!)
         const frame = document.createElement('canvas');
         const scale = Math.min(1, 3200 / Math.max(vid.videoWidth, vid.videoHeight));
         frame.width = Math.max(1, Math.round(vid.videoWidth * scale));
@@ -1319,8 +1370,10 @@ export default function DocScannerTool({
         const ctx = frame.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
         ctx.drawImage(vid, 0, 0, frame.width, frame.height);
-        const thumb = extractTinyGrayThumb(frame);
-        let fullCanvas = frame;
+
+        const frameLong = Math.max(frame.width, frame.height);
+        const useBatch = batchModeRef.current;
+        const openCrop = !useBatch && !isAuto;
         const track = stream.getVideoTracks()[0];
         const ImageCaptureCtor = (window as unknown as {
           ImageCapture?: new (t: MediaStreamTrack) => {
@@ -1331,26 +1384,151 @@ export default function DocScannerTool({
             takePhoto: (settings?: { imageWidth?: number; imageHeight?: number }) => Promise<Blob>;
           };
         }).ImageCapture;
-        if (track?.readyState === 'live' && ImageCaptureCtor) {
-          try {
-            const ic = new ImageCaptureCtor(track);
-            let photoSettings: { imageWidth?: number; imageHeight?: number } | undefined;
-            if (typeof ic.getPhotoCapabilities === 'function') {
+
+        // Fast corner resolver: if live viewfinder ALREADY locked onto the document, refine in ~4ms
+        // instead of re-running full 280px Canny/Hough/MBD detection!
+        const resolveCornersFast = (target: HTMLCanvasElement, fallback?: QuadCorners): QuadCorners => {
+          if (fallback && !isFullFrameQuad(fallback)) {
+            const fast = refineLockedCornersFast(target, fallback);
+            if (fast.valid) return fast.corners;
+          }
+          return detectDocumentCorners(target, fallback);
+        };
+
+        // 2A. INSTANT SHUTTER-TO-CROP PATH (Single-Page Manual Shutter -> 4-Corner Crop Screen!)
+        // Enters the 4-corner crop screen in ~15-35ms without EVER blocking on slow Android takePhoto()!
+        if (openCrop) {
+          const cornersToUse = resolveCornersFast(frame, lockedCorners);
+          const needBgStill =
+            frameLong < 1440 && track?.readyState === 'live' && Boolean(ImageCaptureCtor);
+
+          // If the live stream is low-res (<1440px), kick off takePhoto() silently in background
+          // while ALREADY opening the crop screen on `frame` immediately!
+          let bgPhotoPromise: Promise<Blob> | null = null;
+          let bgStream: MediaStream | null = null;
+          if (needBgStill && ImageCaptureCtor && track) {
+            try {
+              const ic = new ImageCaptureCtor(track);
+              const photoSettings = cachedPhotoSettingsRef.current;
+              bgPhotoPromise = photoSettings
+                ? ic.takePhoto(photoSettings).catch(() => ic.takePhoto())
+                : ic.takePhoto();
+              // Detach stream from live refs BEFORE stopLiveCamera so tracks stay alive only for this still
+              bgStream = stream;
+              streamRef.current = null;
+              if (videoRef.current) videoRef.current.srcObject = null;
+            } catch {
+              bgPhotoPromise = null;
+              bgStream = null;
+            }
+          }
+
+          stableStartMsRef.current = null;
+          setLockProgress(0);
+          const page = ingestCanvas(
+            frame,
+            `scan-${pagesLenRef.current + 1}.jpg`,
+            true,
+            preferredPresetRef.current,
+            cornersToUse
+          );
+          setLastShotThumb(page.previewUrl);
+          setSessionShots((n) => n + 1);
+          stopLiveCamera();
+
+          if (bgPhotoPromise && bgStream) {
+            let cancelled = false;
+            const streamToStop = bgStream;
+            let bgTimer = 0;
+            const stopBgStream = () => {
+              cancelled = true;
+              window.clearTimeout(bgTimer);
+              for (const t of streamToStop.getTracks()) t.stop();
+            };
+            bgStillCleanupRef.current = stopBgStream;
+
+            void (async () => {
               try {
-                const caps = await Promise.race([
-                  ic.getPhotoCapabilities(),
-                  new Promise<null>((res) => window.setTimeout(() => res(null), 500)),
+                const photo = await Promise.race([
+                  bgPhotoPromise,
+                  new Promise<never>((_, reject) => {
+                    bgTimer = window.setTimeout(() => reject(new Error('BG still timeout')), 1200);
+                  }),
                 ]);
-                if (caps?.imageWidth?.max && caps?.imageHeight?.max) {
-                  photoSettings = {
-                    imageWidth: Math.max(caps.imageWidth.min, Math.min(3600, caps.imageWidth.max)),
-                    imageHeight: Math.max(caps.imageHeight.min, Math.min(3600, caps.imageHeight.max)),
-                  };
+                if (cancelled || modeRef.current !== 'crop') return;
+                const still = await blobOrFileToCanvas(photo, 2600);
+                if (cancelled || modeRef.current !== 'crop' || draggingCornerRef.current !== null) {
+                  still.width = still.height = 0;
+                  return;
+                }
+                const stillLong = Math.max(still.width, still.height);
+                const sameOrientation =
+                  (still.width >= still.height) === (frame.width >= frame.height);
+                const sameAspect =
+                  Math.abs(
+                    still.width / Math.max(1, still.height) -
+                      frame.width / Math.max(1, frame.height)
+                  ) < 0.06;
+                const frameQ = probeCanvasQuality(frame);
+                const stillQ = probeCanvasQuality(still);
+                const notSeverelyDark =
+                  stillQ.p85Lum >= 85 || stillQ.meanLum >= frameQ.meanLum * 0.58;
+                const notMotionBlurred =
+                  frameQ.sharpness <= 1 ||
+                  stillQ.sharpness >= frameQ.sharpness * 0.65 ||
+                  stillLong >= frameLong * 1.45;
+                // Only silently upgrade when FOV matches 1:1 (zero visual jump under user's eyes!)
+                const current = pagesStateRef.current.find((p) => p.id === page.id);
+                if (
+                  current &&
+                  current.needsEnhance &&
+                  current.rawCanvas === frame &&
+                  sameOrientation &&
+                  sameAspect &&
+                  stillLong >= frameLong * 1.15 &&
+                  notSeverelyDark &&
+                  notMotionBlurred
+                ) {
+                  setPages((prev) =>
+                    prev.map((p) =>
+                      p.id === page.id && p.needsEnhance && p.rawCanvas === frame
+                        ? { ...p, rawCanvas: still, enhancedCanvas: still }
+                        : p
+                    )
+                  );
+                  // Safely release superseded frame once React commits the upgraded rawCanvas
+                  window.setTimeout(() => {
+                    if (
+                      !pagesStateRef.current.some(
+                        (p) => p.rawCanvas === frame || p.enhancedCanvas === frame
+                      )
+                    ) {
+                      frame.width = frame.height = 0;
+                    }
+                  }, 600);
+                } else {
+                  still.width = still.height = 0;
                 }
               } catch {
-                // ignore unsupported capabilities query
+                // Keep instant frozen video frame cleanly
+              } finally {
+                stopBgStream();
+                if (bgStillCleanupRef.current === stopBgStream) {
+                  bgStillCleanupRef.current = null;
+                }
               }
-            }
+            })();
+          }
+          return;
+        }
+
+        // 2B. BATCH / AUTO-CAPTURE PATH (skips takePhoto when live 4:3 video is already >=1440px crisp!)
+        const thumb = extractTinyGrayThumb(frame);
+        let fullCanvas = frame;
+        if (frameLong < 1440 && track?.readyState === 'live' && ImageCaptureCtor) {
+          try {
+            const ic = new ImageCaptureCtor(track);
+            const photoSettings = cachedPhotoSettingsRef.current;
             const capturePhoto = () =>
               photoSettings
                 ? ic.takePhoto(photoSettings).catch(() => ic.takePhoto())
@@ -1358,12 +1536,11 @@ export default function DocScannerTool({
             const photo = await Promise.race([
               capturePhoto(),
               new Promise<never>((_, reject) => {
-                timer = window.setTimeout(() => reject(new Error('Photo timeout')), 3500);
+                timer = window.setTimeout(() => reject(new Error('Photo timeout')), 1400);
               }),
             ]);
             if (streamRef.current !== stream) return;
-            const still = await blobOrFileToCanvas(photo);
-            const frameLong = Math.max(frame.width, frame.height);
+            const still = await blobOrFileToCanvas(photo, 2600);
             const stillLong = Math.max(still.width, still.height);
             const sameOrientation =
               (still.width >= still.height) === (frame.width >= frame.height);
@@ -1374,10 +1551,6 @@ export default function DocScannerTool({
               frameQ.sharpness <= 1 ||
               stillQ.sharpness >= frameQ.sharpness * 0.62 ||
               stillLong >= frameLong * 1.45;
-            // On Android phones where live preview is tight 4:3 landscape but takePhoto() jumps
-            // to a zoomed-out 3:4 portrait full sensor (shrinking the paper to ~55% width & darkening it),
-            // only accept the opposite-orientation still if its short side still beats the preview's
-            // long side with comparable sharpness; otherwise keep the crisp, bright, exact-FOV frame!
             const useStill = sameOrientation
               ? stillLong >= frameLong * 0.95 && notSeverelyDark && notMotionBlurred
               : (frameLong < 1100 && stillLong >= frameLong * 1.15 && notSeverelyDark) ||
@@ -1390,29 +1563,28 @@ export default function DocScannerTool({
               still.width = still.height = 0;
             }
           } catch {
-            // The frozen preview also supports WebViews without still capture.
+            // Keep instant frozen video frame
           }
         }
         if (streamRef.current !== stream) return;
-        // Preserve live-locked corners as fallback whenever the still shares the preview's FOV aspect
-        // (detectDocumentCorners will still re-detect fresh & refine on the full-res still pixels first).
         const sameAspect =
           Math.abs(
             fullCanvas.width / Math.max(1, fullCanvas.height) -
               frame.width / Math.max(1, frame.height)
           ) < 0.08;
         const fallback = fullCanvas === frame || sameAspect ? lockedCorners : undefined;
-        const cornersToUse = detectDocumentCorners(fullCanvas, fallback);
+        const cornersToUse = resolveCornersFast(fullCanvas, fallback);
         if (fullCanvas !== frame) frame.width = frame.height = 0;
         capturedThumbRef.current = thumb;
         stableStartMsRef.current = null;
         setLockProgress(0);
 
-        const useBatch = batchModeRef.current;
+        // Yield 1 paint frame so the shutter flash displays cleanly before warp+filter runs
+        await nextFrame();
         const page = ingestCanvas(
           fullCanvas,
           `scan-${pagesLenRef.current + 1}.jpg`,
-          !useBatch && !isAuto,
+          false,
           preferredPresetRef.current,
           cornersToUse
         );
@@ -1524,6 +1696,37 @@ export default function DocScannerTool({
             const activeId = track?.getSettings?.().deviceId;
             const idx = backs.findIndex((b) => b.deviceId === activeId);
             if (idx >= 0) setActiveRearIndex(idx);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Pre-warm ImageCapture photo capabilities asynchronously ONCE on camera start (0ms at shutter!)
+      const ImageCaptureCtor = (window as unknown as {
+        ImageCapture?: new (t: MediaStreamTrack) => {
+          getPhotoCapabilities?: () => Promise<{
+            imageWidth?: { min: number; max: number };
+            imageHeight?: { min: number; max: number };
+          }>;
+        };
+      }).ImageCapture;
+      if (track && ImageCaptureCtor) {
+        try {
+          const ic = new ImageCaptureCtor(track);
+          if (typeof ic.getPhotoCapabilities === 'function') {
+            void ic
+              .getPhotoCapabilities()
+              .then((caps) => {
+                if (streamRef.current !== stream) return;
+                if (caps?.imageWidth?.max && caps?.imageHeight?.max) {
+                  cachedPhotoSettingsRef.current = {
+                    imageWidth: Math.max(caps.imageWidth.min, Math.min(2400, caps.imageWidth.max)),
+                    imageHeight: Math.max(caps.imageHeight.min, Math.min(2400, caps.imageHeight.max)),
+                  };
+                }
+              })
+              .catch(() => {});
           }
         } catch {
           // ignore
@@ -1857,19 +2060,28 @@ export default function DocScannerTool({
           base.scaled.width = 0;
           base.scaled.height = 0;
         }
-        const maxSide = isMobile ? 1680 : 1920;
+        const maxSide = isMobile ? 1120 : 1600;
         const scale = Math.min(1, maxSide / Math.max(1, raw.width, raw.height));
         const sw = Math.max(1, Math.round(raw.width * scale));
         const sh = Math.max(1, Math.round(raw.height * scale));
         const scaled = document.createElement('canvas');
         scaled.width = sw;
         scaled.height = sh;
-        const sCtx = scaled.getContext('2d', { willReadFrequently: true });
+        const sCtx = scaled.getContext('2d');
         if (sCtx) {
           sCtx.imageSmoothingEnabled = true;
-          sCtx.imageSmoothingQuality = 'high';
-          sCtx.drawImage(raw, 0, 0, sw, sh);
-          brightenCropDisplayCanvas(scaled);
+          sCtx.imageSmoothingQuality = 'medium';
+          const lift = computeCropBrightnessLift(raw);
+          if (lift && 'filter' in sCtx) {
+            sCtx.filter = lift.filter;
+            sCtx.drawImage(raw, 0, 0, sw, sh);
+            sCtx.filter = 'none';
+          } else {
+            sCtx.drawImage(raw, 0, 0, sw, sh);
+            if (lift) {
+              brightenCropDisplayCanvasFallback(scaled, lift.gain, lift.gamma);
+            }
+          }
         }
         base = { raw, scaled };
         cropBaseRef.current = base;
@@ -2041,6 +2253,7 @@ export default function DocScannerTool({
 
   const applyDraftCrop = async () => {
     if (!selectedPage) return;
+    cancelBgStillUpgrade();
     const finalCorners = draftCornersRef.current;
     setProcessingPage(true);
     await nextFrame();
@@ -3319,49 +3532,47 @@ export default function DocScannerTool({
                     </div>
                   </div>
 
-                  {/* Stitch Export & Mobile-only Save Locally Actions */}
+                  {/* Stitch Export & Save Locally Actions */}
                   <div className="space-y-2 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.07]">
-                    {isMobile && (
-                      <div className="grid grid-cols-2 gap-2">
-                        <MobileSaveToVaultButton
-                          sourceToolId="doc-scanner"
-                          resetKey={stitchResetKey}
-                          disabled={stitchActivePages.length === 0}
-                          labelZh="保存合成图本地"
-                          labelEn="Save PNG Local"
-                          className="w-full"
-                          getFiles={async () => {
-                            const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-                            const blob = await canvasToPngBlob(c);
-                            c.width = 0;
-                            c.height = 0;
-                            return [
-                              {
-                                blob,
-                                filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
-                              },
-                            ];
-                          }}
-                        />
-                        <MobileSaveToVaultButton
-                          sourceToolId="doc-scanner"
-                          resetKey={`pdf-${stitchResetKey}`}
-                          disabled={stitchActivePages.length === 0}
-                          labelZh="保存合成 PDF 本地"
-                          labelEn="Save PDF Local"
-                          className="w-full"
-                          getFiles={async () => {
-                            const pdfBlob = await buildStitchedPdfBlob();
-                            return [
-                              {
-                                blob: pdfBlob,
-                                filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
-                              },
-                            ];
-                          }}
-                        />
-                      </div>
-                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <MobileSaveToVaultButton
+                        sourceToolId="doc-scanner"
+                        resetKey={stitchResetKey}
+                        disabled={stitchActivePages.length === 0}
+                        labelZh="保存合成图本地"
+                        labelEn="Save PNG Local"
+                        className="w-full"
+                        getFiles={async () => {
+                          const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+                          const blob = await canvasToPngBlob(c);
+                          c.width = 0;
+                          c.height = 0;
+                          return [
+                            {
+                              blob,
+                              filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+                            },
+                          ];
+                        }}
+                      />
+                      <MobileSaveToVaultButton
+                        sourceToolId="doc-scanner"
+                        resetKey={`pdf-${stitchResetKey}`}
+                        disabled={stitchActivePages.length === 0}
+                        labelZh="保存合成 PDF 本地"
+                        labelEn="Save PDF Local"
+                        className="w-full"
+                        getFiles={async () => {
+                          const pdfBlob = await buildStitchedPdfBlob();
+                          return [
+                            {
+                              blob: pdfBlob,
+                              filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
+                            },
+                          ];
+                        }}
+                      />
+                    </div>
 
                     <button
                       type="button"
@@ -3851,85 +4062,84 @@ export default function DocScannerTool({
                       </button>
                     )}
 
-                    {/* Mobile-only Save Locally buttons (strictly omitted on Desktop!) */}
-                    {isMobile &&
-                      (pages.length > 1 ? (
-                        <div className="space-y-2">
-                          <div className="grid grid-cols-2 gap-2">
-                            <MobileSaveToVaultButton
-                              sourceToolId="doc-scanner"
-                              resetKey={`cur-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
-                              labelZh={`保存当前页(第${pages.findIndex((p) => p.id === selectedPage.id) + 1}张)`}
-                              labelEn="Save Current"
-                              className="w-full"
-                              getFiles={async () => {
-                                const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
-                                const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
-                                return [
-                                  {
-                                    blob,
-                                    filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`,
-                                  },
-                                ];
-                              }}
-                            />
-                            <MobileSaveToVaultButton
-                              sourceToolId="doc-scanner"
-                              resetKey={`all-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
-                              labelZh={`分开保存全部${pages.length}张`}
-                              labelEn={`Save All (${pages.length})`}
-                              className="w-full"
-                              getFiles={async () => {
-                                const results: Array<{ blob: Blob; filename: string }> = [];
-                                for (let i = 0; i < pages.length; i++) {
-                                  const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
-                                  results.push({
-                                    blob,
-                                    filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${i + 1}.png`,
-                                  });
-                                }
-                                return results;
-                              }}
-                            />
-                          </div>
-                          <MobileSaveToVaultButton
-                            sourceToolId="doc-scanner"
-                            resetKey={`pdf-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
-                            labelZh={`保存多页 PDF 本地（${pages.length}页）`}
-                            labelEn="Save PDF Local"
-                            className="w-full"
-                            getFiles={async () => {
-                              const pdf = await buildPdfFile(pages, activeDocTitle);
-                              return [{ blob: pdf, filename: pdf.name }];
-                            }}
-                          />
-                        </div>
-                      ) : (
+                    {/* Save Locally buttons (saves into configured folder on Desktop, Documents/Vault on Mobile) */}
+                    {pages.length > 1 ? (
+                      <div className="space-y-2">
                         <div className="grid grid-cols-2 gap-2">
                           <MobileSaveToVaultButton
                             sourceToolId="doc-scanner"
-                            resetKey={`one-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
-                            labelZh={preMergePages ? '保存合成图本地' : '保存图片本地'}
-                            labelEn="Save Img"
+                            resetKey={`cur-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                            labelZh={`保存当前页(第${pages.findIndex((p) => p.id === selectedPage.id) + 1}张)`}
+                            labelEn="Save Current"
                             className="w-full"
                             getFiles={async () => {
+                              const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
                               const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
-                              return [{ blob, filename: `${activeDocTitle || 'ZeroDrop-Scan'}.png` }];
+                              return [
+                                {
+                                  blob,
+                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`,
+                                },
+                              ];
                             }}
                           />
                           <MobileSaveToVaultButton
                             sourceToolId="doc-scanner"
-                            resetKey={`onepdf-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
-                            labelZh="保存 PDF 本地"
-                            labelEn="Save PDF"
+                            resetKey={`all-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
+                            labelZh={`保存全部 ${pages.length} 张到本地`}
+                            labelEn={`Save All (${pages.length})`}
                             className="w-full"
                             getFiles={async () => {
-                              const pdf = await buildPdfFile(pages, activeDocTitle);
-                              return [{ blob: pdf, filename: pdf.name }];
+                              const results: Array<{ blob: Blob; filename: string }> = [];
+                              for (let i = 0; i < pages.length; i++) {
+                                const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
+                                results.push({
+                                  blob,
+                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${i + 1}.png`,
+                                });
+                              }
+                              return results;
                             }}
                           />
                         </div>
-                      ))}
+                        <MobileSaveToVaultButton
+                          sourceToolId="doc-scanner"
+                          resetKey={`pdf-${pages.map((p) => `${p.id}-${p.filter}-${p.strength}`).join(',')}`}
+                          labelZh={`保存多页 PDF 本地（${pages.length}页）`}
+                          labelEn="Save PDF Local"
+                          className="w-full"
+                          getFiles={async () => {
+                            const pdf = await buildPdfFile(pages, activeDocTitle);
+                            return [{ blob: pdf, filename: pdf.name }];
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <MobileSaveToVaultButton
+                          sourceToolId="doc-scanner"
+                          resetKey={`one-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                          labelZh={preMergePages ? '保存合成图本地' : '保存图片本地'}
+                          labelEn="Save Img"
+                          className="w-full"
+                          getFiles={async () => {
+                            const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
+                            return [{ blob, filename: `${activeDocTitle || 'ZeroDrop-Scan'}.png` }];
+                          }}
+                        />
+                        <MobileSaveToVaultButton
+                          sourceToolId="doc-scanner"
+                          resetKey={`onepdf-${selectedPage.id}-${selectedPage.filter}-${selectedPage.strength}`}
+                          labelZh="保存 PDF 本地"
+                          labelEn="Save PDF"
+                          className="w-full"
+                          getFiles={async () => {
+                            const pdf = await buildPdfFile(pages, activeDocTitle);
+                            return [{ blob: pdf, filename: pdf.name }];
+                          }}
+                        />
+                      </div>
+                    )}
 
                     {/* Desktop quick single-page PNG export when multiple separate pages are loaded */}
                     {!isMobile && pages.length > 1 && (

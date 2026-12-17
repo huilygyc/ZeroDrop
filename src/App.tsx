@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
   FolderOpen,
   HardDrive,
   Loader2,
@@ -13,6 +14,7 @@ import {
 import { Header } from './components/Header';
 import { CommandPalette } from './components/CommandPalette';
 import { MobileFileVault } from './components/MobileFileVault';
+import { SettingsModal, subscribeOpenSettings } from './components/SettingsModal';
 import { SmartDropzone } from './components/SmartDropzone';
 import { ToolCard } from './components/ToolCard';
 import { ToolErrorBoundary } from './components/ToolErrorBoundary';
@@ -21,6 +23,7 @@ import { getToolById, TOOLS_REGISTRY } from './tools/registry';
 import { useToolOrder } from './hooks/useToolOrder';
 import { registerBackHandler } from './lib/backHandler';
 import { formatBytes } from './lib/format';
+import { getAppVersion } from './lib/localSave';
 import { useIsMobilePlatform } from './lib/mobilePlatform';
 import {
   getMobileVaultSummary,
@@ -59,18 +62,37 @@ export default function App() {
   const [downloadToast, setDownloadToast] = useState<DesktopDownloadInfo | null>(null);
   const [category, setCategory] = useState<FilterTab>('all');
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{ tag: string; url: string } | null>(null);
   const [editOrderMode, setEditOrderMode] = useState(false);
   const draggedToolIdRef = useRef<string | null>(null);
 
   const {
     orderedTools,
     pinnedSet,
+    recentIdSet,
+    recentCount,
+    sortMode,
     isCustomized,
+    recordToolUse,
+    setSortMode,
+    toggleRecentSort,
     togglePin,
     moveToolInVisibleList,
     reorderByDrag,
     resetOrder,
   } = useToolOrder(TOOLS_REGISTRY);
+
+  // Record every active tool visit (card click, SmartDropzone, CommandPalette, handoff, or deep link)
+  useEffect(() => {
+    if (activeToolId) {
+      recordToolUse(activeToolId);
+    }
+  }, [activeToolId, recordToolUse]);
+
+  useEffect(() => {
+    return subscribeOpenSettings(() => setSettingsOpen(true));
+  }, []);
 
   // Sync browser / Android back navigation
   useEffect(() => {
@@ -157,12 +179,45 @@ export default function App() {
       toastTimer = window.setTimeout(() => setDownloadToast(null), 7000);
     });
 
-    bridge.notifyReady?.();
+    // Give Chromium a brief paint tick after React commit so Electron reveals a fully painted first frame
+    const readyTimer = window.setTimeout(() => {
+      bridge.notifyReady?.();
+    }, 32);
 
     return () => {
       unsubOpen?.();
       unsubDl?.();
       window.clearTimeout(toastTimer);
+      window.clearTimeout(readyTimer);
+    };
+  }, []);
+
+  // Dismiss Android native SplashScreen only after React has committed and painted the first frame
+  useEffect(() => {
+    const androidBridge = (
+      window as Window & {
+        ZeroDropAndroid?: { notifyAppReady?: () => void };
+      }
+    ).ZeroDropAndroid;
+    if (!androidBridge?.notifyAppReady) return;
+
+    let notified = false;
+    const signalReady = () => {
+      if (notified) return;
+      notified = true;
+      androidBridge.notifyAppReady?.();
+    };
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(signalReady);
+    });
+    // Safety cap in case Android's splash OnPreDrawListener pauses rAF on legacy WebViews
+    const fallbackTimer = window.setTimeout(signalReady, 150);
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      window.clearTimeout(fallbackTimer);
     };
   }, []);
 
@@ -277,6 +332,11 @@ export default function App() {
 
   const visibleToolIds = useMemo(() => visibleTools.map((tool) => tool.id), [visibleTools]);
 
+  const hasVisibleRecent = useMemo(
+    () => visibleTools.some((tool) => recentIdSet.has(tool.id)),
+    [visibleTools, recentIdSet]
+  );
+
   const counts = useMemo(
     () => ({
       all: TOOLS_REGISTRY.length,
@@ -303,6 +363,8 @@ export default function App() {
       <Header
         onGoHome={goHome}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onUpdateInfo={setUpdateInfo}
         onOpenMobileVault={isMobile ? openMobileVault : undefined}
         mobileVaultCount={vaultSummary.count}
         mobileVaultActive={mobileVaultOpen && !activeTool}
@@ -415,10 +477,10 @@ export default function App() {
 
             {/* Category Filter & Tool Order Editor Bar */}
             <section className="mt-7 sm:mt-14">
-              <div className="mb-4 flex items-center justify-between gap-2.5 sm:mb-6">
+              <div className="mb-4 flex items-center justify-between gap-2 sm:mb-6 sm:gap-2.5">
                 <div
                   role="tablist"
-                  className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl border border-slate-900/[0.08] bg-white p-1 shadow-sm dark:border-white/[0.08] dark:bg-[#13151A]"
+                  className="no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto rounded-2xl border border-slate-900/[0.08] bg-white p-1 shadow-sm dark:border-white/[0.08] dark:bg-[#13151A] sm:flex-initial"
                 >
                   {(
                     [
@@ -455,8 +517,52 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* User-Customizable Display Order Toggle */}
+                {/* Recent-Use & User-Customizable Display Order Controls */}
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {!editOrderMode && (
+                    <button
+                      type="button"
+                      aria-pressed={sortMode === 'recent'}
+                      title={
+                        sortMode === 'recent'
+                          ? locale === 'zh'
+                            ? '当前已按近期使用排序，点击恢复之前的自定义排序'
+                            : 'Sorted by recent use — click to restore your custom order'
+                          : locale === 'zh'
+                            ? '按近期使用先后排序'
+                            : 'Sort by most recently used'
+                      }
+                      onClick={() => {
+                        setEditOrderMode(false);
+                        toggleRecentSort();
+                      }}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-2 text-xs font-semibold transition-colors sm:px-3 ${
+                        sortMode === 'recent'
+                          ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 hover:bg-blue-500/15 dark:border-blue-400/40 dark:bg-blue-500/15 dark:text-blue-300'
+                          : 'border-slate-900/[0.08] bg-white text-slate-700 hover:border-blue-500/40 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-200'
+                      }`}
+                    >
+                      {sortMode === 'recent' ? (
+                        <>
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span className="hidden sm:inline">
+                            {locale === 'zh' ? '恢复自定义排序' : 'Custom Order'}
+                          </span>
+                          <span className="sm:hidden">
+                            {locale === 'zh' ? '恢复排序' : 'Custom'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Clock className="h-3.5 w-3.5 text-blue-500" />
+                          <span className="hidden sm:inline">
+                            {locale === 'zh' ? '近期使用' : 'Recent'}
+                          </span>
+                          <span className="sm:hidden">{locale === 'zh' ? '近期' : 'Recent'}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                   {editOrderMode && isCustomized && (
                     <button
                       type="button"
@@ -471,8 +577,13 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    onClick={() => setEditOrderMode((v) => !v)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                    onClick={() => {
+                      if (!editOrderMode && sortMode === 'recent') {
+                        setSortMode('custom');
+                      }
+                      setEditOrderMode((v) => !v);
+                    }}
+                    className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-2 text-xs font-semibold transition-colors sm:px-3 ${
                       editOrderMode
                         ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
                         : 'border-slate-900/[0.08] bg-white text-slate-700 hover:border-blue-500/40 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-200'
@@ -501,6 +612,18 @@ export default function App() {
                   {locale === 'zh'
                     ? '提示：点击星标可将高频工具置顶；电脑端可直接拖拽卡片，手机端可点上下箭头调整顺序，自动保存。'
                     : 'Tip: Star favorites to pin them on top; drag cards on desktop or use arrow buttons on mobile. Saved automatically.'}
+                </div>
+              )}
+
+              {!editOrderMode && sortMode === 'recent' && !hasVisibleRecent && (
+                <div className="mb-3.5 rounded-xl border border-blue-500/20 bg-blue-500/[0.06] px-3.5 py-2 text-xs text-blue-700 dark:text-blue-300">
+                  {recentCount === 0
+                    ? locale === 'zh'
+                      ? '已切换为「近期使用」排序：当前暂无使用记录，打开任意工具后会自动排到最前。'
+                      : 'Sorted by recent use: no history yet — open any tool and it will move to the top.'
+                    : locale === 'zh'
+                      ? '当前分类下暂无近期使用记录，打开本分类工具后会自动排到最前。'
+                      : 'No recently used tools in this category yet — open one to move it to the top.'}
                 </div>
               )}
 
@@ -539,14 +662,23 @@ export default function App() {
       <footer className="border-t border-slate-900/[0.06] py-5 dark:border-white/[0.06] sm:py-6">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 text-xs text-slate-500 dark:text-slate-400 sm:px-6">
           <span>{t.home.footerNote}</span>
-          <a
-            href="https://github.com/huilygyc/ZeroDrop"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-medium text-slate-700 hover:text-blue-600 dark:text-slate-300 dark:hover:text-blue-400"
-          >
-            GitHub ↗
-          </a>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="font-mono text-[11px] font-medium text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
+            >
+              v{getAppVersion()} · {locale === 'zh' ? '设置' : 'Settings'}
+            </button>
+            <a
+              href="https://github.com/huilygyc/ZeroDrop"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-slate-700 hover:text-blue-600 dark:text-slate-300 dark:hover:text-blue-400"
+            >
+              GitHub ↗
+            </a>
+          </div>
         </div>
       </footer>
 
@@ -558,13 +690,25 @@ export default function App() {
             <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
               {downloadToast.filename}
             </p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {locale === 'zh' ? '已保存至本地' : 'Saved locally'}
+            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+              {downloadToast.count && downloadToast.count > 1
+                ? locale === 'zh'
+                  ? `已保存 ${downloadToast.count} 个文件至同一目录`
+                  : `Saved ${downloadToast.count} files into one folder`
+                : locale === 'zh'
+                  ? '已保存至本地'
+                  : 'Saved locally'}
             </p>
           </div>
           <button
             type="button"
-            onClick={() => void window.zeroDropDesktop?.showItemInFolder(downloadToast.savedPath)}
+            onClick={() => {
+              if (downloadToast.count && downloadToast.count > 1 && downloadToast.savedDir) {
+                void window.zeroDropDesktop?.openFolder?.(downloadToast.savedDir);
+              } else {
+                void window.zeroDropDesktop?.showItemInFolder(downloadToast.savedPath);
+              }
+            }}
             className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
           >
             <FolderOpen className="h-3.5 w-3.5" />
@@ -584,6 +728,12 @@ export default function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onSelectTool={(tool) => navigateToTool(tool)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        updateInfo={updateInfo}
       />
     </div>
   );

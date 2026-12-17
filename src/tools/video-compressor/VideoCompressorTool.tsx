@@ -422,6 +422,7 @@ interface UnifiedOutput {
   url: string;
   size: number;
   blob: Blob | null;
+  nativeToken?: string;
   engineLabel: string;
   elapsedSec: number;
   save: (filename: string) => Promise<string | null>;
@@ -714,6 +715,7 @@ export default function VideoCompressorTool({
         url: result.url,
         size: result.size,
         blob: result.blob,
+        nativeToken: result.nativeToken,
         engineLabel: usedEngine,
         elapsedSec,
         save: async (filename: string) => {
@@ -1085,8 +1087,9 @@ export default function VideoCompressorTool({
                   <MobileSaveToVaultButton
                     sourceToolId="video-compressor"
                     blob={output.blob}
+                    nativeToken={output.nativeToken}
                     getFiles={
-                      output.blob
+                      output.blob || output.nativeToken
                         ? undefined
                         : async () => [
                             {

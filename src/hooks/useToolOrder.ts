@@ -3,23 +3,49 @@ import type { ToolDefinition } from '../types/tool';
 
 const STORAGE_KEY = 'zerodrop-tool-order-v1';
 
+export type ToolSortMode = 'custom' | 'recent';
+
 interface PersistedToolPrefs {
   order: string[];
   pinned: string[];
+  recent: string[];
+  sortMode: ToolSortMode;
+}
+
+const DEFAULT_PREFS: PersistedToolPrefs = {
+  order: [],
+  pinned: [],
+  recent: [],
+  sortMode: 'custom',
+};
+
+function dedupeStrings(items: unknown): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item === 'string' && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 function readPrefs(): PersistedToolPrefs {
-  if (typeof window === 'undefined') return { order: [], pinned: [] };
+  if (typeof window === 'undefined') return DEFAULT_PREFS;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { order: [], pinned: [] };
+    if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw) as Partial<PersistedToolPrefs>;
     return {
-      order: Array.isArray(parsed.order) ? parsed.order.filter((x) => typeof x === 'string') : [],
-      pinned: Array.isArray(parsed.pinned) ? parsed.pinned.filter((x) => typeof x === 'string') : [],
+      order: dedupeStrings(parsed.order),
+      pinned: dedupeStrings(parsed.pinned),
+      recent: dedupeStrings(parsed.recent),
+      sortMode: parsed.sortMode === 'recent' ? 'recent' : 'custom',
     };
   } catch {
-    return { order: [], pinned: [] };
+    return DEFAULT_PREFS;
   }
 }
 
@@ -32,24 +58,32 @@ function writePrefs(prefs: PersistedToolPrefs): void {
 }
 
 /**
- * Manages user-customizable tool display order and pinned favorites on the homepage.
+ * Manages user-customizable tool display order, pinned favorites, and recently-used sorting on the homepage.
  * Persists cleanly in localStorage across Web, Electron desktop, and Android APK.
  */
 export function useToolOrder(registry: ToolDefinition[]) {
   const [prefs, setPrefs] = useState<PersistedToolPrefs>(readPrefs);
 
   const defaultIds = useMemo(() => registry.map((t) => t.id), [registry]);
+  const validIdSet = useMemo(() => new Set(defaultIds), [defaultIds]);
 
   const effectiveOrder = useMemo(() => {
-    const validSet = new Set(defaultIds);
-    const cleaned = prefs.order.filter((id) => validSet.has(id));
-    const missing = defaultIds.filter((id) => !cleaned.includes(id));
+    const cleaned = prefs.order.filter((id) => validIdSet.has(id));
+    const cleanedSet = new Set(cleaned);
+    const missing = defaultIds.filter((id) => !cleanedSet.has(id));
     return [...cleaned, ...missing];
-  }, [defaultIds, prefs.order]);
+  }, [defaultIds, validIdSet, prefs.order]);
 
   const pinnedSet = useMemo(() => new Set(prefs.pinned), [prefs.pinned]);
 
-  const orderedTools = useMemo(() => {
+  const recentIds = useMemo(
+    () => prefs.recent.filter((id) => validIdSet.has(id)),
+    [prefs.recent, validIdSet]
+  );
+
+  const recentIdSet = useMemo(() => new Set(recentIds), [recentIds]);
+
+  const customOrderedTools = useMemo(() => {
     const byId = new Map(registry.map((t) => [t.id, t]));
     const pinnedList: ToolDefinition[] = [];
     const regularList: ToolDefinition[] = [];
@@ -64,19 +98,62 @@ export function useToolOrder(registry: ToolDefinition[]) {
     return [...pinnedList, ...regularList];
   }, [registry, effectiveOrder, pinnedSet]);
 
+  const orderedTools = useMemo(() => {
+    if (prefs.sortMode !== 'recent') return customOrderedTools;
+
+    const byId = new Map(registry.map((t) => [t.id, t]));
+    const recentList: ToolDefinition[] = [];
+    for (const id of recentIds) {
+      const tool = byId.get(id);
+      if (tool) recentList.push(tool);
+    }
+    const remainingList = customOrderedTools.filter((tool) => !recentIdSet.has(tool.id));
+    return [...recentList, ...remainingList];
+  }, [prefs.sortMode, customOrderedTools, registry, recentIds, recentIdSet]);
+
   const updatePrefs = useCallback((updater: (prev: PersistedToolPrefs) => PersistedToolPrefs) => {
     setPrefs((prev) => {
       const next = updater(prev);
+      if (next === prev) return prev;
       writePrefs(next);
       return next;
     });
   }, []);
+
+  const recordToolUse = useCallback(
+    (toolId: string) => {
+      if (!validIdSet.has(toolId)) return;
+      updatePrefs((prev) => {
+        if (prev.recent[0] === toolId) return prev;
+        return {
+          ...prev,
+          recent: [toolId, ...prev.recent.filter((id) => id !== toolId)],
+        };
+      });
+    },
+    [validIdSet, updatePrefs]
+  );
+
+  const setSortMode = useCallback(
+    (mode: ToolSortMode) => {
+      updatePrefs((prev) => (prev.sortMode === mode ? prev : { ...prev, sortMode: mode }));
+    },
+    [updatePrefs]
+  );
+
+  const toggleRecentSort = useCallback(() => {
+    updatePrefs((prev) => ({
+      ...prev,
+      sortMode: prev.sortMode === 'recent' ? 'custom' : 'recent',
+    }));
+  }, [updatePrefs]);
 
   const togglePin = useCallback(
     (toolId: string) => {
       updatePrefs((prev) => {
         const exists = prev.pinned.includes(toolId);
         return {
+          ...prev,
           order: prev.order.length > 0 ? prev.order : defaultIds,
           pinned: exists ? prev.pinned.filter((id) => id !== toolId) : [toolId, ...prev.pinned],
         };
@@ -138,7 +215,7 @@ export function useToolOrder(registry: ToolDefinition[]) {
   );
 
   const resetOrder = useCallback(() => {
-    updatePrefs(() => ({ order: [], pinned: [] }));
+    updatePrefs((prev) => ({ ...prev, order: [], pinned: [], sortMode: 'custom' }));
   }, [updatePrefs]);
 
   const isCustomized = prefs.order.length > 0 || prefs.pinned.length > 0;
@@ -146,7 +223,13 @@ export function useToolOrder(registry: ToolDefinition[]) {
   return {
     orderedTools,
     pinnedSet,
+    recentIdSet,
+    recentCount: recentIds.length,
+    sortMode: prefs.sortMode,
     isCustomized,
+    recordToolUse,
+    setSortMode,
+    toggleRecentSort,
     togglePin,
     moveToolInVisibleList,
     reorderByDrag,

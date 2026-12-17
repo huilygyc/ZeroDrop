@@ -1093,6 +1093,12 @@ export default function VideoToolkitTool({
               <MobileSaveToVaultButton
                 sourceToolId="video-toolkit"
                 blob={resultMedia.blob}
+                nativeToken={resultMedia.nativeToken}
+                getFiles={
+                  resultMedia.blob || resultMedia.nativeToken
+                    ? undefined
+                    : async () => [{ blob: await resultMedia.toFile(resultName), filename: resultName }]
+                }
                 filename={resultName}
               />
             </div>

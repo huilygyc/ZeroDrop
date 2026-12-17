@@ -9,6 +9,7 @@ import {
   Globe,
   Moon,
   Search,
+  Settings,
   ShieldCheck,
   Sun,
   WifiOff,
@@ -17,11 +18,14 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../i18n/LanguageContext';
+import { getAppVersion, subscribeLocalSaveSettings } from '../lib/localSave';
 import { useIsMobilePlatform } from '../lib/mobilePlatform';
 
 interface HeaderProps {
   onGoHome: () => void;
   onOpenCommandPalette: () => void;
+  onOpenSettings: () => void;
+  onUpdateInfo?: (info: { tag: string; url: string } | null) => void;
   onOpenMobileVault?: () => void;
   mobileVaultCount?: number;
   mobileVaultActive?: boolean;
@@ -45,6 +49,8 @@ function compareSemver(remoteTag: string, currentVer: string): boolean {
 export function Header({
   onGoHome,
   onOpenCommandPalette,
+  onOpenSettings,
+  onUpdateInfo,
   onOpenMobileVault,
   mobileVaultCount = 0,
   mobileVaultActive = false,
@@ -63,7 +69,7 @@ export function Header({
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.isDesktop);
   const hasNativeFFmpeg = Boolean(desktopBridge?.hasNativeFFmpeg);
-  const currentVersion = desktopBridge?.appVersion || '1.4.3';
+  const currentVersion = getAppVersion();
 
   const isMac =
     typeof navigator !== 'undefined' &&
@@ -80,13 +86,17 @@ export function Header({
     };
   }, []);
 
-  // Load desktop quick-save preference
+  // Load & stay synced with desktop quick-save preference
   useEffect(() => {
     if (!desktopBridge?.getSettings) return;
-    void desktopBridge
-      .getSettings()
-      .then((s) => setQuickSave(Boolean(s?.quickSave)))
-      .catch(() => {});
+    const sync = () => {
+      void desktopBridge
+        .getSettings()
+        .then((s) => setQuickSave(Boolean(s?.quickSave)))
+        .catch(() => {});
+    };
+    sync();
+    return subscribeLocalSaveSettings(sync);
   }, [desktopBridge]);
 
   // Lightweight GitHub Release update check (only when online, once per session)
@@ -107,7 +117,9 @@ export function Header({
           data.html_url &&
           compareSemver(data.tag_name, currentVersion)
         ) {
-          setUpdateInfo({ tag: data.tag_name, url: data.html_url });
+          const nextInfo = { tag: data.tag_name, url: data.html_url };
+          setUpdateInfo(nextInfo);
+          onUpdateInfo?.(nextInfo);
         }
       } catch {
         // Offline or rate-limited — stay silent
@@ -117,7 +129,7 @@ export function Header({
     return () => {
       cancelled = true;
     };
-  }, [isOnline, currentVersion]);
+  }, [isOnline, currentVersion, onUpdateInfo]);
 
   useEffect(() => {
     if (!showPrivacyPopover) return;
@@ -152,12 +164,21 @@ export function Header({
           <button
             type="button"
             onClick={onGoHome}
-            className="group flex items-center gap-2 rounded-xl py-1 pr-1 text-left transition-opacity hover:opacity-90 sm:gap-2.5 sm:pr-2"
+            className="group flex items-center gap-2 rounded-xl py-1 pr-1 text-left transition-opacity hover:opacity-90 sm:gap-2.5 sm:pr-1.5"
           >
             <BrandLogo className="h-7 w-7 shrink-0 transition-transform duration-200 group-hover:scale-105" />
             <span className="font-display text-[15px] font-bold tracking-tight text-slate-950 dark:text-white">
               ZeroDrop
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title={locale === 'zh' ? '查看版本与设置' : 'Version & Settings'}
+            className="hidden items-center rounded-full border border-slate-900/[0.08] bg-slate-100/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 transition-colors hover:border-blue-500/35 hover:text-blue-600 dark:border-white/[0.08] dark:bg-white/[0.06] dark:text-slate-400 dark:hover:text-blue-300 sm:inline-flex"
+          >
+            v{currentVersion}
           </button>
 
           {updateInfo && (
@@ -335,6 +356,16 @@ export function Header({
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-white"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label={locale === 'zh' ? '设置' : 'Settings'}
+            title={locale === 'zh' ? `设置 · v${currentVersion}` : `Settings · v${currentVersion}`}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-900/[0.08] bg-white text-slate-600 transition-colors hover:border-blue-500/35 hover:bg-slate-50 hover:text-blue-600 dark:border-white/[0.08] dark:bg-[#13151A] dark:text-slate-300 dark:hover:bg-[#1B1F28] dark:hover:text-blue-400"
+          >
+            <Settings className="h-4 w-4" />
           </button>
 
           <a
