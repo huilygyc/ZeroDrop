@@ -4,7 +4,7 @@ const hasBundledFFmpeg = process.argv.includes('--zerodrop-ffmpeg=1');
 const hasNativeFFmpeg = process.argv.includes('--zerodrop-native-ffmpeg=1');
 const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
-const appVersion = versionArg ? versionArg.split('=')[1] : '1.4.2';
+const appVersion = versionArg ? versionArg.split('=')[1] : '1.5.0';
 
 contextBridge.exposeInMainWorld('zeroDropDesktop', {
   isDesktop: true,
@@ -22,7 +22,13 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
   },
   getSettings: () => ipcRenderer.invoke('zerodrop:settings:get'),
   setQuickSave: (enabled) => ipcRenderer.invoke('zerodrop:settings:set-quicksave', enabled),
+  updateSettings: (patch) => ipcRenderer.invoke('zerodrop:settings:update', patch),
+  pickSaveDir: () => ipcRenderer.invoke('zerodrop:settings:pick-save-dir'),
+  setTheme: (theme) => ipcRenderer.send('zerodrop:settings:set-theme', theme),
   showItemInFolder: (filePath) => ipcRenderer.invoke('zerodrop:shell:show-item', filePath),
+  openFolder: (dirPath) => ipcRenderer.invoke('zerodrop:shell:open-dir', dirPath),
+  saveFilesToLocal: (payload) => ipcRenderer.invoke('zerodrop:fs:save-files', payload),
+  saveNativeFFmpegToLocal: (payload) => ipcRenderer.invoke('zerodrop:fs:save-native-ffmpeg', payload),
   notifyReady: () => ipcRenderer.send('zerodrop:renderer-ready'),
   onOpenFiles: (callback) => {
     const handler = (_event, files) => callback(files);

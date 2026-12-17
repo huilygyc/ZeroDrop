@@ -60,14 +60,25 @@ async function inspectPhotoExif(file: File): Promise<ParsedExifSummary> {
   try {
     const exifr = await import('exifr');
     const [allTags, gps] = await Promise.all([
-      exifr.parse(file, { tiff: true, exif: true, gps: true, iptc: true, xmp: true }).catch(() => null),
+      exifr
+        .parse(file, {
+          ihdr: false,
+          jfif: false,
+          icc: false,
+          tiff: true,
+          exif: true,
+          gps: true,
+          iptc: true,
+          xmp: true,
+        })
+        .catch(() => null),
       exifr.gps(file).catch(() => null),
     ]);
 
     const entries: Array<[string, string]> = [];
     if (allTags && typeof allTags === 'object') {
       for (const [k, v] of Object.entries(allTags as Record<string, unknown>)) {
-        if (v === undefined || v === null) continue;
+        if (k === 'errors' || v === undefined || v === null) continue;
         if (k === 'MakerNote' || k === 'UserComment') {
           entries.push([k, '[Present — will be scrubbed]']);
         } else {
@@ -162,9 +173,20 @@ export default function ExifScrubberTool({
       // Independently re-verify scrubbed bytes with exifr
       const exifr = await import('exifr');
       const remaining = await exifr
-        .parse(scrubbed.blob, { tiff: true, exif: true, gps: true, iptc: true, xmp: true })
+        .parse(scrubbed.blob, {
+          ihdr: false,
+          jfif: false,
+          icc: false,
+          tiff: true,
+          exif: true,
+          gps: true,
+          iptc: true,
+          xmp: true,
+        })
         .catch(() => null);
-      const remainingCount = remaining ? Object.keys(remaining).length : 0;
+      const remainingCount = remaining
+        ? Object.keys(remaining as Record<string, unknown>).filter((k) => k !== 'errors').length
+        : 0;
 
       setItems((prev) =>
         prev.map((i) =>
@@ -254,8 +276,8 @@ export default function ExifScrubberTool({
           title={t.common.dropOrClick}
           subtitle={
             locale === 'zh'
-              ? '检测手机照片隐藏的 GPS 定位坐标、相机型号与拍摄时间 · JPEG / PNG 100% 无损剥离二进制元数据，画质零损失'
-              : 'Inspect hidden GPS coordinates, camera serials, and timestamps · 100% lossless binary EXIF/XMP scrubbing for JPEG & PNG'
+              ? '检测手机照片隐藏的 GPS 定位坐标、相机型号与拍摄时间 · JPEG / PNG / WebP 100% 无损剥离二进制元数据，画质零损失'
+              : 'Inspect hidden GPS coordinates, camera serials, and timestamps · 100% lossless binary EXIF/XMP/C2PA scrubbing for JPEG, PNG & WebP'
           }
         />
       </div>

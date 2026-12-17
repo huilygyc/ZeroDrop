@@ -13,6 +13,23 @@ export interface DesktopIncomingFile {
 export interface DesktopDownloadInfo {
   filename: string;
   savedPath: string;
+  savedDir?: string;
+  count?: number;
+}
+
+export interface DesktopSettingsState {
+  quickSave: boolean;
+  theme?: 'light' | 'dark' | null;
+  saveDir: string;
+  autoBatchSubfolder: boolean;
+  defaultSaveDir: string;
+  effectiveSaveDir: string;
+}
+
+export interface DesktopBatchSaveResult {
+  savedDir: string;
+  savedPaths: string[];
+  count: number;
 }
 
 export interface DesktopFFmpegInput {
@@ -72,9 +89,26 @@ export interface ZeroDropDesktopBridge {
   hasNativeFFmpeg: boolean;
   hasBundledOcr: boolean;
   getPathForFile?: (file: File) => string;
-  getSettings: () => Promise<{ quickSave: boolean }>;
-  setQuickSave: (enabled: boolean) => Promise<{ quickSave: boolean }>;
+  getSettings: () => Promise<DesktopSettingsState>;
+  setQuickSave: (enabled: boolean) => Promise<DesktopSettingsState>;
+  updateSettings?: (patch: {
+    quickSave?: boolean;
+    saveDir?: string;
+    autoBatchSubfolder?: boolean;
+  }) => Promise<DesktopSettingsState>;
+  pickSaveDir?: () => Promise<{ canceled: boolean; settings: DesktopSettingsState }>;
+  setTheme?: (theme: 'light' | 'dark') => void;
   showItemInFolder: (filePath: string) => Promise<void>;
+  openFolder?: (dirPath?: string) => Promise<void>;
+  saveFilesToLocal?: (payload: {
+    files: Array<{ name: string; data: Uint8Array }>;
+    subfolder?: string;
+  }) => Promise<DesktopBatchSaveResult>;
+  saveNativeFFmpegToLocal?: (payload: {
+    token: string;
+    filename: string;
+    subfolder?: string;
+  }) => Promise<DesktopBatchSaveResult>;
   notifyReady: () => void;
   onOpenFiles: (callback: (files: DesktopIncomingFile[]) => void) => () => void;
   onDownloadComplete: (callback: (info: DesktopDownloadInfo) => void) => () => void;
@@ -93,6 +127,7 @@ export interface ZeroDropDesktopBridge {
 }
 
 declare global {
+  const __APP_VERSION__: string;
   interface Window {
     zeroDropDesktop?: ZeroDropDesktopBridge;
   }

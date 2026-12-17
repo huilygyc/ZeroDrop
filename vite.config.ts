@@ -4,6 +4,16 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const pkgVersion = (() => {
+  try {
+    const raw = fs.readFileSync(path.resolve('package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: string };
+    return parsed.version || '1.5.0';
+  } catch {
+    return '1.5.0';
+  }
+})();
+
 function localOcrModelsPlugin(): Plugin {
   const ocrDir = path.resolve('node_modules/@gutenye/ocr-models/assets');
   const ortDir = path.resolve('node_modules/onnxruntime-web/dist');
@@ -84,6 +94,9 @@ function localOcrModelsPlugin(): Plugin {
 }
 
 export default defineConfig({
+  define: {
+    __APP_VERSION__: JSON.stringify(pkgVersion),
+  },
   plugins: [
     localOcrModelsPlugin(),
     react(),

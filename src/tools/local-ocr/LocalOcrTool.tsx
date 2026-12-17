@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Crop,
   Download,
@@ -9,6 +11,7 @@ import {
   RefreshCw,
   ScanText,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
@@ -128,6 +131,11 @@ export default function LocalOcrTool({
   const { locale, t } = useLanguage();
   const [file, setFile] = useState<File | null>(null);
   const [isPdf, setIsPdf] = useState(false);
+  const [pdfTotalPages, setPdfTotalPages] = useState<number>(1);
+  const [previewPage, setPreviewPage] = useState<number>(1);
+  const [pageMode, setPageMode] = useState<'all' | 'range'>('all');
+  const [rangeStart, setRangeStart] = useState<string>('1');
+  const [rangeEnd, setRangeEnd] = useState<string>('1');
   const [engineMode, setEngineMode] = useState<OcrEngineMode>('ppocr-v4');
   const [minConfidence, setMinConfidence] = useState<number>(50);
   const [cropMode, setCropMode] = useState<boolean>(false);
@@ -135,6 +143,10 @@ export default function LocalOcrTool({
 
   const [imageLoading, setImageLoading] = useState(false);
   const [running, setRunning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [wasStopped, setWasStopped] = useState(false);
+  const [completedPages, setCompletedPages] = useState<number>(0);
+  const [targetPages, setTargetPages] = useState<number>(0);
   const [progress, setProgress] = useState(0);
   const [statusLabel, setStatusLabel] = useState('');
   const [detectedLines, setDetectedLines] = useState<OcrBoxLine[]>([]);
@@ -148,6 +160,10 @@ export default function LocalOcrTool({
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const resultPanelRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const cancelRequestedRef = useRef(false);
+  const pdfBytesRef = useRef<Uint8Array | null>(null);
+  const previewPageRef = useRef<number>(1);
+  previewPageRef.current = previewPage;
   const isDraggingCropRef = useRef(false);
   const cropStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -223,16 +239,62 @@ export default function LocalOcrTool({
     paintPreview(detectedLines, cropRect);
   }, [detectedLines, cropRect, paintPreview]);
 
+  useEffect(() => {
+    return () => {
+      cancelRequestedRef.current = true;
+      releaseBaseCanvas();
+    };
+  }, [releaseBaseCanvas]);
+
+  const renderPdfPreviewPage = useCallback(
+    async (bytes: Uint8Array, pageNum: number, expectedSeq: number) => {
+      setImageLoading(true);
+      try {
+        const doc = await openPdfForRender(bytes);
+        try {
+          const safePage = Math.max(1, Math.min(doc.numPages, pageNum));
+          const rendered = await renderPdfPageToCanvas(doc, safePage, 1.8, 2200);
+          if (expectedSeq !== loadSeqRef.current) {
+            rendered.canvas.width = 0;
+            rendered.canvas.height = 0;
+            return;
+          }
+          releaseBaseCanvas();
+          baseCanvasRef.current = rendered.canvas;
+          setPreviewPage(safePage);
+          requestAnimationFrame(() => paintPreview([], null));
+        } finally {
+          await doc.destroy();
+        }
+      } catch (err) {
+        if (expectedSeq === loadSeqRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (expectedSeq === loadSeqRef.current) {
+          setImageLoading(false);
+        }
+      }
+    },
+    [paintPreview, releaseBaseCanvas]
+  );
+
   const loadFiles = useCallback(
     async (incoming: File[]) => {
       const f = incoming[0];
       if (!f) return;
+      cancelRequestedRef.current = true;
       const seq = ++loadSeqRef.current;
       releaseBaseCanvas();
+      pdfBytesRef.current = null;
       setError(null);
       setExtractedText('');
       setDetectedLines([]);
       setUsedCompatEngine(false);
+      setWasStopped(false);
+      setStopping(false);
+      setCompletedPages(0);
+      setTargetPages(0);
       setCropRect(null);
       setCropMode(false);
       setProgress(0);
@@ -242,6 +304,11 @@ export default function LocalOcrTool({
       const pdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
       setFile(f);
       setIsPdf(pdf);
+      setPdfTotalPages(1);
+      setPreviewPage(1);
+      setPageMode('all');
+      setRangeStart('1');
+      setRangeEnd('1');
 
       try {
         let canvas: HTMLCanvasElement;
@@ -249,6 +316,12 @@ export default function LocalOcrTool({
           const bytes = new Uint8Array(await f.arrayBuffer());
           const doc = await openPdfForRender(bytes);
           try {
+            if (seq === loadSeqRef.current) {
+              pdfBytesRef.current = bytes;
+              setPdfTotalPages(doc.numPages);
+              setRangeStart('1');
+              setRangeEnd(String(doc.numPages));
+            }
             const rendered = await renderPdfPageToCanvas(doc, 1, 1.8, 2200);
             canvas = rendered.canvas;
           } finally {
@@ -275,6 +348,37 @@ export default function LocalOcrTool({
     },
     [paintPreview, releaseBaseCanvas]
   );
+
+  const handleSwitchPreviewPage = (nextPage: number) => {
+    if (!isPdf || running || imageLoading || !pdfBytesRef.current) return;
+    const clamped = Math.max(1, Math.min(pdfTotalPages, nextPage));
+    if (clamped === previewPage) return;
+    setDetectedLines([]);
+    void renderPdfPreviewPage(pdfBytesRef.current, clamped, loadSeqRef.current);
+  };
+
+  const resolvedRange = useMemo(() => {
+    if (!isPdf) return { start: 1, end: 1, count: 1 };
+    if (pageMode === 'all') {
+      return { start: 1, end: pdfTotalPages, count: pdfTotalPages };
+    }
+    const rawS = parseInt(rangeStart, 10);
+    const rawE = parseInt(rangeEnd, 10);
+    const start = Number.isFinite(rawS) ? Math.max(1, Math.min(pdfTotalPages, rawS)) : 1;
+    const end = Number.isFinite(rawE) ? Math.max(start, Math.min(pdfTotalPages, rawE)) : pdfTotalPages;
+    return { start, end, count: end - start + 1 };
+  }, [isPdf, pageMode, pdfTotalPages, rangeStart, rangeEnd]);
+
+  const handleStopOcr = () => {
+    if (!running) return;
+    cancelRequestedRef.current = true;
+    setStopping(true);
+    setStatusLabel(
+      locale === 'zh'
+        ? '正在停止，当前页完成后立即保留已识别结果...'
+        : 'Stopping after current page — keeping completed results...'
+    );
+  };
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
     void loadFiles(files);
@@ -368,10 +472,16 @@ export default function LocalOcrTool({
       return;
     }
 
+    cancelRequestedRef.current = false;
     setRunning(true);
+    setStopping(false);
+    setWasStopped(false);
     setError(null);
     setDetectedLines([]);
+    setExtractedText('');
     setUsedCompatEngine(false);
+    setCompletedPages(0);
+    setTargetPages(isPdf ? resolvedRange.count : 1);
     setProgress(4);
     setStatusLabel(
       locale === 'zh' ? '正在启动本地离线识别引擎...' : 'Starting local OCR engine...'
@@ -380,116 +490,185 @@ export default function LocalOcrTool({
     await new Promise<void>((resolve) => setTimeout(resolve, 60));
 
     try {
-      if (engineMode === 'ppocr-v4') {
-        const stageText = (stage: string, detail?: string) => {
-          if (stage === 'compat-fallback') {
-            return locale === 'zh'
-              ? '当前系统不支持 WASM SIMD，已自动切换为兼容识字引擎（中英双语）...'
-              : 'WASM SIMD unavailable on this device — switching to compatibility OCR engine...';
-          }
-          if (stage === 'downloading') {
-            return locale === 'zh'
-              ? '加载本地 OCR 识字模型（首次需数秒，离线可用）...'
-              : 'Loading local OCR models (cached for offline use)...';
-          }
-          if (stage === 'initializing') {
-            return locale === 'zh' ? '正在初始化本地推理引擎...' : 'Initializing local OCR engine...';
-          }
-          if (stage === 'detecting') {
-            return locale === 'zh' ? '正在检测图片中的文字区域 (DBNet)...' : 'Detecting text regions (DBNet)...';
-          }
+      const stageText = (stage: string, detail?: string) => {
+        if (stage === 'compat-fallback') {
           return locale === 'zh'
-            ? `正在高精度识别中英文文字${detail ? ` (${detail} 行)` : ''}...`
-            : `Recognizing text lines${detail ? ` (${detail})` : ''}...`;
-        };
+            ? '当前系统不支持 WASM SIMD，已自动切换为兼容识字引擎（中英双语）...'
+            : 'WASM SIMD unavailable on this device — switching to compatibility OCR engine...';
+        }
+        if (stage === 'downloading') {
+          return locale === 'zh'
+            ? '加载本地 OCR 识字模型（首次需数秒，离线可用）...'
+            : 'Loading local OCR models (cached for offline use)...';
+        }
+        if (stage === 'initializing') {
+          return locale === 'zh' ? '正在初始化本地推理引擎...' : 'Initializing local OCR engine...';
+        }
+        if (stage === 'detecting') {
+          return locale === 'zh' ? '正在检测图片中的文字区域 (DBNet)...' : 'Detecting text regions (DBNet)...';
+        }
+        return locale === 'zh'
+          ? `正在高精度识别中英文文字${detail ? ` (${detail} 行)` : ''}...`
+          : `Recognizing text lines${detail ? ` (${detail})` : ''}...`;
+      };
 
-        if (isPdf) {
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          const doc = await openPdfForRender(bytes);
-          try {
-            const maxPages = Math.min(doc.numPages, 15);
-            const allTextChunks: string[] = [];
-            let page1Lines: OcrBoxLine[] = [];
-
-            for (let p = 1; p <= maxPages; p++) {
-              const { canvas } = await renderPdfPageToCanvas(doc, p, 1.8, 1800);
-              try {
-                const res = await runPaddleOcrOnCanvas(
-                  canvas,
-                  minConfidence / 100,
-                  (pct, st, detail) => {
-                    const overall = Math.round(((p - 1 + pct / 100) / maxPages) * 100);
-                    setProgress(Math.max(5, Math.min(99, overall)));
-                    setStatusLabel(`${stageText(st, detail)} · 第 ${p}/${maxPages} 页`);
-                  }
-                );
-                if (res.engine === 'tesseract') setUsedCompatEngine(true);
-                if (p === 1) {
-                  // Scale OCR boxes from OCR canvas dimensions to preview baseCanvas dimensions so green overlays align exactly!
-                  const baseC = baseCanvasRef.current;
-                  const sx = baseC && canvas.width > 0 ? baseC.width / canvas.width : 1;
-                  const sy = baseC && canvas.height > 0 ? baseC.height / canvas.height : 1;
-                  page1Lines =
-                    Math.abs(sx - 1) > 0.001 || Math.abs(sy - 1) > 0.001
-                      ? res.lines.map((ln) => ({
-                          ...ln,
-                          box: [
-                            [ln.box[0][0] * sx, ln.box[0][1] * sy],
-                            [ln.box[1][0] * sx, ln.box[1][1] * sy],
-                            [ln.box[2][0] * sx, ln.box[2][1] * sy],
-                            [ln.box[3][0] * sx, ln.box[3][1] * sy],
-                          ] as OcrBoxLine['box'],
-                        }))
-                      : res.lines;
-                }
-                if (res.text) {
-                  allTextChunks.push(maxPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
-                }
-              } finally {
-                canvas.width = 0;
-                canvas.height = 0;
-              }
-            }
-            setDetectedLines(page1Lines);
-            setExtractedText(allTextChunks.join('\n\n'));
-          } finally {
-            await doc.destroy();
+      if (isPdf) {
+        const bytes = pdfBytesRef.current ?? new Uint8Array(await file.arrayBuffer());
+        const doc = await openPdfForRender(bytes);
+        try {
+          const startPage = Math.max(1, Math.min(doc.numPages, resolvedRange.start));
+          const endPage = Math.max(startPage, Math.min(doc.numPages, resolvedRange.end));
+          const totalToRun = endPage - startPage + 1;
+          setTargetPages(totalToRun);
+          // Normalize displayed inputs cleanly
+          if (pageMode === 'range') {
+            setRangeStart(String(startPage));
+            setRangeEnd(String(endPage));
           }
-        } else {
-          const { canvas, offsetX, offsetY } = getActiveImageCanvas();
-          const isTempCrop = canvas !== baseCanvasRef.current;
-          try {
-            const res = await runPaddleOcrOnCanvas(
-              canvas,
-              minConfidence / 100,
-              (pct, st, detail) => {
-                setProgress(pct);
-                setStatusLabel(stageText(st, detail));
-              }
-            );
-            if (res.engine === 'tesseract') setUsedCompatEngine(true);
-            // Shift detected boxes back into full-image coordinates when cropped
-            const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
-              ...line,
-              box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
-            }));
-            setDetectedLines(shiftedLines);
-            setExtractedText(res.text);
-            if (!res.text) {
-              setError(
-                locale === 'zh'
-                  ? '未检测到清晰文字，可尝试调低“过滤杂讯置信度阈值”或先框选文字区域重试。'
-                  : 'No readable text detected. Try lowering the confidence threshold or selecting the text region.'
-              );
+
+          const allTextChunks: string[] = [];
+          let stoppedEarly = false;
+
+          for (let idx = 0; idx < totalToRun; idx++) {
+            if (cancelRequestedRef.current) {
+              stoppedEarly = true;
+              break;
             }
-          } finally {
-            if (isTempCrop) {
+            const p = startPage + idx;
+            setStatusLabel(
+              locale === 'zh'
+                ? `正在渲染并识别第 ${p} 页（进度 ${idx + 1}/${totalToRun}）...`
+                : `Rendering & scanning page ${p} (${idx + 1}/${totalToRun})...`
+            );
+
+            const { canvas } = await renderPdfPageToCanvas(doc, p, 1.8, 1800);
+            try {
+              if (cancelRequestedRef.current) {
+                stoppedEarly = true;
+                break;
+              }
+              const res =
+                engineMode === 'ppocr-v4'
+                  ? await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st, detail) => {
+                      if (cancelRequestedRef.current) return;
+                      const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
+                      setProgress(Math.max(5, Math.min(99, overall)));
+                      setStatusLabel(
+                        locale === 'zh'
+                          ? `${stageText(st, detail)} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
+                          : `${stageText(st, detail)} · Page ${p} (${idx + 1}/${totalToRun})`
+                      );
+                    })
+                  : await runTesseractOcrOnCanvas(canvas, 'jpn+eng', 0.25, (pct, st) => {
+                      if (cancelRequestedRef.current) return;
+                      const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
+                      setProgress(Math.max(5, Math.min(99, overall)));
+                      setStatusLabel(
+                        locale === 'zh'
+                          ? `${st === 'recognizing' ? '正在识别日语/英文' : '正在加载日语模型'} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
+                          : `${st === 'recognizing' ? 'Recognizing JP/EN' : 'Loading JP model'} · Page ${p} (${idx + 1}/${totalToRun})`
+                      );
+                    });
+
+              if (res.engine === 'tesseract' && engineMode === 'ppocr-v4') {
+                setUsedCompatEngine(true);
+              }
+
+              // Update green overlay boxes immediately if this page matches the currently previewed PDF page
+              if (p === previewPageRef.current) {
+                const baseC = baseCanvasRef.current;
+                const sx = baseC && canvas.width > 0 ? baseC.width / canvas.width : 1;
+                const sy = baseC && canvas.height > 0 ? baseC.height / canvas.height : 1;
+                const scaledLines =
+                  Math.abs(sx - 1) > 0.001 || Math.abs(sy - 1) > 0.001
+                    ? res.lines.map((ln) => ({
+                        ...ln,
+                        box: [
+                          [ln.box[0][0] * sx, ln.box[0][1] * sy],
+                          [ln.box[1][0] * sx, ln.box[1][1] * sy],
+                          [ln.box[2][0] * sx, ln.box[2][1] * sy],
+                          [ln.box[3][0] * sx, ln.box[3][1] * sy],
+                        ] as OcrBoxLine['box'],
+                      }))
+                    : res.lines;
+                setDetectedLines(scaledLines);
+              }
+
+              // Stream each completed page immediately into the result box!
+              if (res.text) {
+                allTextChunks.push(totalToRun > 1 || doc.numPages > 1 ? `--- Page ${p} ---\n${res.text}` : res.text);
+              } else if (totalToRun > 1) {
+                allTextChunks.push(
+                  locale === 'zh'
+                    ? `--- Page ${p} ---\n（本页未检测到清晰文字）`
+                    : `--- Page ${p} ---\n(No readable text detected on this page)`
+                );
+              }
+              setCompletedPages(idx + 1);
+              setExtractedText(allTextChunks.join('\n\n'));
+              setProgress(Math.min(99, Math.round(((idx + 1) / totalToRun) * 100)));
+
+              // Yield one tick so React paints streamed output & Stop button responds immediately
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+              if (cancelRequestedRef.current) {
+                stoppedEarly = true;
+                break;
+              }
+            } finally {
               canvas.width = 0;
               canvas.height = 0;
             }
           }
+
+          setWasStopped(stoppedEarly);
+          if (!stoppedEarly) {
+            setProgress(100);
+          }
+          if (!stoppedEarly && allTextChunks.length === 0) {
+            setError(
+              locale === 'zh'
+                ? '所选 PDF 页码范围内未检测到清晰文字，可尝试调低“过滤杂讯置信度阈值”后重试。'
+                : 'No readable text detected in the selected PDF page range.'
+            );
+          }
+        } finally {
+          await doc.destroy();
         }
-        setProgress(100);
+      } else if (engineMode === 'ppocr-v4') {
+        const { canvas, offsetX, offsetY } = getActiveImageCanvas();
+        const isTempCrop = canvas !== baseCanvasRef.current;
+        try {
+          const res = await runPaddleOcrOnCanvas(
+            canvas,
+            minConfidence / 100,
+            (pct, st, detail) => {
+              setProgress(pct);
+              setStatusLabel(stageText(st, detail));
+            }
+          );
+          if (res.engine === 'tesseract') setUsedCompatEngine(true);
+          const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
+            ...line,
+            box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
+          }));
+          setDetectedLines(shiftedLines);
+          setExtractedText(res.text);
+          setCompletedPages(1);
+          if (!res.text) {
+            setError(
+              locale === 'zh'
+                ? '未检测到清晰文字，可尝试调低“过滤杂讯置信度阈值”或先框选文字区域重试。'
+                : 'No readable text detected. Try lowering the confidence threshold or selecting the text region.'
+            );
+          }
+          setProgress(100);
+        } finally {
+          if (isTempCrop) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
       } else {
         // Dedicated Japanese + English mode via Tesseract.js (also Android 7-9 non-SIMD compatible)
         const { canvas, offsetX, offsetY } = getActiveImageCanvas();
@@ -518,6 +697,7 @@ export default function LocalOcrTool({
           }));
           setDetectedLines(shiftedLines);
           setExtractedText(res.text);
+          setCompletedPages(1);
           setProgress(100);
         } finally {
           if (isTempCrop) {
@@ -536,6 +716,7 @@ export default function LocalOcrTool({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
+      setStopping(false);
     }
   };
 
@@ -577,10 +758,22 @@ export default function LocalOcrTool({
   );
 
   const handleReset = () => {
+    cancelRequestedRef.current = true;
     loadSeqRef.current++;
     releaseBaseCanvas();
+    pdfBytesRef.current = null;
     setFile(null);
+    setIsPdf(false);
+    setPdfTotalPages(1);
+    setPreviewPage(1);
+    setPageMode('all');
+    setRangeStart('1');
+    setRangeEnd('1');
     setImageLoading(false);
+    setStopping(false);
+    setWasStopped(false);
+    setCompletedPages(0);
+    setTargetPages(0);
     setDetectedLines([]);
     setExtractedText('');
     setUsedCompatEngine(false);
@@ -623,6 +816,11 @@ export default function LocalOcrTool({
               </p>
               <p className="font-mono text-xs text-slate-500">
                 {formatBytes(file.size)}
+                {isPdf
+                  ? locale === 'zh'
+                    ? ` · 共 ${pdfTotalPages} 页 PDF`
+                    : ` · ${pdfTotalPages} pages`
+                  : ''}
                 {detectedLines.length > 0
                   ? locale === 'zh'
                     ? ` · 检测到 ${detectedLines.length} 处文字框`
@@ -698,6 +896,123 @@ export default function LocalOcrTool({
             />
           </div>
 
+          {isPdf && pdfTotalPages > 1 && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-900/[0.07] bg-well-light/70 px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-well-dark">
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                {locale === 'zh' ? 'PDF 预览页码' : 'Preview Page'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={running || imageLoading || previewPage <= 1}
+                  onClick={() => handleSwitchPreviewPage(previewPage - 1)}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-900/10 bg-white text-slate-700 disabled:opacity-40 dark:border-white/10 dark:bg-[#171A21] dark:text-slate-200"
+                  aria-label={locale === 'zh' ? '上一页' : 'Previous page'}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <span className="min-w-[60px] text-center font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  {previewPage} / {pdfTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={running || imageLoading || previewPage >= pdfTotalPages}
+                  onClick={() => handleSwitchPreviewPage(previewPage + 1)}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-900/10 bg-white text-slate-700 disabled:opacity-40 dark:border-white/10 dark:bg-[#171A21] dark:text-slate-200"
+                  aria-label={locale === 'zh' ? '下一页' : 'Next page'}
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* PDF Page Range Selector (All pages vs Custom range — no 15-page cap!) */}
+          {isPdf && pdfTotalPages > 1 && (
+            <div className="space-y-2.5 rounded-xl border border-slate-900/[0.08] bg-well-light/60 p-3 dark:border-white/[0.08] dark:bg-well-dark/70">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {locale === 'zh' ? 'PDF 识别范围' : 'PDF Page Range'}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => setPageMode('all')}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      pageMode === 'all'
+                        ? 'bg-blue-600 text-white'
+                        : 'border border-slate-900/10 bg-white text-slate-600 dark:border-white/10 dark:bg-[#171A21] dark:text-slate-300'
+                    }`}
+                  >
+                    {locale === 'zh' ? `识别全部 (${pdfTotalPages} 页)` : `All (${pdfTotalPages}p)`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => setPageMode('range')}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      pageMode === 'range'
+                        ? 'bg-blue-600 text-white'
+                        : 'border border-slate-900/10 bg-white text-slate-600 dark:border-white/10 dark:bg-[#171A21] dark:text-slate-300'
+                    }`}
+                  >
+                    {locale === 'zh' ? '自定义页码' : 'Custom Range'}
+                  </button>
+                </div>
+              </div>
+
+              {pageMode === 'range' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">{locale === 'zh' ? '第' : 'From'}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={pdfTotalPages}
+                      disabled={running}
+                      value={rangeStart}
+                      onChange={(e) => setRangeStart(e.target.value)}
+                      onBlur={() => setRangeStart(String(resolvedRange.start))}
+                      className="w-16 rounded-lg border border-slate-900/12 bg-white px-2 py-1 text-center font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-white/15 dark:bg-[#13151A] dark:text-white"
+                    />
+                    <span className="text-slate-500">{locale === 'zh' ? '页 至 第' : 'to'}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={pdfTotalPages}
+                      disabled={running}
+                      value={rangeEnd}
+                      onChange={(e) => setRangeEnd(e.target.value)}
+                      onBlur={() => setRangeEnd(String(resolvedRange.end))}
+                      className="w-16 rounded-lg border border-slate-900/12 bg-white px-2 py-1 text-center font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-white/15 dark:bg-[#13151A] dark:text-white"
+                    />
+                    <span className="text-slate-500">
+                      {locale === 'zh' ? `页 · 共 ${resolvedRange.count} 页` : `(${resolvedRange.count}p)`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => {
+                      setRangeStart(String(previewPage));
+                      setRangeEnd(String(previewPage));
+                    }}
+                    className="rounded-lg border border-slate-900/10 bg-white px-2 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-50 dark:border-white/10 dark:bg-[#171A21] dark:text-blue-400"
+                  >
+                    {locale === 'zh' ? `仅当前第 ${previewPage} 页` : `Only p.${previewPage}`}
+                  </button>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {locale === 'zh'
+                  ? '识别过程实时逐页输出到右侧，长文档可随时点击「停止识别」保留已完成页。'
+                  : 'Results stream page-by-page in real time. Stop anytime to keep completed pages.'}
+              </p>
+            </div>
+          )}
+
           {/* Engine / Language Selector */}
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -756,35 +1071,53 @@ export default function LocalOcrTool({
             </div>
           )}
 
-          <button
-            type="button"
-            disabled={running || imageLoading}
-            onClick={() => void runOcr()}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-opacity hover:bg-blue-700 disabled:opacity-65"
-          >
-            {running || imageLoading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <ScanText className="h-4 w-4" />
-            )}
-            <span>
-              {imageLoading
-                ? locale === 'zh'
-                  ? '正在解析图片...'
-                  : 'Decoding image...'
-                : running
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={running || imageLoading}
+              onClick={() => void runOcr()}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition-opacity hover:bg-blue-700 disabled:opacity-65"
+            >
+              {running || imageLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ScanText className="h-4 w-4" />
+              )}
+              <span>
+                {imageLoading
                   ? locale === 'zh'
-                    ? `本地识字中 ${progress}%...`
-                    : `Extracting ${progress}%...`
-                  : cropRect
+                    ? '正在解析图片...'
+                    : 'Decoding image...'
+                  : running
                     ? locale === 'zh'
-                      ? '识别框选区域文字'
-                      : 'Extract Selected Area'
-                    : locale === 'zh'
-                      ? '开始本地高精度识字'
-                      : 'Extract Text Locally'}
-            </span>
-          </button>
+                      ? `本地识字中 ${progress}%...`
+                      : `Extracting ${progress}%...`
+                    : isPdf && pdfTotalPages > 1
+                      ? locale === 'zh'
+                        ? `开始识别 (${resolvedRange.count} 页)`
+                        : `Extract (${resolvedRange.count} Pages)`
+                      : cropRect
+                        ? locale === 'zh'
+                          ? '识别框选区域文字'
+                          : 'Extract Selected Area'
+                        : locale === 'zh'
+                          ? '开始本地高精度识字'
+                          : 'Extract Text Locally'}
+              </span>
+            </button>
+
+            {running && isPdf && (
+              <button
+                type="button"
+                disabled={stopping}
+                onClick={handleStopOcr}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-3 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>{locale === 'zh' ? (stopping ? '停止中...' : '停止识别') : stopping ? 'Stopping...' : 'Stop'}</span>
+              </button>
+            )}
+          </div>
 
           {running && (
             <div className="rounded-xl border border-blue-500/20 bg-blue-500/[0.05] p-3.5">
@@ -809,6 +1142,23 @@ export default function LocalOcrTool({
               <span className="text-xs font-semibold text-slate-900 dark:text-white">
                 {locale === 'zh' ? '识别结果（可直接编辑）' : 'Extracted Text (Editable)'}
               </span>
+              {running && isPdf && targetPages > 1 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>
+                    {locale === 'zh'
+                      ? `实时输出 ${completedPages}/${targetPages} 页`
+                      : `Live ${completedPages}/${targetPages}p`}
+                  </span>
+                </span>
+              )}
+              {!running && wasStopped && targetPages > 1 && (
+                <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                  {locale === 'zh'
+                    ? `已停止 · 保留 ${completedPages}/${targetPages} 页`
+                    : `Stopped · ${completedPages}/${targetPages}p kept`}
+                </span>
+              )}
               {extractedText && (
                 <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                   {extractedText.length} {locale === 'zh' ? '字' : 'chars'}

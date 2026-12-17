@@ -536,6 +536,8 @@ export interface FFmpegMediaResult {
   blob: Blob | null;
   /** True when backed by Electron native disk HTTP Range streaming */
   isNativeStream: boolean;
+  /** Desktop native FFmpeg temp-output token (enables zero-copy Save Local) */
+  nativeToken?: string;
   /** Which attempt index succeeded on Desktop (0 = primary, >0 = fallback) */
   attemptIndex?: number;
   /** Saves output disk-to-disk on Desktop or triggers browser download on Web/Android */
@@ -849,6 +851,7 @@ export function runFFmpegTaskMedia(options: FFmpegTaskOptions): Promise<FFmpegMe
         mime,
         blob: null,
         isNativeStream: true,
+        nativeToken: res.token,
         attemptIndex: res.attemptIndex ?? 0,
         save,
         toFile,

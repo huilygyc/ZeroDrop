@@ -8,9 +8,22 @@
       name="description"
       content="Compress images & videos, remove backgrounds with local AI, merge, compress & watermark PDFs — 100% in your browser. Zero uploads, offline ready, open source."
     />
-    <meta name="theme-color" content="#0B0C0F" />
+    <meta name="theme-color" content="#FAFAFB" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/pwa-192x192.png" />
+    <style>
+      html, body {
+        margin: 0;
+        background-color: #FAFAFB;
+        color: #0F1115;
+        color-scheme: light;
+      }
+      html.dark, html.dark body {
+        background-color: #0B0C0F;
+        color: #F3F4F6;
+        color-scheme: dark;
+      }
+    </style>
     <script>
       /* ES5 Legacy Android WebView (Android 7-10 / Chrome 66-92) Compatibility Layer */
       (function () {
@@ -126,8 +139,18 @@
         try {
           var saved = localStorage.getItem('zerodrop-theme');
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (saved === 'dark' || (!saved && prefersDark)) {
+          var isDark = saved === 'dark' || (!saved && prefersDark);
+          if (isDark) {
             document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#0B0C0F' : '#FAFAFB');
+          }
+          if (window.ZeroDropAndroid && typeof window.ZeroDropAndroid.setSystemBarTheme === 'function') {
+            window.ZeroDropAndroid.setSystemBarTheme(isDark);
           }
         } catch (e) {}
 
