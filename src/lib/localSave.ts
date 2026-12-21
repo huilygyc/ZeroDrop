@@ -81,6 +81,7 @@ interface WebDirHandleLike {
       abort: () => Promise<void>;
     }>;
   }>;
+  removeEntry?: (name: string) => Promise<void>;
 }
 
 interface StoredPrefs {
@@ -114,12 +115,18 @@ export function supportsWebDirectoryPicker(): boolean {
   );
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 export function sanitizeFolderSegment(name: string, fallback = 'ZeroDrop'): string {
   const cleaned = String(name || '')
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-    .replace(/^\.+|\.+$/g, '')
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]/g, '_')
+    .trim()
+    .replace(/^\.+|[. ]+$/g, '')
     .trim();
-  return cleaned || fallback;
+  if (!cleaned) return fallback;
+  const base = cleaned.split('.')[0];
+  return WINDOWS_RESERVED_NAME_RE.test(base) ? `_${cleaned}` : cleaned;
 }
 
 export function sanitizeAndroidSubfolderPath(raw: string): string {
@@ -466,6 +473,7 @@ async function writeBlobToAndroidDocumentsChunked(
 
 // Count UTF-8 bytes without splitting surrogate pairs. Leave room for the destination path.
 export function clipName(value: string, budget: number): string {
+  if (budget <= 0) return '';
   let used = 0;
   let out = '';
   for (const ch of value) {
@@ -478,12 +486,30 @@ export function clipName(value: string, budget: number): string {
 }
 
 export function portableName(input: string, suffix = ''): string {
-  const name = sanitizeFilename(input).replace(/[. ]+$/, '') || 'file';
+  const raw = sanitizeFilename(String(input || ''))
+    .normalize('NFC')
+    .replace(/\x7F/g, '_')
+    .trim()
+    .replace(/[. ]+$/, '');
+  const name = raw || 'file';
   const dot = name.lastIndexOf('.');
-  const ext = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : '';
-  const stem = ext ? name.slice(0, dot) : name;
-  const budget = 144 - new TextEncoder().encode(ext + suffix).length;
-  return clipName(stem, budget).replace(/[. ]+$/, '') + suffix + ext;
+  const hasExt = dot >= 0 && name.length - dot > 1 && name.length - dot <= 16;
+  const ext = hasExt ? name.slice(dot) : '';
+  let stem = (hasExt ? name.slice(0, dot) : name)
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim();
+  if (!stem) stem = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(stem.split('.')[0])) {
+    stem = `_${stem}`;
+  }
+  const suffixAndExtBytes = new TextEncoder().encode(ext + suffix).length;
+  const budget = Math.max(1, 144 - suffixAndExtBytes);
+  let clipped = clipName(stem, budget).replace(/^\.+|[. ]+$/g, '').trim();
+  if (!clipped) clipped = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(clipped.split('.')[0])) {
+    clipped = clipName(`_${clipped}`, budget).replace(/^\.+|[. ]+$/g, '').trim() || '_file';
+  }
+  return clipped + suffix + ext;
 }
 
 /** Reserve original names first, including names that look like generated suffixes. */
@@ -528,10 +554,10 @@ export async function saveOutputsToLocal(
   options: SaveOutputsOptions
 ): Promise<SaveOutputsResult> {
   const settings = await loadLocalSaveSettings();
-  const validFiles = dedupeBatchFilenames(
-    (options.files || []).filter((item) => item && item.blob && item.blob.size > 0)
+  const rawValidFiles = (options.files || []).filter(
+    (item) => item && item.blob && item.blob.size > 0
   );
-  const totalCount = options.nativeToken ? 1 : validFiles.length;
+  const totalCount = options.nativeToken ? 1 : rawValidFiles.length;
   if (totalCount === 0) {
     throw new Error(options.locale === 'zh' ? '没有可保存的文件' : 'No files to save');
   }
@@ -552,7 +578,7 @@ export async function saveOutputsToLocal(
     if (options.nativeToken && window.zeroDropDesktop.saveNativeFFmpegToLocal) {
       const res = await window.zeroDropDesktop.saveNativeFFmpegToLocal({
         token: options.nativeToken,
-        filename: options.nativeFilename || 'zerodrop-video.mp4',
+        filename: portableName(options.nativeFilename || 'zerodrop-video.mp4'),
         subfolder: resolvedSubfolder,
       });
       return {
@@ -566,9 +592,9 @@ export async function saveOutputsToLocal(
 
     if (window.zeroDropDesktop.saveFilesToLocal) {
       const payloadFiles: Array<{ name: string; data: Uint8Array }> = [];
-      for (const item of validFiles) {
+      for (const item of rawValidFiles) {
         const ab = await item.blob.arrayBuffer();
-        payloadFiles.push({ name: item.filename, data: new Uint8Array(ab) });
+        payloadFiles.push({ name: portableName(item.filename), data: new Uint8Array(ab) });
       }
       const res = await window.zeroDropDesktop.saveFilesToLocal({
         files: payloadFiles,
@@ -589,12 +615,42 @@ export async function saveOutputsToLocal(
     const baseSub = sanitizeAndroidSubfolderPath(settings.androidSubfolder);
     const targetFolder = resolvedSubfolder ? `${baseSub}/${resolvedSubfolder}` : baseSub;
     let wroteNativeFs = false;
+    let resolvedNames = uniqueOutputNames(rawValidFiles.map((item) => item.filename));
 
     try {
-      for (const item of validFiles) {
-        await writeBlobToAndroidDocumentsChunked(item.blob, `${targetFolder}/${item.filename}`);
+      const { Filesystem, Directory } = await import('@capacitor/filesystem');
+      let existing: string[] = [];
+      try {
+        const listing = await Filesystem.readdir({
+          path: targetFolder,
+          directory: Directory.Documents,
+        });
+        existing = (listing.files || []).map((entry) => entry.name).filter(Boolean);
+      } catch {
+        // Target directory may not exist yet
       }
-      wroteNativeFs = true;
+      resolvedNames = uniqueOutputNames(
+        rawValidFiles.map((item) => item.filename),
+        existing
+      );
+
+      let currentRelPath: string | null = null;
+      try {
+        for (const [i, item] of rawValidFiles.entries()) {
+          currentRelPath = `${targetFolder}/${resolvedNames[i]}`;
+          await writeBlobToAndroidDocumentsChunked(item.blob, currentRelPath);
+          currentRelPath = null;
+        }
+        wroteNativeFs = true;
+      } catch (writeErr) {
+        if (currentRelPath) {
+          await Filesystem.deleteFile({
+            path: currentRelPath,
+            directory: Directory.Documents,
+          }).catch(() => undefined);
+        }
+        throw writeErr;
+      }
     } catch (err) {
       console.warn('[ZeroDrop] Android Documents write fallback to Vault:', err);
     }
@@ -603,9 +659,11 @@ export async function saveOutputsToLocal(
     if (settings.androidAlsoSaveToVault || !wroteNativeFs) {
       try {
         await saveFilesToMobileVault(
-          validFiles.map((item) => ({
+          rawValidFiles.map((item, i) => ({
             blob: item.blob,
-            filename: resolvedSubfolder ? `${resolvedSubfolder}_${item.filename}` : item.filename,
+            filename: resolvedSubfolder
+              ? `${resolvedSubfolder}_${resolvedNames[i]}`
+              : resolvedNames[i],
             sourceToolId: options.sourceToolId,
             sourceToolNameZh: options.sourceToolNameZh,
             sourceToolNameEn: options.sourceToolNameEn,
@@ -618,7 +676,7 @@ export async function saveOutputsToLocal(
     }
 
     return {
-      count: validFiles.length,
+      count: rawValidFiles.length,
       mode: wroteNativeFs ? 'android-fs' : 'mobile-vault',
       locationLabel: wroteNativeFs
         ? `Documents/${targetFolder}`
@@ -631,6 +689,7 @@ export async function saveOutputsToLocal(
 
   // 3. Mobile Web Browser (non-APK): save to in-app IndexedDB Local File Vault
   if (isMobilePlatform()) {
+    const validFiles = dedupeBatchFilenames(rawValidFiles);
     await saveFilesToMobileVault(
       validFiles.map((item) => ({
         blob: item.blob,
@@ -668,22 +727,39 @@ export async function saveOutputsToLocal(
       }
     }
 
-    const targetDir = resolvedSubfolder
-      ? await dirHandle.getDirectoryHandle(resolvedSubfolder, { create: true })
-      : dirHandle;
-
+    const activeDirHandle = dirHandle;
     const saveBatch = async () => {
+      const targetDir = resolvedSubfolder
+        ? await activeDirHandle.getDirectoryHandle(resolvedSubfolder, { create: true })
+        : activeDirHandle;
       const existing: string[] = [];
       for await (const name of targetDir.keys()) existing.push(name);
-      const names = uniqueOutputNames(validFiles.map(i => i.filename), existing);
-      for (const [i, item] of validFiles.entries()) {
-        const fileHandle = await targetDir.getFileHandle(names[i], { create: true });
-        const writable = await fileHandle.createWritable();
+      const names = uniqueOutputNames(
+        rawValidFiles.map((item) => item.filename),
+        existing
+      );
+      for (const [i, item] of rawValidFiles.entries()) {
+        const targetName = names[i];
+        let createdNew = false;
+        let writable: {
+          write: (data: Blob | Uint8Array) => Promise<void>;
+          close: () => Promise<void>;
+          abort: () => Promise<void>;
+        } | null = null;
         try {
+          const fileHandle = await targetDir.getFileHandle(targetName, { create: true });
+          createdNew = true;
+          writable = await fileHandle.createWritable();
           await writable.write(item.blob);
           await writable.close();
+          writable = null;
         } catch (error) {
-          await writable.abort().catch(() => undefined);
+          if (writable) {
+            await writable.abort().catch(() => undefined);
+          }
+          if (createdNew && typeof targetDir.removeEntry === 'function') {
+            await targetDir.removeEntry(targetName).catch(() => undefined);
+          }
           throw error;
         }
       }
@@ -694,7 +770,7 @@ export async function saveOutputsToLocal(
     });
 
     return {
-      count: validFiles.length,
+      count: rawValidFiles.length,
       mode: 'web-fs',
       locationLabel: resolvedSubfolder ? `${dirHandle.name}/${resolvedSubfolder}` : dirHandle.name,
     };
@@ -702,6 +778,7 @@ export async function saveOutputsToLocal(
 
   // 5. Fallback Desktop Web Browser (Firefox / Safari without directory picker):
   // Pack multi-file batch into ONE clean ZIP so browser Downloads never gets flooded with loose files!
+  const validFiles = dedupeBatchFilenames(rawValidFiles);
   if (validFiles.length === 1) {
     downloadBlob(validFiles[0].blob, validFiles[0].filename);
     return {

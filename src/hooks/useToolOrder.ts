@@ -1,5 +1,5 @@
 import { savePreference } from '../lib/preferences';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ToolDefinition } from '../types/tool';
 
 const STORAGE_KEY = 'zerodrop-tool-order-v1';
@@ -64,6 +64,19 @@ function writePrefs(prefs: PersistedToolPrefs): void {
  */
 export function useToolOrder(registry: ToolDefinition[]) {
   const [prefs, setPrefs] = useState<PersistedToolPrefs>(readPrefs);
+  const lastPersistedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const serialized = JSON.stringify(prefs);
+    if (lastPersistedRef.current === null) {
+      // Skip initial hydration write so StrictMode / startup never triggers redundant sync IPC.
+      lastPersistedRef.current = serialized;
+      return;
+    }
+    if (lastPersistedRef.current === serialized) return;
+    lastPersistedRef.current = serialized;
+    writePrefs(prefs);
+  }, [prefs]);
 
   const defaultIds = useMemo(() => registry.map((t) => t.id), [registry]);
   const validIdSet = useMemo(() => new Set(defaultIds), [defaultIds]);
@@ -115,9 +128,7 @@ export function useToolOrder(registry: ToolDefinition[]) {
   const updatePrefs = useCallback((updater: (prev: PersistedToolPrefs) => PersistedToolPrefs) => {
     setPrefs((prev) => {
       const next = updater(prev);
-      if (next === prev) return prev;
-      writePrefs(next);
-      return next;
+      return next === prev ? prev : next;
     });
   }, []);
 

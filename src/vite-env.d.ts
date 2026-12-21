@@ -88,6 +88,7 @@ export interface ZeroDropDesktopBridge {
   hasBundledFFmpeg: boolean;
   hasNativeFFmpeg: boolean;
   hasBundledOcr: boolean;
+  hasBundledTesseract?: boolean;
   getPathForFile?: (file: File) => string;
   getSettings: () => Promise<DesktopSettingsState>;
   setQuickSave: (enabled: boolean) => Promise<DesktopSettingsState>;
