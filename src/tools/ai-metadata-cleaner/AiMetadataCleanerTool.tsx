@@ -39,6 +39,8 @@ interface AiImageItem {
   report: AiMetadataReport | null;
   scrubbing: boolean;
   scrubbed?: ScrubResult;
+  scrubbedMode?: PrivacyMode;
+  scrubbedFlatten?: boolean;
   postReport?: AiMetadataReport;
   error?: string;
 }
@@ -88,56 +90,107 @@ export default function AiMetadataCleanerTool({
   const zh = locale === 'zh';
   const [mode, setMode] = useState<PrivacyMode>('standard');
   const [flatten, setFlatten] = useState(false);
-  const busy = batchScrubbing || items.some(i => i.scrubbing);
-  const changeMode = (next: PrivacyMode, white: boolean) => {
-    if (busy || (mode === next && white === flatten)) return;
-    setMode(next);
-    setFlatten(white);
-    setItems(prev => prev.map(i => ({ ...i, scrubbed: undefined, postReport: undefined, error: undefined })));
-  };
   const [zipping, setZipping] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const effectiveFlatten = mode === 'strong' && flatten;
+  const busy = batchScrubbing || items.some((i) => i.scrubbing);
+
+  const isFreshResult = useCallback(
+    (item: AiImageItem) =>
+      Boolean(
+        item.scrubbed &&
+          item.scrubbedMode === mode &&
+          Boolean(item.scrubbedFlatten) === effectiveFlatten
+      ),
+    [mode, effectiveFlatten]
+  );
+
+  const isStaleResult = useCallback(
+    (item: AiImageItem) => Boolean(item.scrubbed && !isFreshResult(item)),
+    [isFreshResult]
+  );
+
+  const changeMode = (next: PrivacyMode, white: boolean) => {
+    const nextFlatten = next === 'strong' ? white : flatten;
+    if (busy || zipping || (mode === next && nextFlatten === flatten)) return;
+    setMode(next);
+    if (next === 'strong') setFlatten(white);
+    // Preserve cleaned blobs tagged with their original mode so switching back never loses work
+    setItems((prev) => prev.map((i) => (i.error ? { ...i, error: undefined } : i)));
+  };
 
   const itemsRef = useRef<AiImageItem[]>([]);
   itemsRef.current = items;
   const addInputRef = useRef<HTMLInputElement>(null);
+  const scanAbortRef = useRef<AbortController>(new AbortController());
+  const scanQueueRef = useRef<Array<{ id: string; file: File; epoch: number }>>([]);
+  const activeScansRef = useRef(0);
+  const scanEpochRef = useRef(0);
+  const removedIdsRef = useRef<Set<string>>(new Set());
 
-  useUnmountCleanup(() => {
-    for (const item of itemsRef.current) URL.revokeObjectURL(item.url);
-  });
-
-  const addFiles = useCallback((incoming: File[]) => {
-    const valid = incoming.filter(
-      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|avif)$/i.test(f.name)
-    );
-    if (valid.length === 0) return;
-
-    const created: AiImageItem[] = valid.map((file) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      url: URL.createObjectURL(file),
-      scanning: true,
-      report: null,
-      scrubbing: false,
-    }));
-
-    setItems((prev) => [...prev, ...created]);
-    setSelectedId((prev) => prev ?? created[0].id);
-
-    for (const entry of created) {
-      void inspectAiImageMetadata(entry.file, entry.file.name)
+  const pumpScanQueue = useCallback(() => {
+    const MAX_CONCURRENT_SCANS = 2;
+    while (activeScansRef.current < MAX_CONCURRENT_SCANS && scanQueueRef.current.length > 0) {
+      const task = scanQueueRef.current.shift()!;
+      if (task.epoch !== scanEpochRef.current || removedIdsRef.current.has(task.id)) continue;
+      activeScansRef.current++;
+      const signal = scanAbortRef.current.signal;
+      void inspectAiImageMetadata(task.file, task.file.name, signal)
         .then((report) => {
+          if (task.epoch !== scanEpochRef.current || removedIdsRef.current.has(task.id)) return;
           setItems((prev) =>
-            prev.map((i) => (i.id === entry.id ? { ...i, scanning: false, report } : i))
+            prev.map((i) => (i.id === task.id ? { ...i, scanning: false, report } : i))
           );
         })
-        .catch(() => {
+        .catch((err) => {
+          if (task.epoch !== scanEpochRef.current || removedIdsRef.current.has(task.id)) return;
+          if (err instanceof Error && err.message === 'ABORTED') return;
           setItems((prev) =>
-            prev.map((i) => (i.id === entry.id ? { ...i, scanning: false } : i))
+            prev.map((i) => (i.id === task.id ? { ...i, scanning: false } : i))
           );
+        })
+        .finally(() => {
+          activeScansRef.current--;
+          pumpScanQueue();
         });
     }
   }, []);
+
+  useUnmountCleanup(() => {
+    scanEpochRef.current++;
+    scanQueueRef.current = [];
+    scanAbortRef.current.abort();
+    for (const item of itemsRef.current) URL.revokeObjectURL(item.url);
+  });
+
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      const valid = incoming.filter(
+        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|avif)$/i.test(f.name)
+      );
+      if (valid.length === 0) return;
+
+      const created: AiImageItem[] = valid.map((file) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        url: URL.createObjectURL(file),
+        scanning: true,
+        report: null,
+        scrubbing: false,
+      }));
+
+      setItems((prev) => [...prev, ...created]);
+      setSelectedId((prev) => prev ?? created[0].id);
+
+      const epoch = scanEpochRef.current;
+      for (const entry of created) {
+        scanQueueRef.current.push({ id: entry.id, file: entry.file, epoch });
+      }
+      pumpScanQueue();
+    },
+    [pumpScanQueue]
+  );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, addFiles);
 
@@ -165,25 +218,48 @@ export default function AiMetadataCleanerTool({
   const scrubItem = async (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
     if (!target?.report || target.scrubbing) return;
+    const runMode = mode;
+    const runFlatten = effectiveFlatten;
     setItems((prev) =>
       prev.map((i) => (i.id === id ? { ...i, scrubbing: true, error: undefined } : i))
     );
 
     try {
-      const scrubbed = await cleanImage(target.file, target.report, mode, flatten);
+      const scrubbed = await cleanImage(target.file, target.report, runMode, runFlatten);
       const postReport = await inspectAiImageMetadata(scrubbed.blob, target.file.name);
       setItems((prev) =>
         prev.map((i) =>
-          i.id === id ? { ...i, scrubbing: false, scrubbed, postReport } : i
+          i.id === id
+            ? {
+                ...i,
+                scrubbing: false,
+                scrubbed,
+                scrubbedMode: runMode,
+                scrubbedFlatten: runFlatten,
+                postReport,
+                error: undefined,
+              }
+            : i
         )
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : '';
-      const msg = reason === 'ANIMATED_IMAGE'
-        ? (zh ? '为避免丢失帧，动画不支持像素处理。' : 'Pixel editing is disabled for animations to protect all frames.')
-        : reason === 'PIXEL_LIMIT'
-          ? (zh ? '像素处理上限为 1677 万像素，请缩小图片或使用无损优先。' : 'Pixel editing supports up to 16.7 MP. Resize or choose Lossless first.')
-          : (zh ? '图片处理或复检失败，请检查文件或切换模式。' : 'Processing or verification failed. Check the file or try another mode.');
+      const msg =
+        reason === 'ANIMATED_IMAGE'
+          ? runMode === 'standard'
+            ? zh
+              ? '该动图（旋转动图 / 动态 AVIF / GIF）无法在不丢帧的情况下剥离，已跳过以保护所有帧。'
+              : 'This animation (rotated APNG/WebP, animated AVIF, or GIF) cannot be stripped without flattening frames, so it was skipped.'
+            : zh
+              ? '为避免丢失帧，动画不支持深度或强力像素清理，请切换无损优先。'
+              : 'Deep/Strong pixel editing is disabled for animations to protect all frames. Try Lossless first.'
+          : reason === 'PIXEL_LIMIT'
+            ? zh
+              ? '像素处理上限为 1677 万像素，请缩小图片或使用无损优先。'
+              : 'Pixel editing supports up to 16.7 MP. Resize or choose Lossless first.'
+            : zh
+              ? '图片处理或复检失败，请检查文件或切换模式。'
+              : 'Processing or verification failed. Check the file or try another mode.';
       setItems((prev) =>
         prev.map((i) => (i.id === id ? { ...i, scrubbing: false, error: msg } : i))
       );
@@ -195,7 +271,7 @@ export default function AiMetadataCleanerTool({
     setBatchScrubbing(true);
     try {
       for (const item of itemsRef.current) {
-        if (!item.scrubbed) {
+        if (item.report && !isFreshResult(item)) {
           await scrubItem(item.id);
         }
       }
@@ -213,12 +289,12 @@ export default function AiMetadataCleanerTool({
   };
 
   const downloadOne = (item: AiImageItem) => {
-    if (!item.scrubbed) return;
+    if (!item.scrubbed || !isFreshResult(item)) return;
     downloadBlob(item.scrubbed.blob, `${getBaseName(item.file.name)}-clean.${getCleanExt(item)}`);
   };
 
   const downloadAllZip = async () => {
-    const ready = items.filter((i) => i.scrubbed);
+    const ready = items.filter(isFreshResult);
     if (ready.length === 0) return;
     if (ready.length === 1) {
       downloadOne(ready[0]);
@@ -266,7 +342,10 @@ export default function AiMetadataCleanerTool({
   };
 
   const removeItem = (id: string) => {
+    if (busy || zipping) return;
     const target = itemsRef.current.find((i) => i.id === id);
+    removedIdsRef.current.add(id);
+    scanQueueRef.current = scanQueueRef.current.filter((t) => t.id !== id);
     setItems((prev) => {
       const next = prev.filter((i) => i.id !== id);
       if (selectedId === id) setSelectedId(next[0]?.id ?? null);
@@ -276,6 +355,12 @@ export default function AiMetadataCleanerTool({
   };
 
   const clearAll = () => {
+    if (busy || zipping) return;
+    scanEpochRef.current++;
+    scanQueueRef.current = [];
+    removedIdsRef.current.clear();
+    scanAbortRef.current.abort();
+    scanAbortRef.current = new AbortController();
     for (const i of itemsRef.current) URL.revokeObjectURL(i.url);
     setItems([]);
     setSelectedId(null);
@@ -286,8 +371,12 @@ export default function AiMetadataCleanerTool({
     [items, selectedId]
   );
 
-  const scrubbedCount = items.filter((i) => i.scrubbed).length;
+  const readyItems = items.filter(isFreshResult);
+  const scrubbedCount = readyItems.length;
+  const staleCount = items.filter(isStaleResult).length;
+  const pendingCleanCount = items.filter((i) => i.report && !isFreshResult(i)).length;
   const aiDetectedCount = items.filter((i) => i.report?.hasAiMetadata).length;
+  const batchSaveResetKey = `${mode}-${effectiveFlatten}-${readyItems.map((i) => i.id).join(',')}`;
 
   if (items.length === 0) {
     return (
@@ -346,13 +435,15 @@ export default function AiMetadataCleanerTool({
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left Inspector Panel */}
-      <div className="space-y-4 lg:col-span-8">
+      <div className="min-w-0 space-y-4 lg:col-span-8">
         {selected && (
           <div className="zd-panel space-y-4 p-4 sm:p-5">
-            {items.some(i => i.scrubbed) && (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {zh ? '切换清理设置会重置本批次结果，请先下载需要保留的图片。' : 'Changing settings resets all results. Download any images you want to keep first.'}
-              </p>
+            {staleCount > 0 && (
+              <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                {zh
+                  ? `有 ${staleCount} 张图片是按旧模式清理的结果，切回原模式可直接下载，或按当前模式重新清理。`
+                  : `${staleCount} image(s) have results from a previous mode. Switch back to download them, or re-clean with the current mode.`}
+              </div>
             )}
             <ModePicker zh={zh} mode={mode} flatten={flatten} disabled={busy || zipping} change={changeMode} />
             {/* Top File Bar */}
@@ -373,10 +464,15 @@ export default function AiMetadataCleanerTool({
                         {selected.report.format}
                       </span>
                     )}
+                    {isStaleResult(selected) && (
+                      <span className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        {zh ? '旧模式结果' : 'Previous mode'}
+                      </span>
+                    )}
                   </div>
                   <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
                     {formatBytes(selected.file.size)}
-                    {selected.scrubbed
+                    {selected.scrubbed && isFreshResult(selected)
                       ? ` → ${formatBytes(selected.scrubbed.blob.size)}`
                       : selected.report && selected.report.totalMetadataBytes > 0
                         ? locale === 'zh'
@@ -387,7 +483,7 @@ export default function AiMetadataCleanerTool({
                 </div>
               </div>
 
-              {selected.scrubbed ? (
+              {selected.scrubbed && isFreshResult(selected) ? (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -416,7 +512,13 @@ export default function AiMetadataCleanerTool({
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
                   <span>
-                    {locale === 'zh' ? '清理 AI 元数据' : 'Clean AI Metadata'}
+                    {isStaleResult(selected)
+                      ? zh
+                        ? '按当前模式重新清理'
+                        : 'Re-clean with Current Mode'
+                      : locale === 'zh'
+                        ? '清理 AI 元数据'
+                        : 'Clean AI Metadata'}
                   </span>
                 </button>
               )}
@@ -428,10 +530,22 @@ export default function AiMetadataCleanerTool({
               </div>
             )}
 
-            {selected.report && <PrivacyReport before={selected.report} after={selected.postReport}
-              lossless={selected.scrubbed?.lossless} zh={zh} />}
+            {selected.report && (
+              <PrivacyReport
+                before={selected.report}
+                after={selected.postReport}
+                lossless={selected.scrubbed?.lossless}
+                stale={isStaleResult(selected)}
+                zh={zh}
+              />
+            )}
             {!selected.scanning && !selected.report && (
-              <p role="alert">{zh ? '无法检测此文件，请重新选择。' : 'Could not scan this file. Please select it again.'}</p>
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/30 bg-rose-500/[0.08] p-3 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {zh ? '无法检测此文件，请重新选择。' : 'Could not scan this file. Please select it again.'}
+              </div>
             )}
             <h3 className="text-sm font-semibold">{zh ? '原图详细信息' : 'Original image details'}</h3>
             {/* Scan Results */}
@@ -455,7 +569,7 @@ export default function AiMetadataCleanerTool({
                         <span>
                           {locale === 'zh'
                             ? '原图检出 AI 元数据或隐写标记'
-                            : 'Embedded AI Generation Metadata Detected'}
+                            : 'Embedded AI Metadata or Stealth Markers Detected'}
                         </span>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
@@ -467,6 +581,11 @@ export default function AiMetadataCleanerTool({
                             {gen}
                           </span>
                         ))}
+                        {!!selected.report.pixels?.signatures.length && (
+                          <span className="rounded-full bg-fuchsia-600 px-2 py-0.5 text-[10px] font-semibold text-white">
+                            {zh ? '像素隐写' : 'Stealth'}
+                          </span>
+                        )}
                         {selected.report.hasC2pa && (
                           <span className="rounded-full bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white">
                             C2PA
@@ -480,31 +599,42 @@ export default function AiMetadataCleanerTool({
                       </div>
                     </div>
                     {(selected.report.c2paSummary || selected.report.aigcSummary) && (
-                      <p className="mt-2 font-mono text-[11px] text-violet-900/80 dark:text-violet-200/80">
+                      <p className="mt-2 break-words font-mono text-[11px] text-violet-900/80 dark:text-violet-200/80">
                         {[selected.report.c2paSummary, selected.report.aigcSummary]
                           .filter(Boolean)
                           .join(' | ')}
                       </p>
                     )}
                   </div>
+                ) : selected.report.rawChunks.length > 0 || selected.report.exifTagCount > 0 ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                    <ShieldAlert className="h-4 w-4 shrink-0" />
+                    <span>
+                      {selected.report.rawChunks.length > 0
+                        ? locale === 'zh'
+                          ? `未发现明确 AI 提示词，但检测到 ${selected.report.rawChunks.length} 个常规元数据块（EXIF / XMP / 时间戳等），可选择清理。`
+                          : `No AI prompt found, but ${selected.report.rawChunks.length} metadata block(s) (EXIF/XMP/timestamps) are present in the original.`
+                        : locale === 'zh'
+                          ? `未发现明确 AI 提示词，但检测到 ${selected.report.exifTagCount} 项 EXIF/XMP 字段，可选择清理。`
+                          : `No AI prompt found, but ${selected.report.exifTagCount} EXIF/XMP field(s) are present in the original.`}
+                    </span>
+                  </div>
                 ) : !selected.report.pixels ? (
-                  <p className="text-xs">{zh ? '仅显示已完成的文件信息检测。' : 'Only completed file checks are shown.'}</p>
-                ) : selected.report.isClean ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                    <Info className="h-4 w-4 shrink-0" />
+                    <span>
+                      {zh
+                        ? '未检出常规元数据块，但像素隐写扫描已跳过（动图、超 1677 万像素或解码受限）。'
+                        : 'No container metadata found, but pixel stealth scanning was skipped (animation, >16.7 MP, or decode limit).'}
+                    </span>
+                  </div>
+                ) : (
                   <div className="flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
                     <span>
                       {locale === 'zh'
-                        ? '原图未检测到 AI 提示词、工作流、C2PA 或 EXIF 隐藏元数据。'
-                        : 'Original image: no AI prompts, workflows, C2PA credentials, or EXIF metadata found.'}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
-                    <ShieldAlert className="h-4 w-4 shrink-0" />
-                    <span>
-                      {locale === 'zh'
-                        ? `未发现明确 AI 提示词，但检测到 ${selected.report.rawChunks.length} 个常规元数据块（EXIF / XMP / 时间戳等），可选择清理。`
-                        : `No AI prompt found, but ${selected.report.rawChunks.length} metadata block(s) (EXIF/XMP/timestamps) are present in the original.`}
+                        ? '原图未检测到 AI 提示词、工作流、C2PA、EXIF 或已知隐写标记。'
+                        : 'Original image: no AI prompts, workflows, C2PA credentials, EXIF metadata, or known stealth markers found.'}
                     </span>
                   </div>
                 )}
@@ -519,7 +649,14 @@ export default function AiMetadataCleanerTool({
                     <p className="mt-1 truncate text-xs font-semibold text-slate-900 dark:text-white">
                       {selected.report.detectedGenerators.length > 0
                         ? selected.report.detectedGenerators.join(', ')
-                        : selected.report.software || (locale === 'zh' ? '无明确标识' : 'None detected')}
+                        : selected.report.software ||
+                          (selected.report.pixels?.signatures.length
+                            ? zh
+                              ? '像素隐写标记 (Stealth)'
+                              : 'Pixel Stealth Marker'
+                            : locale === 'zh'
+                              ? '无明确标识'
+                              : 'None detected')}
                     </p>
                   </div>
 
@@ -537,9 +674,13 @@ export default function AiMetadataCleanerTool({
                           ? locale === 'zh'
                             ? '含完整提示词与参数'
                             : 'Full Prompt & Params'
-                          : locale === 'zh'
-                            ? '未包含'
-                            : 'None'}
+                          : selected.report.pixels?.signatures.length
+                            ? zh
+                              ? `已知像素隐写 (${selected.report.pixels.signatures.length})`
+                              : `Stealth Marker (${selected.report.pixels.signatures.length})`
+                            : locale === 'zh'
+                              ? '未包含'
+                              : 'None'}
                     </p>
                   </div>
 
@@ -548,14 +689,37 @@ export default function AiMetadataCleanerTool({
                       <ShieldAlert className="h-3.5 w-3.5" />
                       <span>{locale === 'zh' ? '处理模式 & 隐藏块' : 'Mode & Chunks'}</span>
                     </div>
-                    <p className="mt-1 font-mono text-xs font-bold text-slate-900 dark:text-white">
-                      {mode === 'standard' && selected.report.isLosslessSupported
-                        ? locale === 'zh'
-                          ? `无损优先 · ${selected.report.rawChunks.length} 块`
-                          : `Lossless · ${selected.report.rawChunks.length} blocks`
-                        : locale === 'zh'
-                          ? `纯净导出 · ${selected.report.rawChunks.length} 块`
-                          : `Re-export · ${selected.report.rawChunks.length} blocks`}
+                    <p className="mt-1 truncate font-mono text-xs font-bold text-slate-900 dark:text-white">
+                      {mode !== 'standard' && selected.report.container.animated
+                        ? zh
+                          ? '动图不支持像素模式'
+                          : 'Animations skip pixel modes'
+                        : mode === 'standard'
+                          ? selected.report.container.animated &&
+                            (!selected.report.isLosslessSupported ||
+                              (selected.report.format !== 'png' && selected.report.format !== 'webp'))
+                            ? zh
+                              ? '此动图将跳过防丢帧'
+                              : 'Animation protected'
+                            : selected.report.isLosslessSupported
+                              ? zh
+                                ? `无损剥离 · ${selected.report.rawChunks.length} 块`
+                                : `Lossless · ${selected.report.rawChunks.length} blocks`
+                              : zh
+                                ? `重编码导出 · ${selected.report.rawChunks.length} 块`
+                                : `Re-encode · ${selected.report.rawChunks.length} blocks`
+                          : mode === 'deep'
+                            ? !selected.report.pixels?.signatures.length &&
+                              selected.report.isLosslessSupported
+                              ? zh
+                                ? `深度(无损) · ${selected.report.rawChunks.length} 块`
+                                : `Deep (Lossless) · ${selected.report.rawChunks.length} blk`
+                              : zh
+                                ? `深度清理 · 重编码`
+                                : `Deep · Re-encode`
+                            : zh
+                              ? `强力清理 · 重编码`
+                              : `Strong · Re-encode`}
                     </p>
                   </div>
                 </div>
@@ -711,8 +875,8 @@ export default function AiMetadataCleanerTool({
                   <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
                   <span>
                     {locale === 'zh'
-                      ? '以上内容来自原图。所有处理均在本机完成，切换模式会清空当前批次的导出结果，原图保持不变。'
-                      : 'Details are from the original. All processing is local. Changing modes resets batch results and keeps originals.'}
+                      ? '以上内容来自原图。所有处理均在本机完成；切换模式会保留原模式结果（需重新清理后才可按新模式导出），原图始终保持不变。'
+                      : 'Details are from the original. All processing is local. Changing modes keeps prior results safely tagged (re-clean to export under the new mode) and never alters originals.'}
                   </span>
                 </div>
               </div>
@@ -722,7 +886,7 @@ export default function AiMetadataCleanerTool({
       </div>
 
       {/* Right Batch Queue Panel */}
-      <div className="space-y-4 lg:col-span-4">
+      <div className="min-w-0 space-y-4 lg:col-span-4">
         <div className="zd-panel space-y-4 p-4 sm:p-5">
           <div className="flex items-center justify-between">
             <div>
@@ -732,8 +896,8 @@ export default function AiMetadataCleanerTool({
               {aiDetectedCount > 0 && (
                 <p className="mt-0.5 text-[11px] text-violet-600 dark:text-violet-400">
                   {locale === 'zh'
-                    ? `${aiDetectedCount} 张含 AI 元数据`
-                    : `${aiDetectedCount} with AI metadata`}
+                    ? `${aiDetectedCount} 张含 AI 元数据或隐写`
+                    : `${aiDetectedCount} with AI metadata/stealth`}
                 </p>
               )}
             </div>
@@ -752,17 +916,19 @@ export default function AiMetadataCleanerTool({
               />
               <button
                 type="button"
+                disabled={busy || zipping}
                 onClick={() => addInputRef.current?.click()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2 py-1 text-[11px] font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2 py-1 text-[11px] font-medium text-slate-700 disabled:opacity-40 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
                 <Plus className="h-3 w-3" />
                 <span>{locale === 'zh' ? '添加' : 'Add'}</span>
               </button>
               <button
                 type="button"
+                disabled={busy || zipping}
                 onClick={clearAll}
                 aria-label={locale === 'zh' ? '清空队列' : 'Clear queue'}
-                className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
+                className="rounded-lg p-1 text-slate-400 hover:text-rose-500 disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -788,38 +954,64 @@ export default function AiMetadataCleanerTool({
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
                     {item.error || (!item.scanning && !item.report) ? (
                       <span className="text-rose-600 dark:text-rose-400">{zh ? '处理失败' : 'Failed'}</span>
-                    ) : item.postReport?.pixels?.signatures.length ? (
-                      <span className="text-amber-600 dark:text-amber-400">{zh ? '仍有隐写标记' : 'Stealth remains'}</span>
-                    ) : item.scrubbed ? (
+                    ) : isStaleResult(item) ? (
+                      <span className="font-semibold text-amber-600 dark:text-amber-400">
+                        {zh ? '旧模式 · 待重清' : 'Stale · re-clean'}
+                      </span>
+                    ) : item.postReport?.pixels?.signatures.length && isFreshResult(item) ? (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        {zh ? '仍有隐写标记' : 'Stealth remains'}
+                      </span>
+                    ) : isFreshResult(item) ? (
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                         ✓ {zh ? '已处理' : 'Processed'}
                       </span>
                     ) : item.scanning ? (
                       <span className="text-slate-400">{locale === 'zh' ? '扫描中...' : 'Scanning...'}</span>
                     ) : item.report?.hasAiMetadata ? (
-                      <span className="font-semibold text-violet-600 dark:text-violet-400">
-                        {item.report.detectedGenerators[0] || 'AI'} · {item.report.rawChunks.length}{' '}
-                        {locale === 'zh' ? '块' : 'blk'}
-                      </span>
+                      item.report.pixels?.signatures.length &&
+                      item.report.rawChunks.length === 0 &&
+                      item.report.detectedGenerators.length === 0 ? (
+                        <span className="font-semibold text-violet-600 dark:text-violet-400">
+                          {zh
+                            ? `隐写标记 · ${item.report.pixels.signatures.length} 项`
+                            : `Stealth · ${item.report.pixels.signatures.length}`}
+                        </span>
+                      ) : (
+                        <span className="font-semibold text-violet-600 dark:text-violet-400">
+                          {item.report.detectedGenerators[0] || 'AI'} · {item.report.rawChunks.length}{' '}
+                          {locale === 'zh' ? '块' : 'blk'}
+                          {item.report.pixels?.signatures.length ? (zh ? ' + 隐写' : ' + stealth') : ''}
+                        </span>
+                      )
                     ) : item.report?.isClean ? (
                       <span className="text-emerald-600 dark:text-emerald-400">
                         {locale === 'zh' ? '未检出' : 'No matches'}
                       </span>
                     ) : (
                       <span className="text-slate-500">
-                        {item.report ? `${item.report.rawChunks.length} ${locale === 'zh' ? '块元数据' : 'blocks'}` : '...'}
+                        {item.report
+                          ? item.report.rawChunks.length > 0
+                            ? `${item.report.rawChunks.length} ${locale === 'zh' ? '块元数据' : 'blocks'}`
+                            : !item.report.pixels
+                              ? zh
+                                ? '部分未检'
+                                : 'Partial scan'
+                              : `${item.report.exifTagCount} EXIF`
+                          : '...'}
                       </span>
                     )}
                   </div>
                 </div>
                 <button
                   type="button"
+                  disabled={busy || zipping}
                   onClick={(e) => {
                     e.stopPropagation();
                     removeItem(item.id);
                   }}
                   aria-label={locale === 'zh' ? '移除' : 'Remove'}
-                  className="rounded p-1 text-slate-400 hover:text-rose-500"
+                  className="rounded p-1 text-slate-400 hover:text-rose-500 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -830,19 +1022,33 @@ export default function AiMetadataCleanerTool({
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
             <button
               type="button"
-              disabled={busy || items.some(i => i.scanning)}
+              disabled={busy || items.some((i) => i.scanning) || pendingCleanCount === 0}
               onClick={() => void scrubAll()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+              className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                pendingCleanCount === 0 && scrubbedCount > 0
+                  ? 'border border-slate-900/10 bg-well-light text-slate-600 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
+                  : 'bg-violet-600 text-white hover:bg-violet-700'
+              }`}
             >
               {batchScrubbing ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
+              ) : pendingCleanCount === 0 && scrubbedCount > 0 ? (
+                <Check className="h-4 w-4 text-emerald-500" />
               ) : (
                 <Sparkles className="h-4 w-4" />
               )}
               <span>
-                {locale === 'zh'
-                  ? `批量清理 (${items.length})`
-                  : `Clean All (${items.length})`}
+                {pendingCleanCount === 0 && scrubbedCount > 0
+                  ? zh
+                    ? `当前模式已全部清理 (${scrubbedCount})`
+                    : `All Cleaned in Current Mode (${scrubbedCount})`
+                  : staleCount > 0 && pendingCleanCount === staleCount
+                    ? zh
+                      ? `按当前模式重新清理 (${pendingCleanCount})`
+                      : `Re-clean All (${pendingCleanCount})`
+                    : locale === 'zh'
+                      ? `批量清理 (${pendingCleanCount})`
+                      : `Clean All (${pendingCleanCount})`}
               </span>
             </button>
 
@@ -865,12 +1071,13 @@ export default function AiMetadataCleanerTool({
                 </button>
                 <MobileSaveToVaultButton
                   sourceToolId="ai-metadata-cleaner"
+                  resetKey={batchSaveResetKey}
                   labelZh={scrubbedCount > 1 ? `全部保存本地 (${scrubbedCount})` : '保存本地'}
                   labelEn={scrubbedCount > 1 ? `Save All (${scrubbedCount})` : 'Save Local'}
                   className="w-full"
                   getFiles={async () =>
                     items
-                      .filter((i) => i.scrubbed)
+                      .filter(isFreshResult)
                       .map((i) => ({
                         blob: i.scrubbed!.blob,
                         filename: `${getBaseName(i.file.name)}-clean.${getCleanExt(i)}`,

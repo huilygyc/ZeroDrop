@@ -1,6 +1,7 @@
 import {
   detectImageFormat,
   containerInfo,
+  readBlobBytes,
   type DetectedImageFormat,
 } from './metadataScrubber';
 
@@ -518,9 +519,12 @@ function inspectTextPayload(
 
 export async function inspectAiImageMetadata(
   input: File | Blob,
-  filename = ''
+  filename = '',
+  signal?: AbortSignal
 ): Promise<AiMetadataReport> {
-  const bytes = new Uint8Array(await input.arrayBuffer());
+  if (signal?.aborted) throw new Error('ABORTED');
+  const bytes = await readBlobBytes(input);
+  if (signal?.aborted) throw new Error('ABORTED');
   const resolvedName = filename || (input instanceof File ? input.name : '');
   const format = detectImageFormat(bytes, input.type, resolvedName);
 
@@ -528,7 +532,8 @@ export async function inspectAiImageMetadata(
   const needsOrientationBake = container.orientation !== 1;
   const isLosslessSupported = !needsOrientationBake && ['png', 'webp', 'jpeg'].includes(format);
   const { inspectPixels } = await import('./pixelPrivacy');
-  const pixels = await inspectPixels(input, format, container);
+  const pixels = await inspectPixels(input, format, container, signal);
+  if (signal?.aborted) throw new Error('ABORTED');
 
   const rawChunks: MetadataChunkEntry[] = [];
   const state = {
@@ -973,6 +978,7 @@ export async function inspectAiImageMetadata(
   }
 
   // --- 2. Deep EXIF/XMP/IPTC scan via exifr (catches JPEG/WebP/PNG-eXIf SD UserComment & ComfyUI EXIF fields!) ---
+  if (signal?.aborted) throw new Error('ABORTED');
   let exifTagCount = 0;
   try {
     const exifr = await import('exifr');
