@@ -1,3 +1,4 @@
+import { savePreference } from '../lib/preferences';
 import { Capacitor } from '@capacitor/core';
 import JSZip from 'jszip';
 import { downloadBlob, sanitizeFilename } from './format';
@@ -62,6 +63,7 @@ export interface SaveOutputsResult {
 }
 
 interface WebDirHandleLike {
+  keys(): AsyncIterableIterator<string>;
   name: string;
   queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<string>;
   requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<string>;
@@ -76,6 +78,7 @@ interface WebDirHandleLike {
     createWritable: () => Promise<{
       write: (data: Blob | Uint8Array) => Promise<void>;
       close: () => Promise<void>;
+      abort: () => Promise<void>;
     }>;
   }>;
 }
@@ -171,7 +174,7 @@ function readStoredPrefs(): StoredPrefs {
 
 function writeStoredPrefs(next: StoredPrefs): void {
   try {
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    savePreference(SETTINGS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // ignore storage quota errors
   }
@@ -461,19 +464,60 @@ async function writeBlobToAndroidDocumentsChunked(
   }
 }
 
-function dedupeBatchFilenames(items: SaveOutputItem[]): SaveOutputItem[] {
-  const used = new Map<string, number>();
-  return items.map((item) => {
-    const safe = sanitizeFilename(item.filename);
-    const key = safe.toLowerCase();
-    const count = used.get(key) || 0;
-    used.set(key, count + 1);
-    if (count === 0) return { blob: item.blob, filename: safe };
-    const dot = safe.lastIndexOf('.');
-    const uniqueName =
-      dot > 0 ? `${safe.slice(0, dot)} (${count})${safe.slice(dot)}` : `${safe} (${count})`;
-    return { blob: item.blob, filename: uniqueName };
+// Count UTF-8 bytes without splitting surrogate pairs. Leave room for the destination path.
+export function clipName(value: string, budget: number): string {
+  let used = 0;
+  let out = '';
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    used += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    if (used > budget) break;
+    out += ch;
+  }
+  return out;
+}
+
+export function portableName(input: string, suffix = ''): string {
+  const name = sanitizeFilename(input).replace(/[. ]+$/, '') || 'file';
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : '';
+  const stem = ext ? name.slice(0, dot) : name;
+  const budget = 144 - new TextEncoder().encode(ext + suffix).length;
+  return clipName(stem, budget).replace(/[. ]+$/, '') + suffix + ext;
+}
+
+/** Reserve original names first, including names that look like generated suffixes. */
+export function uniqueOutputNames(names: string[], existing: string[] = []): string[] {
+  const key = (name: string) => name.normalize('NFC').toLowerCase();
+  const safe = names.map(n => portableName(n));
+  const taken = new Set(existing.map(key));
+  const reserved = new Set(safe.map(key));
+  const counters = new Map<string, number>();
+  return safe.map(name => {
+    const k = key(name);
+    let candidate = name;
+    if (taken.has(k)) {
+      let n = counters.get(k) || 1;
+      do { candidate = portableName(name, ' (' + n++ + ')'); }
+      while (taken.has(key(candidate)) || reserved.has(key(candidate)));
+      counters.set(k, n);
+    }
+    taken.add(key(candidate));
+    return candidate;
   });
+}
+
+function dedupeBatchFilenames(items: SaveOutputItem[]): SaveOutputItem[] {
+  const names = uniqueOutputNames(items.map(i => i.filename));
+  return items.map((item, i) => ({ ...item, filename: names[i] }));
+}
+
+// Serialize name allocation and creation across simultaneous saves.
+let pendingWrite = Promise.resolve();
+function serializeWrite(task: () => Promise<void>) {
+  const result = pendingWrite.then(task);
+  pendingWrite = result.catch(() => undefined);
+  return result;
 }
 
 /**
@@ -628,15 +672,26 @@ export async function saveOutputsToLocal(
       ? await dirHandle.getDirectoryHandle(resolvedSubfolder, { create: true })
       : dirHandle;
 
-    for (const item of validFiles) {
-      const fileHandle = await targetDir.getFileHandle(item.filename, { create: true });
-      const writable = await fileHandle.createWritable();
-      try {
-        await writable.write(item.blob);
-      } finally {
-        await writable.close();
+    const saveBatch = async () => {
+      const existing: string[] = [];
+      for await (const name of targetDir.keys()) existing.push(name);
+      const names = uniqueOutputNames(validFiles.map(i => i.filename), existing);
+      for (const [i, item] of validFiles.entries()) {
+        const fileHandle = await targetDir.getFileHandle(names[i], { create: true });
+        const writable = await fileHandle.createWritable();
+        try {
+          await writable.write(item.blob);
+          await writable.close();
+        } catch (error) {
+          await writable.abort().catch(() => undefined);
+          throw error;
+        }
       }
-    }
+    };
+    await serializeWrite(async () => {
+      if (navigator.locks) await navigator.locks.request('zerodrop-folder-write', saveBatch);
+      else await saveBatch();
+    });
 
     return {
       count: validFiles.length,

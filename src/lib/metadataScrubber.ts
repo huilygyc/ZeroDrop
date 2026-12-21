@@ -101,6 +101,53 @@ function hasIccProfileHeader(bytes: Uint8Array, start: number): boolean {
  * Reads the JPEG EXIF Orientation tag (0x0112) from raw JPEG bytes without external libraries.
  * Returns 1 (upright / no EXIF) or 2..8 when rotated/mirrored by a smartphone camera.
  */
+function tiffOrientation(data: Uint8Array): number {
+  if (matchBytesAt(data, 0, EXIF_HEADER)) data = data.subarray(6);
+  if (data.length < 8) return 1;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const le = view.getUint16(0) === 0x4949;
+  if ((!le && view.getUint16(0) !== 0x4d4d) || view.getUint16(2, le) !== 42) return 1;
+  const start = view.getUint32(4, le);
+  if (start + 2 > data.length) return 1;
+  const end = Math.min(data.length, start + 2 + view.getUint16(start, le) * 12);
+  for (let p = start + 2; p + 12 <= end; p += 12) {
+    if (view.getUint16(p, le) === 0x0112) {
+      const n = view.getUint16(p + 8, le);
+      return n >= 1 && n <= 8 ? n : 1;
+    }
+  }
+  return 1;
+}
+
+export function containerInfo(bytes: Uint8Array, format: DetectedImageFormat) {
+  let orientation = format === 'jpeg' ? readJpegExifOrientation(bytes) : 1;
+  let animated = false;
+  let icc = false;
+  let physical = false;
+  if (format === 'png' || format === 'webp') {
+    const webp = format === 'webp';
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    let pos = webp ? 12 : 8;
+    while (pos + 8 <= bytes.length) {
+      const tag = readAscii(bytes, pos + (webp ? 0 : 4), 4);
+      const len = view.getUint32(pos + (webp ? 4 : 0), webp);
+      if (pos + 8 + len > bytes.length || tag === 'IEND') break;
+      if (tag === 'eXIf' || tag === 'EXIF') orientation = tiffOrientation(bytes.subarray(pos + 8, pos + 8 + len));
+      if (tag === 'acTL' || tag === 'ANIM') animated = true;
+      if (tag === 'iCCP' || tag === 'ICCP') icc = true;
+      if (tag === 'pHYs') physical = true;
+      pos += len + (webp ? 8 + (len % 2) : 12);
+    }
+  } else if (format === 'jpeg') {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    for (let p = 2; p + 4 <= bytes.length && bytes[p] === 255 && bytes[p + 1] !== 218;) {
+      if (bytes[p + 1] === 226 && hasIccProfileHeader(bytes, p + 4)) icc = true;
+      p += 2 + view.getUint16(p + 2);
+    }
+  }
+  return { orientation, animated, icc, physical };
+}
+
 export function readJpegExifOrientation(bytes: Uint8Array): number {
   if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -120,27 +167,7 @@ export function readJpegExifOrientation(bytes: Uint8Array): number {
     if (marker === 0xe1 && segLen >= 16) {
       const p = offset + 2;
       if (matchBytesAt(bytes, p, EXIF_HEADER)) {
-        const tiffStart = p + 6;
-        if (tiffStart + 8 <= offset + segLen) {
-          const little = bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
-          const big = bytes[tiffStart] === 0x4d && bytes[tiffStart + 1] === 0x4d;
-          if (little || big) {
-            const ifdOffset = view.getUint32(tiffStart + 4, little);
-            const ifdStart = tiffStart + ifdOffset;
-            if (ifdStart + 2 <= offset + segLen) {
-              const entries = view.getUint16(ifdStart, little);
-              for (let i = 0; i < entries; i++) {
-                const entryPos = ifdStart + 2 + i * 12;
-                if (entryPos + 12 > offset + segLen) break;
-                const tag = view.getUint16(entryPos, little);
-                if (tag === 0x0112) {
-                  const val = view.getUint16(entryPos + 8, little);
-                  return val >= 1 && val <= 8 ? val : 1;
-                }
-              }
-            }
-          }
-        }
+        return tiffOrientation(bytes.subarray(p + 6, offset + segLen));
       }
     }
     offset += segLen;
@@ -485,21 +512,29 @@ export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
     }
   }
 
-  if (format === 'png') {
+  const info = containerInfo(bytes, format);
+  if (info.animated && info.orientation !== 1) throw new Error('ANIMATED_IMAGE');
+  if (format === 'png' && info.orientation === 1) {
     const pngRes = stripPngMetadataLossless(bytes);
     if (pngRes) return pngRes;
   }
 
-  if (format === 'webp') {
+  if (format === 'webp' && info.orientation === 1) {
     const webpRes = stripWebpMetadataLossless(bytes);
     if (webpRes) return webpRes;
   }
 
   // Fallback (Rotated JPEG / AVIF / BMP): clean Canvas re-encode bakes orientation & strips all container metadata
-  const bitmap = await createImageBitmap(file);
+  // Decode rotated PNG / WebP without EXIF first, so browser-specific auto-rotation
+  // cannot apply the transform twice (or ignore it on older WebViews).
+  const rotated = info.orientation === 1 ? null
+    : format === 'png' ? stripPngMetadataLossless(bytes)
+    : format === 'webp' ? stripWebpMetadataLossless(bytes) : null;
+  const orientation = rotated ? info.orientation : 1;
+  const bitmap = await createImageBitmap(rotated?.blob ?? file);
   const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
+  canvas.width = orientation >= 5 ? bitmap.height : bitmap.width;
+  canvas.height = orientation >= 5 ? bitmap.width : bitmap.height;
   try {
     const ctx = canvas.getContext('2d');
     if (!ctx) {
@@ -508,6 +543,16 @@ export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
     if (format === 'jpeg') {
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    const w = canvas.width, h = canvas.height;
+    switch (orientation) {
+      case 2: ctx.setTransform(-1, 0, 0, 1, w, 0); break;
+      case 3: ctx.setTransform(-1, 0, 0, -1, w, h); break;
+      case 4: ctx.setTransform(1, 0, 0, -1, 0, h); break;
+      case 5: ctx.setTransform(0, 1, 1, 0, 0, 0); break;
+      case 6: ctx.setTransform(0, 1, -1, 0, w, 0); break;
+      case 7: ctx.setTransform(0, -1, -1, 0, w, h); break;
+      case 8: ctx.setTransform(0, -1, 1, 0, 0, h); break;
     }
     ctx.drawImage(bitmap, 0, 0);
 

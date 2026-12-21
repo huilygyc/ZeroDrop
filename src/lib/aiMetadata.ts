@@ -1,6 +1,6 @@
 import {
   detectImageFormat,
-  readJpegExifOrientation,
+  containerInfo,
   type DetectedImageFormat,
 } from './metadataScrubber';
 
@@ -27,6 +27,8 @@ export interface AiMetadataReport {
   isLosslessSupported: boolean;
   needsOrientationBake: boolean;
   isClean: boolean;
+  container: ReturnType<typeof containerInfo>;
+  pixels: import('./pixelPrivacy').PixelReport | null;
   hasAiMetadata: boolean;
   hasPrompt: boolean;
   hasWorkflow: boolean;
@@ -522,10 +524,11 @@ export async function inspectAiImageMetadata(
   const resolvedName = filename || (input instanceof File ? input.name : '');
   const format = detectImageFormat(bytes, input.type, resolvedName);
 
-  const needsOrientationBake =
-    format === 'jpeg' ? readJpegExifOrientation(bytes) !== 1 : false;
-  const isLosslessSupported =
-    format === 'png' || format === 'webp' || (format === 'jpeg' && !needsOrientationBake);
+  const container = containerInfo(bytes, format);
+  const needsOrientationBake = container.orientation !== 1;
+  const isLosslessSupported = !needsOrientationBake && ['png', 'webp', 'jpeg'].includes(format);
+  const { inspectPixels } = await import('./pixelPrivacy');
+  const pixels = await inspectPixels(input, format, container);
 
   const rawChunks: MetadataChunkEntry[] = [];
   const state = {
@@ -1050,14 +1053,16 @@ export async function inspectAiImageMetadata(
     exifTagCount > 0 ||
     rawChunks.some((c) => c.category === 'exif' || c.category === 'other');
 
-  const isClean = rawChunks.length === 0 && exifTagCount === 0;
+  const isClean = rawChunks.length === 0 && exifTagCount === 0 && !!pixels && !pixels.signatures.length;
 
   return {
     format,
     isLosslessSupported,
     needsOrientationBake,
     isClean,
-    hasAiMetadata,
+    pixels,
+    container,
+    hasAiMetadata: hasAiMetadata || !!pixels?.signatures.length,
     hasPrompt: state.hasPrompt,
     hasWorkflow: state.hasWorkflow,
     hasC2pa: state.hasC2pa,

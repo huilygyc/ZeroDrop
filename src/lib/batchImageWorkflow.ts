@@ -1,6 +1,9 @@
+import { savePreference } from '../lib/preferences';
 import UPNG from 'upng-js';
+import { isCompletePng } from './pngIntegrity';
 import { getBaseName, getFileExtension, sanitizeFilename } from './format';
-import { scrubImageMetadata } from './metadataScrubber';
+import { detectImageFormat, scrubImageMetadata } from './metadataScrubber';
+import { scrubWorkflowPng, type PngPrivacyCheck } from './pixelPrivacy';
 import type { ScanFilterId } from './documentScanner';
 import type { WatermarkPolarity } from './watermarkRemoverCore';
 
@@ -202,7 +205,11 @@ export interface RenameStep {
   template: string;
 }
 
-export type WorkflowStep =
+export type StepRule =
+  | { field: 'format'; op: 'is' | 'not'; value: string }
+  | { field: 'width' | 'height' | 'edge' | 'size'; op: 'gt' | 'lt' | 'eq'; value: number };
+
+export type WorkflowStep = { rules?: StepRule[] } & (
   | ResizeStep
   | CropStep
   | RotateStep
@@ -219,7 +226,7 @@ export type WorkflowStep =
   | StripMetadataStep
   | CompressStep
   | ConvertStep
-  | RenameStep;
+  | RenameStep);
 
 export interface SavedWorkflowPreset {
   id: string;
@@ -244,6 +251,7 @@ export interface BatchImageOutput {
   outputSize: number;
   mime: string;
   losslessPassThrough: boolean;
+  pngPrivacy?: PngPrivacyCheck;
   skippedHeavySteps?: boolean;
 }
 
@@ -493,41 +501,8 @@ export const ADJUST_PRESET_VALUES: Record<
   },
 };
 
-export const BUILTIN_WORKFLOW_PRESETS: SavedWorkflowPreset[] = [
-  {
-    id: 'builtin-custom-starter',
-    name: '自定义流程',
-    nameEn: 'Custom Workflow',
-    description: '默认含限制长边与压缩，可自由增删所有图片工具步骤',
-    descriptionEn: 'Starts with max-edge resize & compression — add any photo tool freely',
-    builtIn: true,
-    steps: [
-      {
-        id: 'starter-resize',
-        type: 'resize',
-        enabled: true,
-        mode: 'max-edge',
-        width: 1920,
-        height: 1920,
-        percent: 100,
-        noUpscale: true,
-        bgColor: '#FFFFFF',
-      },
-      {
-        id: 'starter-strip',
-        type: 'stripMetadata',
-        enabled: true,
-      },
-      {
-        id: 'starter-compress',
-        type: 'compress',
-        enabled: true,
-        quality: 0.86,
-        pngCompress: true,
-        maxSizeKb: 0,
-      },
-    ],
-  },
+// These templates belong to the picker only. A new editor always starts empty.
+export const DEFAULT_STARTER_WORKFLOWS: SavedWorkflowPreset[] = [
   {
     id: 'builtin-ecom-cutout',
     name: 'AI 抠图换白底 · 电商主图',
@@ -659,10 +634,10 @@ export const BUILTIN_WORKFLOW_PRESETS: SavedWorkflowPreset[] = [
   },
   {
     id: 'builtin-ai-lossless-strip',
-    name: 'AI 制图无损去元数据',
-    nameEn: 'Lossless AI Metadata Strip',
-    description: '100% 二进制无损剥离 ComfyUI/SD/C2PA/GPS 隐藏标识，不重编码画质',
-    descriptionEn: '100% bit-exact binary strip of ComfyUI/SD/C2PA/GPS tags without re-encoding',
+    name: '清除 AI 元数据与 PNG 隐写',
+    nameEn: 'Remove AI metadata and PNG stealth data',
+    description: '移除常规元数据，检测并清除静态 PNG 中已知的 Alpha 和 RGB 隐写标记。',
+    descriptionEn: 'Remove standard metadata and known Alpha and RGB stealth payloads from still PNGs.',
     builtIn: true,
     steps: [{ id: 'ai-strip', type: 'stripMetadata', enabled: true }],
   },
@@ -670,10 +645,6 @@ export const BUILTIN_WORKFLOW_PRESETS: SavedWorkflowPreset[] = [
 
 const LEGACY_PRESETS_V2_KEY = 'zerodrop_batch_workflows_v2';
 const WORKFLOWS_STORE_V3_KEY = 'zerodrop_batch_workflows_v3';
-
-export const DEFAULT_STARTER_WORKFLOWS: SavedWorkflowPreset[] = BUILTIN_WORKFLOW_PRESETS.filter(
-  (p) => p.id !== 'builtin-custom-starter'
-);
 
 export function sortWorkflowsByRecent(list: SavedWorkflowPreset[]): SavedWorkflowPreset[] {
   return [...list].sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
@@ -694,7 +665,14 @@ export function loadSavedWorkflows(): SavedWorkflowPreset[] {
                 Array.isArray(item.steps)
             )
         );
-        return sortWorkflowsByRecent(valid);
+        // Refresh the old lossless-only description without renaming user edits.
+        const strip = DEFAULT_STARTER_WORKFLOWS.find(w => w.id === 'builtin-ai-lossless-strip');
+        return sortWorkflowsByRecent(valid.map(w =>
+          strip && w.builtIn && w.id === strip.id && w.name === 'AI 制图无损去元数据'
+            ? { ...w, name: strip.name, nameEn: strip.nameEn,
+                description: strip.description, descriptionEn: strip.descriptionEn }
+            : w
+        ));
       }
     }
   } catch {
@@ -743,12 +721,13 @@ export function loadSavedWorkflows(): SavedWorkflowPreset[] {
   return combined;
 }
 
-export function saveSavedWorkflows(workflows: SavedWorkflowPreset[]): void {
+export function saveSavedWorkflows(workflows: SavedWorkflowPreset[]): boolean {
   try {
-    localStorage.setItem(WORKFLOWS_STORE_V3_KEY, JSON.stringify(workflows));
+    savePreference(WORKFLOWS_STORE_V3_KEY, JSON.stringify(workflows));
   } catch {
-    // ignore quota errors
+    return false;
   }
+  return true;
 }
 
 export function restoreMissingStarterWorkflows(
@@ -771,7 +750,6 @@ export function restoreMissingStarterWorkflows(
     }
   });
   const next = sortWorkflowsByRecent([...current, ...toAdd]);
-  saveSavedWorkflows(next);
   return next;
 }
 
@@ -1598,12 +1576,13 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality?: number)
   });
 }
 
-function encodePngQuantized(canvas: HTMLCanvasElement, quality: number): Blob {
+function encodePngQuantized(canvas: HTMLCanvasElement, quality: number): Blob | null {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable');
   const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
   const cnum = quality >= 0.96 ? 0 : Math.max(32, Math.min(256, Math.round(quality * 256)));
   const encoded = UPNG.encode([rgba.buffer], canvas.width, canvas.height, cnum);
+  if (!isCompletePng(encoded, canvas.width, canvas.height)) return null;
   return new Blob([encoded], { type: 'image/png' });
 }
 
@@ -1642,7 +1621,7 @@ async function encodeCanvasWithTarget(
           try {
             const quant = encodePngQuantized(srcCanvas, qv);
             const raw = await canvasToBlob(srcCanvas, 'image/png');
-            return quant.size < raw.size ? quant : raw;
+            return quant && quant.size < raw.size ? quant : raw;
           } catch {
             return canvasToBlob(srcCanvas, 'image/png');
           }
@@ -1656,6 +1635,7 @@ async function encodeCanvasWithTarget(
     if (maxBytes <= 0 || best.size <= maxBytes) return best;
 
     if (mime === 'image/png') {
+      if (!pngCompress) return best;
       const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         const rgba = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height).data;
@@ -1667,6 +1647,7 @@ async function encodeCanvasWithTarget(
               srcCanvas.height,
               cnum
             );
+            if (!isCompletePng(encoded, srcCanvas.width, srcCanvas.height)) continue;
             const probe = new Blob([encoded], { type: 'image/png' });
             if (probe.size < best.size) best = probe;
             if (best.size <= maxBytes) break;
@@ -1703,21 +1684,25 @@ async function encodeCanvasWithTarget(
 
     // If even minimum quality/palette still exceeds maxSizeKb, gently downscale until target KB is honored
     if (maxBytes > 0 && bestBlob.size > maxBytes) {
-      let scale = 0.78;
-      for (let pass = 0; pass < 5 && bestBlob.size > maxBytes; pass++) {
-        const sw = Math.max(32, Math.round(targetCanvas.width * scale));
-        const sh = Math.max(32, Math.round(targetCanvas.height * scale));
-        if (sw >= finalW && sh >= finalH) break;
+      // Round the short edge first. Even a one-pixel rounding error on that
+      // axis can noticeably distort a very wide banner or long screenshot.
+      const shortEdge = Math.min(targetCanvas.width, targetCanvas.height);
+      let nextEdge = shortEdge;
+      for (let pass = 0; pass < 24 && nextEdge > 1 && bestBlob.size > maxBytes; pass++) {
+        const factor = 0.78 * Math.pow(0.76, pass);
+        nextEdge = Math.max(1, Math.min(nextEdge - 1, Math.round(shortEdge * factor)));
+        const scale = nextEdge / shortEdge;
+        const sw = Math.round(targetCanvas.width * scale);
+        const sh = Math.round(targetCanvas.height * scale);
         const scaled = document.createElement('canvas');
         scaled.width = sw;
         scaled.height = sh;
         try {
-          const sctx = scaled.getContext('2d');
-          if (sctx) {
-            sctx.imageSmoothingEnabled = true;
-            sctx.imageSmoothingQuality = 'high';
-            sctx.drawImage(targetCanvas, 0, 0, sw, sh);
-          }
+          const sctx = scaled.getContext('2d', { willReadFrequently: mime === 'image/png' && pngCompress });
+          if (!sctx) throw new Error('Canvas 2D context unavailable');
+          sctx.imageSmoothingEnabled = true;
+          sctx.imageSmoothingQuality = 'high';
+          sctx.drawImage(targetCanvas, 0, 0, sw, sh);
           const probe = await encodeSingleCanvas(scaled, Math.min(quality, 0.75), maxBytes);
           if (probe.size < bestBlob.size) {
             bestBlob = probe;
@@ -1727,10 +1712,10 @@ async function encodeCanvasWithTarget(
         } finally {
           releaseCanvas(scaled);
         }
-        scale *= 0.76;
       }
     }
 
+    if (maxBytes > 0 && bestBlob.size > maxBytes) throw new Error('SIZE_LIMIT_UNREACHABLE');
     return { blob: bestBlob, width: finalW, height: finalH };
   } finally {
     if (ownsCanvas) releaseCanvas(targetCanvas);
@@ -1799,17 +1784,27 @@ export function formatWorkflowFilenameFromSteps(
       stem = `${renameStep.prefix || ''}${base}${renameStep.suffix || ''}`;
     } else if (renameStep.mode === 'template') {
       const tpl = (renameStep.template || '{name}_{index:02}').trim() || '{name}_{index:02}';
-      stem = tpl
-        .replace(/\{name\}/gi, base)
-        .replace(/\{date\}/gi, dateStr)
-        .replace(/\{index(?::(\d+))?\}/gi, (_m, padStr) => {
-          const pad = padStr ? Math.max(1, Math.min(6, Number(padStr) || 1)) : 1;
-          return String(index + 1).padStart(pad, '0');
-        });
+      // Substitute once so $&, {date} and {index} in a source name stay literal.
+      stem = tpl.replace(/\{(name|date|index(?::(\d+))?)\}/gi, (_m, token: string, padStr?: string) => {
+        if (token.toLowerCase() === 'name') return base;
+        if (token.toLowerCase() === 'date') return dateStr;
+        const pad = padStr ? Math.max(1, Math.min(6, Number(padStr) || 1)) : 1;
+        return String(index + 1).padStart(pad, '0');
+      });
     }
   }
 
   return sanitizeFilename(`${stem}.${ext}`);
+}
+
+export function plannedFilename(file: File, index: number, steps: WorkflowStep[]) {
+  const mime = resolveOutputMimeFromSteps(file, steps);
+  const name = formatWorkflowFilenameFromSteps(file.name, index, mime, steps);
+  if (!steps.every(s => s.type === 'rename')) return name;
+  const dot = file.name.lastIndexOf('.');
+  return sanitizeFilename(steps.length
+    ? name.slice(0, name.lastIndexOf('.')) + (dot > 0 ? file.name.slice(dot) : '')
+    : file.name);
 }
 
 export function workflowHasHeavySteps(steps: WorkflowStep[]): boolean {
@@ -1824,7 +1819,19 @@ export async function runImageWorkflowOnFile(
 ): Promise<BatchImageOutput> {
   const activeSteps = steps.filter((s) => s.enabled);
   const outputMime = resolveOutputMimeFromSteps(file, activeSteps);
-  const filename = formatWorkflowFilenameFromSteps(file.name, index, outputMime, activeSteps);
+  const filename = plannedFilename(file, index, activeSteps);
+
+  if (activeSteps.every(step => step.type === 'rename')) {
+    const decoded = await decodeImageSource(file);
+    const { width, height } = decoded;
+    decoded.close();
+    return {
+      blob: file, filename,
+      width, height, originalWidth: width, originalHeight: height,
+      originalSize: file.size, outputSize: file.size, mime: file.type || outputMime,
+      losslessPassThrough: true,
+    };
+  }
 
   const pixelSteps = activeSteps.filter(
     (s) =>
@@ -1851,21 +1858,36 @@ export async function runImageWorkflowOnFile(
           ? 'image/jpeg'
           : null;
 
-  // Fast 100% lossless binary path when ONLY metadata stripping (+ optional rename) is requested on PNG/JPEG/WebP!
-  const canLosslessStripOnly =
+  // Detect PNG by signature as well, including files with an incorrect extension.
+  let png: Awaited<ReturnType<typeof scrubWorkflowPng>> | undefined;
+  if (hasStripStep) {
+    const header = new Uint8Array(await new Response(file.slice(0, 12)).arrayBuffer());
+    if (detectImageFormat(header) === 'png') {
+      try {
+        png = await scrubWorkflowPng(file);
+      } catch (error) {
+        const tooLarge = error instanceof Error && error.message === 'PIXEL_LIMIT';
+        throw new Error(options.locale === 'en'
+          ? (tooLarge ? 'PNG exceeds the 16,777,216-pixel scan limit. No output saved.' : 'PNG privacy check failed. No output saved.')
+          : (tooLarge ? 'PNG 超过隐写检测上限（16,777,216 像素），未导出。' : 'PNG 隐写检查未通过，未导出。'));
+      }
+    }
+  }
+
+  const stripOnly =
     pixelSteps.length === 0 &&
     hasStripStep &&
     !compressStep &&
     inputMimeNorm !== null &&
     (!convertStep || convertStep.format === 'original' || convertStep.format === inputMimeNorm);
 
-  if (canLosslessStripOnly) {
-    const decoded = await decodeImageSource(file);
+  if (stripOnly) {
+    const decoded = await decodeImageSource(png?.blob ?? file);
     const origW = decoded.width;
     const origH = decoded.height;
     decoded.close();
 
-    const scrubbed = await scrubImageMetadata(file);
+    const scrubbed = png ?? await scrubImageMetadata(file);
     const actualMime = scrubbed.blob.type || outputMime;
     const actualFilename = formatWorkflowFilenameFromSteps(
       file.name,
@@ -1884,10 +1906,11 @@ export async function runImageWorkflowOnFile(
       outputSize: scrubbed.blob.size,
       mime: actualMime,
       losslessPassThrough: scrubbed.lossless,
+      pngPrivacy: png?.check,
     };
   }
 
-  const decoded = await decodeImageSource(file);
+  const decoded = await decodeImageSource(png?.blob ?? file);
   const originalWidth = decoded.width;
   const originalHeight = decoded.height;
 
@@ -1895,6 +1918,8 @@ export async function runImageWorkflowOnFile(
   current.width = originalWidth;
   current.height = originalHeight;
   let skippedHeavySteps = false;
+  // A cached AI result from the uncleaned source can contain the original low bits.
+  const sourceKey = png && !png.lossless ? 'clean:' + options.fileKey : options.fileKey;
 
   try {
     const ctx = current.getContext('2d');
@@ -1935,7 +1960,7 @@ export async function runImageWorkflowOnFile(
       } else if (step.type === 'aiBgRemove') {
         const upstreamSig = serializeStepsForCompare(pixelSteps.slice(0, stepIdx));
         const cacheKey = options.fileKey
-          ? `ai::${options.fileKey}::${step.model}::${upstreamSig}`
+          ? `ai::${sourceKey}::${step.model}::${upstreamSig}`
           : '';
         let cutoutBlob = cacheKey && options.heavyCache ? options.heavyCache.get(cacheKey) : undefined;
 
@@ -2002,7 +2027,7 @@ export async function runImageWorkflowOnFile(
       } else if (step.type === 'autoWatermarkRemove') {
         const upstreamSig = serializeStepsForCompare(pixelSteps.slice(0, stepIdx));
         const cacheKey = options.fileKey
-          ? `wmrm::${options.fileKey}::${step.polarity}::${step.sensitivity.toFixed(2)}::${upstreamSig}`
+          ? `wmrm::${sourceKey}::${step.polarity}::${step.sensitivity.toFixed(2)}::${upstreamSig}`
           : '';
         let cleanedBlob = cacheKey && options.heavyCache ? options.heavyCache.get(cacheKey) : undefined;
 
@@ -2086,6 +2111,7 @@ export async function runImageWorkflowOnFile(
       outputSize: encoded.blob.size,
       mime: encoded.blob.type || outputMime,
       losslessPassThrough: false,
+      pngPrivacy: png?.check,
       skippedHeavySteps,
     };
   } finally {

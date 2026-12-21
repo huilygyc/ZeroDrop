@@ -1,3 +1,4 @@
+import { savePreference } from '../lib/preferences';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 
 export type Theme = 'light' | 'dark';
@@ -53,7 +54,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       // Ignore bridge errors on web/mobile
     }
     try {
-      localStorage.setItem(STORAGE_KEY, theme);
+      savePreference(STORAGE_KEY, theme);
     } catch {
       // Ignore storage quota errors
     }

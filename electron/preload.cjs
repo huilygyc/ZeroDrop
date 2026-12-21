@@ -6,7 +6,18 @@ const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
 const appVersion = versionArg ? versionArg.split('=')[1] : '1.5.0';
 
+// Restore before index.html chooses the first-frame theme.
+if (process.isMainFrame) {
+  const prefs = ipcRenderer.sendSync('zerodrop:preferences:read');
+  try {
+    for (const [key, value] of Object.entries(prefs)) localStorage.setItem(key, value);
+  } catch (err) {
+    console.warn('Cannot restore UI preferences', err);
+  }
+}
+
 contextBridge.exposeInMainWorld('zeroDropDesktop', {
+  savePreference: (key, value) => ipcRenderer.sendSync('zerodrop:preferences:write', key, value),
   isDesktop: true,
   platform: process.platform,
   appVersion,

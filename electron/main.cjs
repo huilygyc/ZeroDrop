@@ -866,6 +866,51 @@ function startLocalServer() {
 }
 
 function registerIpcHandlers() {
+  // A random loopback port gives Chromium a new storage origin on each launch.
+  const keys = new Set(['zerodrop-tool-order-v1', 'zerodrop-theme', 'zerodrop-locale',
+    'zerodrop_batch_workflows_v3', 'zerodrop-local-save-settings-v1']);
+  const prefsPath = path.join(app.getPath('userData'), 'ui-preferences.json');
+  function writePreferences(values) {
+    fs.writeFileSync(prefsPath + '.tmp', JSON.stringify(values), { mode: 0o600 });
+    fs.renameSync(prefsPath + '.tmp', prefsPath);
+  }
+  const prefs = Object.create(null);
+  try {
+    const saved = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+    for (const key of keys) if (typeof saved[key] === 'string') prefs[key] = saved[key];
+    if (Object.prototype.hasOwnProperty.call(saved, 'zerodrop_batch_draft_v1')) {
+      delete saved.zerodrop_batch_draft_v1;
+      writePreferences(saved);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn('Cannot read UI preferences', err);
+  }
+  if (!prefs['zerodrop-theme'] && desktopSettings.theme) prefs['zerodrop-theme'] = desktopSettings.theme;
+  const trusted = event => mainWindow && event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame;
+  ipcMain.on('zerodrop:preferences:read', event => {
+    event.returnValue = trusted(event) ? prefs : {};
+  });
+  ipcMain.on('zerodrop:preferences:write', (event, key, value) => {
+    if (!trusted(event) || !keys.has(key) || typeof value !== 'string') {
+      event.returnValue = false;
+      return;
+    }
+    if (prefs[key] === value) {
+      event.returnValue = true;
+      return;
+    }
+    try {
+      const next = { ...prefs, [key]: value };
+      writePreferences(next);
+      prefs[key] = value;
+      event.returnValue = true;
+    } catch (err) {
+      event.returnValue = false;
+      console.warn('Cannot save UI preferences', err);
+    }
+  });
+
   ipcMain.handle('zerodrop:settings:get', () => getSettingsSnapshot());
 
   ipcMain.handle('zerodrop:settings:set-quicksave', (_event, enabled) => {

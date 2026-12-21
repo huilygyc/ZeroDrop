@@ -128,8 +128,8 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}'],
-        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+        globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}', 'ort/ort-wasm-simd-threaded.wasm'],
+        maximumFileSizeToCacheInBytes: 16 * 1024 * 1024,
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/(unpkg\.com|cdn\.jsdelivr\.net)\/@ffmpeg\/core.*/i,

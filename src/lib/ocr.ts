@@ -208,10 +208,11 @@ async function fetchModelAsset(
 
   const bases = [...(localBase ? [localBase] : []), ...OCR_CDN_BASES];
 
-  // Check browser Cache API for remote downloads (skipped when local bundled /ocr/ is present)
+  // Localhost can serve /ocr/ online but a PWA still needs models when its server is offline.
+  const bundled = Boolean(window.zeroDropDesktop?.hasBundledOcr || Capacitor.isNativePlatform());
   const cacheSupported = typeof caches !== 'undefined';
   const cacheKey = `https://zerodrop.local/ppocr-v4/${OCR_MODEL_VERSION}/${filename}`;
-  if (!localBase && cacheSupported) {
+  if (!bundled && cacheSupported) {
     try {
       const cache = await caches.open(OCR_CACHE_NAME);
       const cached = await cache.match(cacheKey);
@@ -276,8 +277,8 @@ async function fetchModelAsset(
         throw new Error(`Invalid truncated ONNX model (${bytes.byteLength} bytes)`);
       }
 
-      // Persist remote CDN downloads in Cache Storage so future runs are instant & offline
-      if (!isSameOrigin && cacheSupported) {
+      // Include local web servers. Native apps already ship the models.
+      if (!bundled && cacheSupported) {
         try {
           const cache = await caches.open(OCR_CACHE_NAME);
           await cache.put(cacheKey, new Response(bytes as BlobPart));

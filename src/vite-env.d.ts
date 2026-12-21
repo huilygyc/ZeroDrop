@@ -97,6 +97,7 @@ export interface ZeroDropDesktopBridge {
     autoBatchSubfolder?: boolean;
   }) => Promise<DesktopSettingsState>;
   pickSaveDir?: () => Promise<{ canceled: boolean; settings: DesktopSettingsState }>;
+  savePreference?: (key: string, value: string) => boolean;
   setTheme?: (theme: 'light' | 'dark') => void;
   showItemInFolder: (filePath: string) => Promise<void>;
   openFolder?: (dirPath?: string) => Promise<void>;

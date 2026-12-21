@@ -13,7 +13,6 @@ import {
   Loader2,
   Plus,
   ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -24,7 +23,9 @@ import {
   type AiMetadataReport,
   type MetadataChunkCategory,
 } from '../../lib/aiMetadata';
-import { scrubImageMetadata, type ScrubResult } from '../../lib/metadataScrubber';
+import { ModePicker, PrivacyReport } from './PrivacyPanel';
+import { cleanImage, type PrivacyMode } from '../../lib/pixelPrivacy';
+import type { ScrubResult } from '../../lib/metadataScrubber';
 import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
@@ -84,6 +85,16 @@ export default function AiMetadataCleanerTool({
   const [items, setItems] = useState<AiImageItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [batchScrubbing, setBatchScrubbing] = useState(false);
+  const zh = locale === 'zh';
+  const [mode, setMode] = useState<PrivacyMode>('standard');
+  const [flatten, setFlatten] = useState(false);
+  const busy = batchScrubbing || items.some(i => i.scrubbing);
+  const changeMode = (next: PrivacyMode, white: boolean) => {
+    if (busy || (mode === next && white === flatten)) return;
+    setMode(next);
+    setFlatten(white);
+    setItems(prev => prev.map(i => ({ ...i, scrubbed: undefined, postReport: undefined, error: undefined })));
+  };
   const [zipping, setZipping] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -153,13 +164,13 @@ export default function AiMetadataCleanerTool({
 
   const scrubItem = async (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
-    if (!target) return;
+    if (!target?.report || target.scrubbing) return;
     setItems((prev) =>
       prev.map((i) => (i.id === id ? { ...i, scrubbing: true, error: undefined } : i))
     );
 
     try {
-      const scrubbed = await scrubImageMetadata(target.file);
+      const scrubbed = await cleanImage(target.file, target.report, mode, flatten);
       const postReport = await inspectAiImageMetadata(scrubbed.blob, target.file.name);
       setItems((prev) =>
         prev.map((i) =>
@@ -167,7 +178,12 @@ export default function AiMetadataCleanerTool({
         )
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const reason = err instanceof Error ? err.message : '';
+      const msg = reason === 'ANIMATED_IMAGE'
+        ? (zh ? '为避免丢失帧，动画不支持像素处理。' : 'Pixel editing is disabled for animations to protect all frames.')
+        : reason === 'PIXEL_LIMIT'
+          ? (zh ? '像素处理上限为 1677 万像素，请缩小图片或使用无损优先。' : 'Pixel editing supports up to 16.7 MP. Resize or choose Lossless first.')
+          : (zh ? '图片处理或复检失败，请检查文件或切换模式。' : 'Processing or verification failed. Check the file or try another mode.');
       setItems((prev) =>
         prev.map((i) => (i.id === id ? { ...i, scrubbing: false, error: msg } : i))
       );
@@ -283,8 +299,8 @@ export default function AiMetadataCleanerTool({
           title={t.common.dropOrClick}
           subtitle={
             locale === 'zh'
-              ? '深度识别 ComfyUI 工作流、SD 提示词、C2PA 内容凭证与 AIGC 隐式标识 · PNG / JPEG / WebP 100% 二进制无损清除，画质零损失'
-              : 'Inspect ComfyUI workflows, SD prompts, C2PA credentials & AIGC tags · 100% lossless binary stripping for PNG, JPEG & WebP'
+              ? '深度识别 ComfyUI 工作流、SD 提示词、C2PA 内容凭证与 AIGC 隐式标识 · 检测常见 NovelAI 隐写并对比清理结果'
+              : 'Inspect ComfyUI workflows, SD prompts, C2PA credentials & AIGC tags · Scan for common NovelAI markers and compare results'
           }
         />
 
@@ -305,11 +321,11 @@ export default function AiMetadataCleanerTool({
                   : 'Strips PNG caBX, JPEG APP11 JUMBF, WebP C2PA & XMP DigitalSourceType declarations.',
             },
             {
-              title: locale === 'zh' ? '三格式 100% 无损' : '100% Bit-Exact Lossless',
+              title: locale === 'zh' ? '三种清理模式' : 'Three cleaning modes',
               desc:
                 locale === 'zh'
-                  ? 'PNG / JPEG / WebP 直接操作二进制块，像素零重编码、保留 ICC 色彩配置，画质与原图一模一样。'
-                  : 'Binary chunk stripping for PNG, JPEG & WebP preserves pixels & ICC profiles with zero quality loss.',
+                  ? '从保留像素到清除已知隐写，导出前对比两次检测结果。'
+                  : 'Choose how to handle pixel data and compare scans before downloading.',
             },
           ].map((card) => (
             <div
@@ -333,6 +349,12 @@ export default function AiMetadataCleanerTool({
       <div className="space-y-4 lg:col-span-8">
         {selected && (
           <div className="zd-panel space-y-4 p-4 sm:p-5">
+            {items.some(i => i.scrubbed) && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {zh ? '切换清理设置会重置本批次结果，请先下载需要保留的图片。' : 'Changing settings resets all results. Download any images you want to keep first.'}
+              </p>
+            )}
+            <ModePicker zh={zh} mode={mode} flatten={flatten} disabled={busy || zipping} change={changeMode} />
             {/* Top File Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
@@ -355,7 +377,7 @@ export default function AiMetadataCleanerTool({
                   <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
                     {formatBytes(selected.file.size)}
                     {selected.scrubbed
-                      ? ` → ${formatBytes(selected.scrubbed.blob.size)} (-${formatBytes(selected.scrubbed.removedBytes)})`
+                      ? ` → ${formatBytes(selected.scrubbed.blob.size)}`
                       : selected.report && selected.report.totalMetadataBytes > 0
                         ? locale === 'zh'
                           ? ` · 含 ${formatBytes(selected.report.totalMetadataBytes)} 元数据`
@@ -373,7 +395,7 @@ export default function AiMetadataCleanerTool({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>{locale === 'zh' ? '下载无损纯净图' : 'Download Clean Image'}</span>
+                    <span>{locale === 'zh' ? '下载清理后图片' : 'Download Clean Image'}</span>
                   </button>
                   <MobileSaveToVaultButton
                     sourceToolId="ai-metadata-cleaner"
@@ -384,7 +406,7 @@ export default function AiMetadataCleanerTool({
               ) : (
                 <button
                   type="button"
-                  disabled={selected.scrubbing || selected.scanning}
+                  disabled={busy || selected.scanning || !selected.report}
                   onClick={() => void scrubItem(selected.id)}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
                 >
@@ -394,7 +416,7 @@ export default function AiMetadataCleanerTool({
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
                   <span>
-                    {locale === 'zh' ? '一键无损清除 AI 元数据' : 'Strip AI Metadata Losslessly'}
+                    {locale === 'zh' ? '清理 AI 元数据' : 'Clean AI Metadata'}
                   </span>
                 </button>
               )}
@@ -406,33 +428,12 @@ export default function AiMetadataCleanerTool({
               </div>
             )}
 
-            {/* Post-Scrub Re-Verification Banner */}
-            {selected.scrubbed && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.08] p-3.5 text-xs text-emerald-800 dark:text-emerald-200">
-                <div className="flex items-center gap-2 font-semibold">
-                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span>
-                    {selected.postReport?.isClean
-                      ? locale === 'zh'
-                        ? '二次二进制校验通过：0 条提示词 / 0 条工作流 / 0 条 C2PA / 0 条 EXIF 残留'
-                        : 'Binary re-verified clean: 0 prompts / 0 workflows / 0 C2PA / 0 EXIF remaining'
-                      : locale === 'zh'
-                        ? '已完成 AI 元数据清理'
-                        : 'AI metadata scrubbed'}
-                  </span>
-                </div>
-                <span className="rounded-md bg-emerald-600/15 px-2 py-0.5 font-mono text-[11px] font-semibold">
-                  {selected.scrubbed.lossless
-                    ? locale === 'zh'
-                      ? '100% 无损二进制剥离 · 像素零重编码'
-                      : '100% Lossless Binary Strip'
-                    : locale === 'zh'
-                      ? '纯净重编码（已保留方向）'
-                      : 'Clean Re-export'}
-                </span>
-              </div>
+            {selected.report && <PrivacyReport before={selected.report} after={selected.postReport}
+              lossless={selected.scrubbed?.lossless} zh={zh} />}
+            {!selected.scanning && !selected.report && (
+              <p role="alert">{zh ? '无法检测此文件，请重新选择。' : 'Could not scan this file. Please select it again.'}</p>
             )}
-
+            <h3 className="text-sm font-semibold">{zh ? '原图详细信息' : 'Original image details'}</h3>
             {/* Scan Results */}
             {selected.scanning ? (
               <div className="flex items-center gap-2 py-8 text-xs text-slate-500">
@@ -453,7 +454,7 @@ export default function AiMetadataCleanerTool({
                         <FileWarning className="h-4 w-4 shrink-0 text-violet-600 dark:text-violet-400" />
                         <span>
                           {locale === 'zh'
-                            ? '检测到隐藏 AI 生成元数据，发图前建议无损清除'
+                            ? '原图检出 AI 元数据或隐写标记'
                             : 'Embedded AI Generation Metadata Detected'}
                         </span>
                       </div>
@@ -486,13 +487,15 @@ export default function AiMetadataCleanerTool({
                       </p>
                     )}
                   </div>
+                ) : !selected.report.pixels ? (
+                  <p className="text-xs">{zh ? '仅显示已完成的文件信息检测。' : 'Only completed file checks are shown.'}</p>
                 ) : selected.report.isClean ? (
                   <div className="flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
                     <span>
                       {locale === 'zh'
-                        ? '该图片非常干净：未检测到 AI 提示词、工作流、C2PA 或 EXIF 隐藏元数据。'
-                        : 'Already clean: no AI prompts, workflows, C2PA credentials, or EXIF metadata found.'}
+                        ? '原图未检测到 AI 提示词、工作流、C2PA 或 EXIF 隐藏元数据。'
+                        : 'Original image: no AI prompts, workflows, C2PA credentials, or EXIF metadata found.'}
                     </span>
                   </div>
                 ) : (
@@ -500,8 +503,8 @@ export default function AiMetadataCleanerTool({
                     <ShieldAlert className="h-4 w-4 shrink-0" />
                     <span>
                       {locale === 'zh'
-                        ? `未发现明确 AI 提示词，但检测到 ${selected.report.rawChunks.length} 个常规元数据块（EXIF / XMP / 时间戳等），同样可一键无损清除。`
-                        : `No AI prompt found, but ${selected.report.rawChunks.length} metadata block(s) (EXIF/XMP/timestamps) are present and can be stripped losslessly.`}
+                        ? `未发现明确 AI 提示词，但检测到 ${selected.report.rawChunks.length} 个常规元数据块（EXIF / XMP / 时间戳等），可选择清理。`
+                        : `No AI prompt found, but ${selected.report.rawChunks.length} metadata block(s) (EXIF/XMP/timestamps) are present in the original.`}
                     </span>
                   </div>
                 )}
@@ -546,9 +549,9 @@ export default function AiMetadataCleanerTool({
                       <span>{locale === 'zh' ? '处理模式 & 隐藏块' : 'Mode & Chunks'}</span>
                     </div>
                     <p className="mt-1 font-mono text-xs font-bold text-slate-900 dark:text-white">
-                      {selected.report.isLosslessSupported
+                      {mode === 'standard' && selected.report.isLosslessSupported
                         ? locale === 'zh'
-                          ? `100% 无损 · ${selected.report.rawChunks.length} 块`
+                          ? `无损优先 · ${selected.report.rawChunks.length} 块`
                           : `Lossless · ${selected.report.rawChunks.length} blocks`
                         : locale === 'zh'
                           ? `纯净导出 · ${selected.report.rawChunks.length} 块`
@@ -708,8 +711,8 @@ export default function AiMetadataCleanerTool({
                   <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
                   <span>
                     {locale === 'zh'
-                      ? '说明：本工具对 PNG / JPEG / WebP 直接执行二进制块无损剥离（自动保留 ICC 色彩配置，像素零重编码），可彻底清零 Prompt、ComfyUI 工作流、C2PA 凭证、AIGC 隐式元数据与 EXIF/XMP；像素频域隐写水印（如 SynthID）嵌入在像素值内部，不属于文件元数据。'
-                      : 'Note: PNG, JPEG & WebP are stripped bit-for-bit losslessly while preserving ICC color profiles (zero pixel re-encoding), completely wiping prompts, ComfyUI workflows, C2PA, AIGC tags & EXIF/XMP. Pixel-level frequency watermarks (e.g. SynthID) live inside pixels rather than file metadata.'}
+                      ? '以上内容来自原图。所有处理均在本机完成，切换模式会清空当前批次的导出结果，原图保持不变。'
+                      : 'Details are from the original. All processing is local. Changing modes resets batch results and keeps originals.'}
                   </span>
                 </div>
               </div>
@@ -783,9 +786,13 @@ export default function AiMetadataCleanerTool({
                     {item.file.name}
                   </p>
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                    {item.scrubbed ? (
+                    {item.error || (!item.scanning && !item.report) ? (
+                      <span className="text-rose-600 dark:text-rose-400">{zh ? '处理失败' : 'Failed'}</span>
+                    ) : item.postReport?.pixels?.signatures.length ? (
+                      <span className="text-amber-600 dark:text-amber-400">{zh ? '仍有隐写标记' : 'Stealth remains'}</span>
+                    ) : item.scrubbed ? (
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                        ✓ {locale === 'zh' ? (item.scrubbed.lossless ? '无损清零' : '已清零') : 'Clean'}
+                        ✓ {zh ? '已处理' : 'Processed'}
                       </span>
                     ) : item.scanning ? (
                       <span className="text-slate-400">{locale === 'zh' ? '扫描中...' : 'Scanning...'}</span>
@@ -796,7 +803,7 @@ export default function AiMetadataCleanerTool({
                       </span>
                     ) : item.report?.isClean ? (
                       <span className="text-emerald-600 dark:text-emerald-400">
-                        {locale === 'zh' ? '已纯净' : 'Clean'}
+                        {locale === 'zh' ? '未检出' : 'No matches'}
                       </span>
                     ) : (
                       <span className="text-slate-500">
@@ -823,7 +830,7 @@ export default function AiMetadataCleanerTool({
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
             <button
               type="button"
-              disabled={batchScrubbing}
+              disabled={busy || items.some(i => i.scanning)}
               onClick={() => void scrubAll()}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
             >
@@ -834,8 +841,8 @@ export default function AiMetadataCleanerTool({
               )}
               <span>
                 {locale === 'zh'
-                  ? `一键全部无损清除 (${items.length})`
-                  : `Strip All Losslessly (${items.length})`}
+                  ? `批量清理 (${items.length})`
+                  : `Clean All (${items.length})`}
               </span>
             </button>
 
@@ -843,7 +850,7 @@ export default function AiMetadataCleanerTool({
               <>
                 <button
                   type="button"
-                  disabled={zipping}
+                  disabled={busy || zipping}
                   onClick={() => void downloadAllZip()}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
@@ -852,7 +859,7 @@ export default function AiMetadataCleanerTool({
                     {scrubbedCount > 1
                       ? `${t.common.downloadAllZip} (${scrubbedCount})`
                       : locale === 'zh'
-                        ? '下载纯净原图'
+                        ? '下载清理后图片'
                         : t.common.download}
                   </span>
                 </button>

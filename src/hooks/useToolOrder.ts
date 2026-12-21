@@ -1,3 +1,4 @@
+import { savePreference } from '../lib/preferences';
 import { useCallback, useMemo, useState } from 'react';
 import type { ToolDefinition } from '../types/tool';
 
@@ -51,7 +52,7 @@ function readPrefs(): PersistedToolPrefs {
 
 function writePrefs(prefs: PersistedToolPrefs): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    savePreference(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage quota errors
   }

@@ -1,3 +1,4 @@
+import { savePreference } from '../lib/preferences';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { translations, type Locale } from './locales';
 
@@ -35,7 +36,7 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
     try {
-      localStorage.setItem(STORAGE_KEY, locale);
+      savePreference(STORAGE_KEY, locale);
     } catch {
       // ignore
     }
