@@ -98,9 +98,212 @@ function hasIccProfileHeader(bytes: Uint8Array, start: number): boolean {
 }
 
 /**
- * Reads the JPEG EXIF Orientation tag (0x0112) from raw JPEG bytes without external libraries.
- * Returns 1 (upright / no EXIF) or 2..8 when rotated/mirrored by a smartphone camera.
+ * Chrome 66–75 Android WebViews lack Blob.prototype.arrayBuffer().
+ * Falls back cleanly to Response / FileReader.
  */
+export async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  try {
+    return new Uint8Array(await new Response(blob).arrayBuffer());
+  } catch {
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+      reader.onerror = () => reject(reader.error || new Error('READ_FAILED'));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+}
+
+export async function decodeImageForCanvas(
+  blob: Blob
+): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        close: () => bitmap.close(),
+      };
+    } catch {
+      // Fall back to HTMLImageElement on older WebViews or partial codec failures
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('DECODE_FAILED'));
+      el.src = url;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => {
+        img.src = '';
+        URL.revokeObjectURL(url);
+      },
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+function isAnimatedAvif(bytes: Uint8Array): boolean {
+  if (bytes.length < 16 || readAscii(bytes, 4, 4) !== 'ftyp') return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = view.getUint32(0, false);
+  if (end < 16 || end > bytes.length || end % 4 !== 0) {
+    const major = readAscii(bytes, 8, 4).toLowerCase();
+    return major === 'avis' || major === 'msf1';
+  }
+  for (let i = 8; i < end; i += 4) {
+    if (i === 12) continue; // minor_version
+    const brand = readAscii(bytes, i, 4).toLowerCase();
+    if (brand === 'avis' || brand === 'msf1') return true;
+  }
+  return false;
+}
+
+function isAnimatedGif(bytes: Uint8Array): boolean {
+  if (bytes.length < 13) return false;
+  const sig = readAscii(bytes, 0, 6);
+  if (sig !== 'GIF87a' && sig !== 'GIF89a') return false;
+  let pos = 13;
+  if ((bytes[10] & 0x80) !== 0) {
+    pos += 6 << (bytes[10] & 7);
+  }
+  let frames = 0;
+  while (pos < bytes.length) {
+    const tag = bytes[pos++];
+    if (tag === 0x3b) return false; // Trailer
+    if (tag === 0x00) continue; // Inter-block padding zero byte
+    if (tag === 0x2c) {
+      if (++frames > 1) return true;
+      if (pos + 9 > bytes.length) break;
+      const flags = bytes[pos + 8];
+      pos += 9;
+      if ((flags & 0x80) !== 0) pos += 6 << (flags & 7);
+      if (pos >= bytes.length) break;
+      pos += 1; // LZW minimum code size
+    } else if (tag === 0x21) {
+      if (pos >= bytes.length) break;
+      pos += 1; // Extension label
+    } else {
+      break;
+    }
+    while (pos < bytes.length) {
+      const subLen = bytes[pos++];
+      if (subLen === 0) break;
+      pos += subLen;
+    }
+  }
+  return frames > 1;
+}
+
+/**
+ * Reads the EXIF Orientation tag (0x0112) from a TIFF payload (raw or Exif\0\0-prefixed).
+ * Returns 1 (upright / no EXIF) or 2..8 when rotated/mirrored.
+ */
+function tiffOrientation(data: Uint8Array): number {
+  if (matchBytesAt(data, 0, EXIF_HEADER)) data = data.subarray(6);
+  if (data.length < 8) return 1;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const le = view.getUint16(0) === 0x4949;
+  if ((!le && view.getUint16(0) !== 0x4d4d) || view.getUint16(2, le) !== 42) return 1;
+  const start = view.getUint32(4, le);
+  if (start + 2 > data.length) return 1;
+  const end = Math.min(data.length, start + 2 + view.getUint16(start, le) * 12);
+  for (let p = start + 2; p + 12 <= end; p += 12) {
+    if (view.getUint16(p, le) === 0x0112) {
+      const n = view.getUint16(p + 8, le);
+      return n >= 1 && n <= 8 ? n : 1;
+    }
+  }
+  return 1;
+}
+
+export function containerInfo(bytes: Uint8Array, format: DetectedImageFormat) {
+  let orientation = format === 'jpeg' ? readJpegExifOrientation(bytes) : 1;
+  let animated = false;
+  let icc = false;
+  let physical = false;
+
+  if (format === 'png') {
+    if (bytes.length >= 8 && matchBytesAt(bytes, 0, PNG_SIG)) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let pos = 8;
+      while (pos + 12 <= bytes.length) {
+        const len = view.getUint32(pos, false);
+        const chunkEnd = pos + 12 + len;
+        if (chunkEnd > bytes.length) break;
+        const tag = readAscii(bytes, pos + 4, 4);
+        if (tag === 'IEND') break;
+        if (tag === 'eXIf') orientation = tiffOrientation(bytes.subarray(pos + 8, pos + 8 + len));
+        if (tag === 'acTL') animated = true;
+        if (tag === 'iCCP') icc = true;
+        if (tag === 'pHYs') physical = true;
+        pos = chunkEnd;
+      }
+    }
+  } else if (format === 'webp') {
+    if (
+      bytes.length >= 12 &&
+      readAscii(bytes, 0, 4) === 'RIFF' &&
+      readAscii(bytes, 8, 4) === 'WEBP'
+    ) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const riffEnd = Math.min(bytes.length, 8 + view.getUint32(4, true));
+      let pos = 12;
+      while (pos + 8 <= riffEnd) {
+        const tag = readAscii(bytes, pos, 4);
+        const len = view.getUint32(pos + 4, true);
+        const paddedEnd = pos + 8 + len + (len & 1);
+        if (paddedEnd > bytes.length) break;
+        if (tag === 'EXIF') orientation = tiffOrientation(bytes.subarray(pos + 8, pos + 8 + len));
+        if (tag === 'ANIM' || (tag === 'VP8X' && len >= 10 && (bytes[pos + 8] & 0x02) !== 0)) {
+          animated = true;
+        }
+        if (tag === 'ICCP') icc = true;
+        pos = paddedEnd;
+      }
+    }
+  } else if (format === 'jpeg') {
+    if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let p = 2;
+      while (p + 2 <= bytes.length) {
+        if (bytes[p] !== 0xff) break;
+        while (p < bytes.length && bytes[p] === 0xff) p++;
+        if (p >= bytes.length) break;
+        const marker = bytes[p++];
+        if (marker === 0xda || marker === 0xd9) break;
+        if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
+        if (p + 2 > bytes.length) break;
+        const segLen = view.getUint16(p, false);
+        if (segLen < 2 || p + segLen > bytes.length) break;
+        if (marker === 0xe2 && segLen >= 14 && hasIccProfileHeader(bytes, p + 2)) {
+          icc = true;
+        }
+        p += segLen;
+      }
+    }
+  } else if (format === 'avif') {
+    animated = isAnimatedAvif(bytes);
+  } else {
+    animated = isAnimatedGif(bytes) || isAnimatedAvif(bytes);
+  }
+
+  return { orientation, animated, icc, physical };
+}
+
 export function readJpegExifOrientation(bytes: Uint8Array): number {
   if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -120,27 +323,7 @@ export function readJpegExifOrientation(bytes: Uint8Array): number {
     if (marker === 0xe1 && segLen >= 16) {
       const p = offset + 2;
       if (matchBytesAt(bytes, p, EXIF_HEADER)) {
-        const tiffStart = p + 6;
-        if (tiffStart + 8 <= offset + segLen) {
-          const little = bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
-          const big = bytes[tiffStart] === 0x4d && bytes[tiffStart + 1] === 0x4d;
-          if (little || big) {
-            const ifdOffset = view.getUint32(tiffStart + 4, little);
-            const ifdStart = tiffStart + ifdOffset;
-            if (ifdStart + 2 <= offset + segLen) {
-              const entries = view.getUint16(ifdStart, little);
-              for (let i = 0; i < entries; i++) {
-                const entryPos = ifdStart + 2 + i * 12;
-                if (entryPos + 12 > offset + segLen) break;
-                const tag = view.getUint16(entryPos, little);
-                if (tag === 0x0112) {
-                  const val = view.getUint16(entryPos + 8, little);
-                  return val >= 1 && val <= 8 ? val : 1;
-                }
-              }
-            }
-          }
-        }
+        return tiffOrientation(bytes.subarray(p + 6, offset + segLen));
       }
     }
     offset += segLen;
@@ -472,34 +655,48 @@ export function stripWebpMetadataLossless(bytes: Uint8Array): ScrubResult | null
 }
 
 export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await readBlobBytes(file);
   const format = detectImageFormat(bytes, file.type, file.name);
+  const info = containerInfo(bytes, format);
 
-  if (format === 'jpeg') {
-    // Only do raw binary strip when EXIF Orientation === 1 (upright);
-    // portrait/rotated smartphone JPEGs (orientation 2..8) must bake rotation into pixels before dropping EXIF!
-    const orientation = readJpegExifOrientation(bytes);
-    if (orientation === 1) {
-      const jpegRes = stripJpegMetadataLossless(bytes);
-      if (jpegRes) return jpegRes;
-    }
+  if (format === 'jpeg' && info.orientation === 1) {
+    const jpegRes = stripJpegMetadataLossless(bytes);
+    if (jpegRes) return jpegRes;
   }
 
-  if (format === 'png') {
+  if (format === 'png' && info.orientation === 1) {
     const pngRes = stripPngMetadataLossless(bytes);
     if (pngRes) return pngRes;
   }
 
-  if (format === 'webp') {
+  if (format === 'webp' && info.orientation === 1) {
     const webpRes = stripWebpMetadataLossless(bytes);
     if (webpRes) return webpRes;
   }
 
-  // Fallback (Rotated JPEG / AVIF / BMP): clean Canvas re-encode bakes orientation & strips all container metadata
-  const bitmap = await createImageBitmap(file);
+  // Never silently flatten animated images (rotated APNG/WebP, animated AVIF, animated GIF)
+  if (info.animated) {
+    throw new Error('ANIMATED_IMAGE');
+  }
+
+  // Fallback (Rotated JPEG / PNG / WebP, or static AVIF / BMP):
+  // Strip EXIF losslessly BEFORE decoding so orientation is baked manually exactly once
+  // across every WebView / Chromium version (including Chrome 66–80 and WebP EXIF).
+  const strippedForDecode =
+    info.orientation === 1
+      ? null
+      : format === 'jpeg'
+        ? stripJpegMetadataLossless(bytes)
+        : format === 'png'
+          ? stripPngMetadataLossless(bytes)
+          : format === 'webp'
+            ? stripWebpMetadataLossless(bytes)
+            : null;
+  const orientation = strippedForDecode ? info.orientation : 1;
+  const decoded = await decodeImageForCanvas(strippedForDecode?.blob ?? file);
   const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
+  canvas.width = orientation >= 5 ? decoded.height : decoded.width;
+  canvas.height = orientation >= 5 ? decoded.width : decoded.height;
   try {
     const ctx = canvas.getContext('2d');
     if (!ctx) {
@@ -509,7 +706,18 @@ export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
-    ctx.drawImage(bitmap, 0, 0);
+    const w = canvas.width;
+    const h = canvas.height;
+    switch (orientation) {
+      case 2: ctx.setTransform(-1, 0, 0, 1, w, 0); break;
+      case 3: ctx.setTransform(-1, 0, 0, -1, w, h); break;
+      case 4: ctx.setTransform(1, 0, 0, -1, 0, h); break;
+      case 5: ctx.setTransform(0, 1, 1, 0, 0, 0); break;
+      case 6: ctx.setTransform(0, 1, -1, 0, w, 0); break;
+      case 7: ctx.setTransform(0, -1, -1, 0, w, h); break;
+      case 8: ctx.setTransform(0, -1, 1, 0, 0, h); break;
+    }
+    ctx.drawImage(decoded.source, 0, 0);
 
     const outMime =
       format === 'jpeg'
@@ -525,18 +733,25 @@ export async function scrubImageMetadata(file: File): Promise<ScrubResult> {
       );
     });
 
+    const actualFormat: DetectedImageFormat =
+      blob.type === 'image/jpeg'
+        ? 'jpeg'
+        : blob.type === 'image/webp'
+          ? 'webp'
+          : 'png';
+
     return {
       blob,
-      format: outMime === 'image/jpeg' ? 'jpeg' : outMime === 'image/webp' ? 'webp' : 'png',
+      format: actualFormat,
       lossless: false,
       removedBytes: Math.max(0, file.size - blob.size),
       removedSegments:
-        format === 'jpeg'
-          ? ['EXIF/XMP/GPS (Orientation Baked)']
-          : ['Container Metadata (Clean PNG Re-export)'],
+        info.orientation !== 1
+          ? [`EXIF/XMP/Metadata (${actualFormat.toUpperCase()} Orientation Baked)`]
+          : [`Container Metadata (Clean ${actualFormat.toUpperCase()} Re-export)`],
     };
   } finally {
-    bitmap.close();
+    decoded.close();
     canvas.width = 0;
     canvas.height = 0;
   }

@@ -3,16 +3,40 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const hasBundledFFmpeg = process.argv.includes('--zerodrop-ffmpeg=1');
 const hasNativeFFmpeg = process.argv.includes('--zerodrop-native-ffmpeg=1');
 const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
+const hasBundledTesseract = process.argv.includes('--zerodrop-tesseract=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
 const appVersion = versionArg ? versionArg.split('=')[1] : '1.5.0';
 
+// Restore before index.html chooses the first-frame theme.
+// Wrap each key individually so one bad or oversized entry never blocks restoring theme/locale/order.
+if (process.isMainFrame) {
+  let prefs = null;
+  try {
+    prefs = ipcRenderer.sendSync('zerodrop:preferences:read');
+  } catch (err) {
+    console.warn('Cannot read UI preferences', err);
+  }
+  if (prefs && typeof prefs === 'object') {
+    for (const [key, value] of Object.entries(prefs)) {
+      if (typeof value !== 'string') continue;
+      try {
+        localStorage.setItem(key, value);
+      } catch (err) {
+        console.warn(`Cannot restore UI preference "${key}"`, err);
+      }
+    }
+  }
+}
+
 contextBridge.exposeInMainWorld('zeroDropDesktop', {
+  savePreference: (key, value) => ipcRenderer.sendSync('zerodrop:preferences:write', key, value),
   isDesktop: true,
   platform: process.platform,
   appVersion,
   hasBundledFFmpeg,
   hasNativeFFmpeg,
   hasBundledOcr,
+  hasBundledTesseract,
   getPathForFile: (file) => {
     try {
       return typeof webUtils?.getPathForFile === 'function' ? webUtils.getPathForFile(file) || '' : '';

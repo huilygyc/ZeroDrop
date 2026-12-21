@@ -1,5 +1,6 @@
 import imageCompression from 'browser-image-compression';
 import UPNG from 'upng-js';
+import { isCompletePng } from './pngIntegrity';
 
 export type OutputImageFormat = 'keep' | 'image/webp' | 'image/jpeg' | 'image/png';
 
@@ -127,7 +128,7 @@ function drawToCanvas(
   return canvas;
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality01: number): Promise<Blob> {
+function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality01?: number): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
@@ -179,7 +180,13 @@ export async function compressImageFile(
         // Yield before heavy synchronous UPNG quantization so UI / Android WebView stays responsive
         await new Promise((r) => setTimeout(r, 0));
         const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
-        producedBlob = new Blob([encoded], { type: 'image/png' });
+        const rawBlob = await canvasToBlob(canvas, 'image/png');
+        if (isCompletePng(encoded, targetW, targetH)) {
+          const quantBlob = new Blob([encoded], { type: 'image/png' });
+          producedBlob = quantBlob.size < rawBlob.size ? quantBlob : rawBlob;
+        } else {
+          producedBlob = rawBlob;
+        }
       } finally {
         canvas.width = 0;
         canvas.height = 0;

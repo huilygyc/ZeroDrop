@@ -6,7 +6,9 @@ const OCR_CDN_BASES = [
   `https://cdn.jsdelivr.net/npm/@gutenye/ocr-models@${OCR_MODEL_VERSION}/assets`,
   `https://unpkg.com/@gutenye/ocr-models@${OCR_MODEL_VERSION}/assets`,
 ];
-const OCR_CACHE_NAME = `zerodrop-ppocr-v4-${OCR_MODEL_VERSION}`;
+const OCR_CACHE_PREFIX = 'zerodrop-ppocr-v4-';
+const OCR_CACHE_NAME = `${OCR_CACHE_PREFIX}${OCR_MODEL_VERSION}`;
+let prunedOldOcrCaches = false;
 
 const DET_FILE = 'ch_PP-OCRv4_det_infer.onnx';
 const REC_FILE = 'ch_PP-OCRv4_rec_infer.onnx';
@@ -112,6 +114,16 @@ function hasLocalBundledAssets(): boolean {
   );
 }
 
+function hasLocalBundledTesseract(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.zeroDropDesktop?.isDesktop) {
+    return Boolean(window.zeroDropDesktop.hasBundledTesseract);
+  }
+  const isLocalHost =
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  return Boolean(Capacitor.isNativePlatform() || isLocalHost);
+}
+
 /**
  * Builds Tesseract.js worker options that use classic non-module workers and bundled local
  * non-SIMD LSTM cores on Android 7-9 / offline environments.
@@ -126,7 +138,7 @@ export function getTesseractWorkerOptions(forceNonSimd = false): {
     ? 'tesseract-core-lstm.wasm.js'
     : 'tesseract-core-simd-lstm.wasm.js';
 
-  if (hasLocalBundledAssets() && typeof window !== 'undefined') {
+  if (hasLocalBundledTesseract() && typeof window !== 'undefined') {
     const base = `${window.location.origin}/tesseract`;
     return {
       workerPath: `${base}/worker.min.js`,
@@ -197,6 +209,51 @@ async function fetchWithTimeout(
   }
 }
 
+function isValidModelAssetBytes(filename: string, bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  if (filename.endsWith('.onnx')) {
+    if (bytes.byteLength < 100_000) return false;
+    const head = new TextDecoder('utf-8').decode(bytes.subarray(0, 64)).trimStart().toLowerCase();
+    if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head')) {
+      return false;
+    }
+    return true;
+  }
+  if (filename.endsWith('.txt')) {
+    if (bytes.byteLength < 1_000) return false;
+    const sample = new TextDecoder('utf-8').decode(bytes.subarray(0, 512)).trimStart();
+    const lower = sample.toLowerCase();
+    if (
+      sample.startsWith('<') ||
+      lower.startsWith('<!doctype') ||
+      lower.includes('<html') ||
+      lower.includes('<head') ||
+      lower.includes('<body') ||
+      lower.includes('<script')
+    ) {
+      return false;
+    }
+    const lines = sample.split(/\r\n|\r|\n/).filter(Boolean);
+    return lines.length >= 10;
+  }
+  return true;
+}
+
+async function pruneStaleOcrCaches(): Promise<void> {
+  if (prunedOldOcrCaches || typeof caches === 'undefined') return;
+  prunedOldOcrCaches = true;
+  try {
+    const names = await caches.keys();
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith(OCR_CACHE_PREFIX) && name !== OCR_CACHE_NAME)
+        .map((name) => caches.delete(name))
+    );
+  } catch {
+    // ignore cache cleanup failures
+  }
+}
+
 async function fetchModelAsset(
   filename: string,
   onFraction?: (fraction: number) => void
@@ -208,17 +265,23 @@ async function fetchModelAsset(
 
   const bases = [...(localBase ? [localBase] : []), ...OCR_CDN_BASES];
 
-  // Check browser Cache API for remote downloads (skipped when local bundled /ocr/ is present)
+  // Localhost can serve /ocr/ online but a PWA still needs models when its server is offline.
+  const bundled = Boolean(window.zeroDropDesktop?.hasBundledOcr || Capacitor.isNativePlatform());
   const cacheSupported = typeof caches !== 'undefined';
   const cacheKey = `https://zerodrop.local/ppocr-v4/${OCR_MODEL_VERSION}/${filename}`;
-  if (!localBase && cacheSupported) {
+  if (!bundled && cacheSupported) {
+    void pruneStaleOcrCaches();
     try {
       const cache = await caches.open(OCR_CACHE_NAME);
       const cached = await cache.match(cacheKey);
       if (cached) {
         const buf = new Uint8Array(await cached.arrayBuffer());
-        onFraction?.(1);
-        return buf;
+        if (isValidModelAssetBytes(filename, buf)) {
+          onFraction?.(1);
+          return buf;
+        }
+        // Evict corrupted or SPA-HTML-poisoned cache entry and refetch cleanly.
+        await cache.delete(cacheKey).catch(() => undefined);
       }
     } catch {
       // Cache API unavailable
@@ -239,10 +302,10 @@ async function fetchModelAsset(
       );
       if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
 
-      // Guard against SPA HTML fallback returning text/html 200 for missing /ocr/ binary assets
+      // Guard against SPA HTML fallback returning text/html 200 for any missing /ocr/ asset (.onnx or .txt)
       const ct = (resp.headers.get('content-type') || '').toLowerCase();
-      if (filename.endsWith('.onnx') && ct.includes('text/html')) {
-        throw new Error(`Unexpected HTML response for binary model ${url}`);
+      if (ct.includes('text/html')) {
+        throw new Error(`Unexpected HTML response for OCR asset ${url}`);
       }
 
       const contentLength = Number(resp.headers.get('content-length') || 0);
@@ -272,15 +335,21 @@ async function fetchModelAsset(
         onFraction?.(1);
       }
 
-      if (filename.endsWith('.onnx') && bytes.byteLength < 100_000) {
-        throw new Error(`Invalid truncated ONNX model (${bytes.byteLength} bytes)`);
+      if (!isValidModelAssetBytes(filename, bytes)) {
+        throw new Error(`Invalid or corrupted OCR asset (${filename}, ${bytes.byteLength} bytes)`);
       }
 
-      // Persist remote CDN downloads in Cache Storage so future runs are instant & offline
-      if (!isSameOrigin && cacheSupported) {
+      // Include local web servers. Native apps already ship the models.
+      if (!bundled && cacheSupported) {
         try {
           const cache = await caches.open(OCR_CACHE_NAME);
-          await cache.put(cacheKey, new Response(bytes as BlobPart));
+          const contentType = filename.endsWith('.txt')
+            ? 'text/plain; charset=utf-8'
+            : 'application/octet-stream';
+          await cache.put(
+            cacheKey,
+            new Response(bytes as BlobPart, { headers: { 'Content-Type': contentType } })
+          );
         } catch {
           // ignore cache write failure
         }

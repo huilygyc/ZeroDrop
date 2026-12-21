@@ -129,10 +129,25 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}'],
+        globIgnores: ['**/node_modules/**/*', 'ort/**'],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         runtimeCaching: [
           {
-            urlPattern: /^https:\/\/(unpkg\.com|cdn\.jsdelivr\.net)\/@ffmpeg\/core.*/i,
+            urlPattern: /\/ort\/ort-wasm-.*\.(?:wasm|mjs)(?:\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'zerodrop-ort-wasm',
+              expiration: {
+                maxEntries: 6,
+                maxAgeSeconds: 60 * 60 * 24 * 90,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/(?:unpkg\.com|(?:cdn|fastly)\.jsdelivr\.net\/npm)\/@ffmpeg\/core.*/i,
             handler: 'CacheFirst',
             options: {
               cacheName: 'zerodrop-ffmpeg-core',
@@ -146,13 +161,28 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: /^https:\/\/(unpkg\.com|cdn\.jsdelivr\.net)\/@gutenye\/ocr-models.*/i,
+            urlPattern:
+              /^https:\/\/(?:(?:unpkg\.com|(?:cdn|fastly)\.jsdelivr\.net\/npm)\/tesseract\.js(?:-core)?|(?:cdn|fastly)\.jsdelivr\.net\/gh\/naptha\/tessdata|tessdata\.projectnaptha\.com\/).*/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'zerodrop-ppocr-models',
+              cacheName: 'zerodrop-tesseract-assets',
               expiration: {
-                maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 60,
+                maxEntries: 20,
+                maxAgeSeconds: 60 * 60 * 24 * 90,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
+            urlPattern: /\/tesseract\/.*\.(?:js|wasm)(?:\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'zerodrop-tesseract-local',
+              expiration: {
+                maxEntries: 8,
+                maxAgeSeconds: 60 * 60 * 24 * 90,
               },
               cacheableResponse: {
                 statuses: [0, 200],

@@ -238,17 +238,105 @@ function cleanupAllFFmpegTempDirs() {
   nativeFFmpegOutputs.clear();
 }
 
-function sanitizeOutputFilename(name) {
-  return String(name || 'zerodrop-output.mp4').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'zerodrop-output.mp4';
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const PREFERRED_LOCAL_PORT = 47821;
+const MAX_PREF_VALUE_BYTES = 2 * 1024 * 1024;
+const MAX_PREFS_TOTAL_BYTES = 4 * 1024 * 1024;
+const TESSERACT_ALLOWED_FILES = new Set([
+  'worker.min.js',
+  'tesseract-core-simd-lstm.wasm.js',
+  'tesseract-core-lstm.wasm.js',
+]);
+
+function clipUtf8Name(value, budget) {
+  if (budget <= 0) return '';
+  let used = 0;
+  let out = '';
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    used += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    if (used > budget) break;
+    out += ch;
+  }
+  return out;
+}
+
+function sanitizeOutputFilename(name, suffix = '', fallback = 'zerodrop-output.mp4') {
+  const raw = String(name || fallback)
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]/g, '_')
+    .trim()
+    .replace(/[. ]+$/, '');
+  const clean = raw || fallback;
+  const dot = clean.lastIndexOf('.');
+  const hasExt = dot >= 0 && clean.length - dot > 1 && clean.length - dot <= 16;
+  const ext = hasExt ? clean.slice(dot) : '';
+  let stem = (hasExt ? clean.slice(0, dot) : clean)
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim();
+  if (!stem) stem = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(stem.split('.')[0])) {
+    stem = `_${stem}`;
+  }
+  const suffixAndExtBytes = Buffer.byteLength(ext + suffix, 'utf8');
+  const budget = Math.max(1, 144 - suffixAndExtBytes);
+  let clipped = clipUtf8Name(stem, budget).replace(/^\.+|[. ]+$/g, '').trim();
+  if (!clipped) clipped = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(clipped.split('.')[0])) {
+    clipped = clipUtf8Name(`_${clipped}`, budget).replace(/^\.+|[. ]+$/g, '').trim() || '_file';
+  }
+  return clipped + suffix + ext;
 }
 
 function sanitizeSubfolderName(name) {
-  return (
-    String(name || '')
-      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-      .replace(/^\.+|\.+$/g, '')
-      .trim() || 'ZeroDrop-Batch'
-  );
+  const cleaned = String(name || '')
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]/g, '_')
+    .trim()
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim();
+  if (!cleaned) return 'ZeroDrop-Batch';
+  const base = cleaned.split('.')[0];
+  const safe = WINDOWS_RESERVED_NAME_RE.test(base) ? `_${cleaned}` : cleaned;
+  return clipUtf8Name(safe, 120).replace(/^\.+|[. ]+$/g, '').trim() || 'ZeroDrop-Batch';
+}
+
+function writeFileAtomicSync(targetPath, content, options = {}) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', ...options });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!err || (err.code !== 'EPERM' && err.code !== 'EBUSY' && err.code !== 'EACCES')) {
+          throw err;
+        }
+        const delayMs = 15 * (attempt + 1);
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+        } catch {
+          const end = Date.now() + delayMs;
+          while (Date.now() < end) {
+            // fallback spin wait
+          }
+        }
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore tmp cleanup failure
+    }
+    throw err;
+  }
 }
 
 function getDefaultSaveDir() {
@@ -273,24 +361,36 @@ function getSettingsPath() {
 }
 
 function readDesktopSettings() {
+  const settingsPath = getSettingsPath();
   try {
-    const raw = fs.readFileSync(getSettingsPath(), 'utf8');
+    const raw = fs.readFileSync(settingsPath, 'utf8');
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid desktop settings root');
+    }
     const theme = parsed.theme === 'dark' || parsed.theme === 'light' ? parsed.theme : null;
     const saveDir = typeof parsed.saveDir === 'string' ? parsed.saveDir.trim() : '';
     const autoBatchSubfolder =
       typeof parsed.autoBatchSubfolder === 'boolean' ? parsed.autoBatchSubfolder : true;
     return { quickSave: Boolean(parsed.quickSave), theme, saveDir, autoBatchSubfolder };
-  } catch {
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      console.warn('Cannot read desktop settings', err);
+      try {
+        fs.copyFileSync(settingsPath, `${settingsPath}.corrupt.bak`);
+      } catch {
+        // ignore backup failure
+      }
+    }
     return { quickSave: false, theme: null, saveDir: '', autoBatchSubfolder: true };
   }
 }
 
 function writeDesktopSettings(next) {
   try {
-    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
-  } catch {
-    // ignore write failures
+    writeFileAtomicSync(getSettingsPath(), JSON.stringify(next, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.warn('Cannot save desktop settings', err);
   }
 }
 
@@ -320,6 +420,23 @@ function hasBundledOcr() {
     fs.existsSync(path.join(dir, 'ch_PP-OCRv4_rec_infer.onnx')) &&
     fs.existsSync(path.join(dir, 'ppocr_keys_v1.txt'))
   );
+}
+
+function getBundledTesseractFile(file) {
+  if (!TESSERACT_ALLOWED_FILES.has(file)) return null;
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'tesseract', file);
+  }
+  if (file === 'worker.min.js') {
+    return path.join(__dirname, '..', 'node_modules', 'tesseract.js', 'dist', 'worker.min.js');
+  }
+  return path.join(__dirname, '..', 'node_modules', 'tesseract.js-core', file);
+}
+
+function hasBundledTesseract() {
+  const worker = getBundledTesseractFile('worker.min.js');
+  const core = getBundledTesseractFile('tesseract-core-simd-lstm.wasm.js');
+  return Boolean(worker && core && fs.existsSync(worker) && fs.existsSync(core));
 }
 
 function getBundledFFmpegDir() {
@@ -602,15 +719,78 @@ function dispatchOpenFilesToRenderer(filePaths) {
   }
 }
 
-function getUniqueDownloadPath(dir, filename) {
-  const ext = path.extname(filename);
-  const base = path.basename(filename, ext);
-  let candidate = path.join(dir, filename);
+function getUniqueDownloadPath(dir, filename, fallback = 'zerodrop-output.mp4') {
+  const safeBase = sanitizeOutputFilename(filename, '', fallback);
+  let candidate = path.join(dir, safeBase);
   let counter = 1;
   while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${base} (${counter++})${ext}`);
+    candidate = path.join(dir, sanitizeOutputFilename(safeBase, ` (${counter++})`, fallback));
   }
   return candidate;
+}
+
+function uniqueOutputNamesDesktop(names, existing = []) {
+  const key = (name) => name.normalize('NFC').toLowerCase();
+  const safe = names.map((n) => sanitizeOutputFilename(n, '', 'file'));
+  const taken = new Set(existing.map(key));
+  const reserved = new Set(safe.map(key));
+  const counters = new Map();
+  return safe.map((name) => {
+    const k = key(name);
+    let candidate = name;
+    if (taken.has(k)) {
+      let n = counters.get(k) || 1;
+      do {
+        candidate = sanitizeOutputFilename(name, ` (${n++})`, 'file');
+      } while (taken.has(key(candidate)) || reserved.has(key(candidate)));
+      counters.set(k, n);
+    }
+    taken.add(key(candidate));
+    return candidate;
+  });
+}
+
+let desktopFsSaveQueue = Promise.resolve();
+function enqueueDesktopFsSave(task) {
+  const result = desktopFsSaveQueue.then(task);
+  desktopFsSaveQueue = result.catch(() => undefined);
+  return result;
+}
+
+async function writeBufferExclusive(dir, initialName, buf) {
+  let candidateName = sanitizeOutputFilename(initialName, '', 'file');
+  let counter = 1;
+  for (;;) {
+    const targetPath = path.join(dir, candidateName);
+    try {
+      await fs.promises.writeFile(targetPath, buf, { flag: 'wx' });
+      return targetPath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        candidateName = sanitizeOutputFilename(initialName, ` (${counter++})`, 'file');
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function copyFileExclusive(srcPath, dir, initialName, fallback = 'zerodrop-video.mp4') {
+  let candidateName = sanitizeOutputFilename(initialName, '', fallback);
+  let counter = 1;
+  for (;;) {
+    const targetPath = path.join(dir, candidateName);
+    try {
+      await fs.promises.copyFile(srcPath, targetPath, fs.constants.COPYFILE_EXCL);
+      return targetPath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        candidateName = sanitizeOutputFilename(initialName, ` (${counter++})`, fallback);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 function getUniqueDirPath(parentDir, folderName) {
@@ -821,6 +1001,25 @@ function startLocalServer() {
           return;
         }
 
+        if (pathname.startsWith('/tesseract/')) {
+          const rel = path.basename(pathname);
+          const candidate = getBundledTesseractFile(rel);
+          if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            const stat = fs.statSync(candidate);
+            const ext = path.extname(candidate).toLowerCase();
+            res.writeHead(200, {
+              'Content-Type': MIME_TYPES[ext] || 'application/javascript; charset=utf-8',
+              'Content-Length': stat.size,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
+            fs.createReadStream(candidate).pipe(res);
+            return;
+          }
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+
         if (pathname === '/') pathname = '/index.html';
         const resolved = path.resolve(distDir, `.${pathname}`);
 
@@ -853,19 +1052,123 @@ function startLocalServer() {
       }
     });
 
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    let triedPreferred = false;
+    const onListening = () => {
       const addr = server.address();
       if (!addr || typeof addr === 'string') {
         reject(new Error('Failed to bind local server port'));
         return;
       }
       resolve({ server, url: `http://127.0.0.1:${addr.port}` });
+    };
+    server.on('listening', onListening);
+    server.on('error', (err) => {
+      if (!triedPreferred && err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        triedPreferred = true;
+        server.listen(0, '127.0.0.1');
+        return;
+      }
+      reject(err);
     });
+    // Prefer a deterministic loopback port so Chromium preserves origin storage (IndexedDB/Tesseract cache)
+    // across restarts, falling back cleanly to an ephemeral OS port if already taken.
+    server.listen(PREFERRED_LOCAL_PORT, '127.0.0.1');
   });
 }
 
 function registerIpcHandlers() {
+  // Back up UI preferences to disk so they survive port fallback or Chromium origin resets.
+  const keys = new Set([
+    'zerodrop-tool-order-v1',
+    'zerodrop-theme',
+    'zerodrop-locale',
+    'zerodrop_batch_workflows_v3',
+    'zerodrop-local-save-settings-v1',
+  ]);
+  const prefsPath = path.join(app.getPath('userData'), 'ui-preferences.json');
+  function isValidPrefValue(key, value) {
+    if (typeof value !== 'string') return false;
+    if (Buffer.byteLength(value, 'utf8') > MAX_PREF_VALUE_BYTES) return false;
+    if (key === 'zerodrop-theme') return value === 'light' || value === 'dark';
+    if (key === 'zerodrop-locale') return value === 'zh' || value === 'en';
+    if (
+      key === 'zerodrop-tool-order-v1' ||
+      key === 'zerodrop_batch_workflows_v3' ||
+      key === 'zerodrop-local-save-settings-v1'
+    ) {
+      try {
+        JSON.parse(value);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  function writePreferences(values) {
+    const serialized = JSON.stringify(values);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PREFS_TOTAL_BYTES) {
+      throw new Error('PREFS_SIZE_LIMIT');
+    }
+    writeFileAtomicSync(prefsPath, serialized, { mode: 0o600 });
+  }
+  const prefs = Object.create(null);
+  try {
+    const saved = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      throw new Error('Invalid UI preferences root');
+    }
+    for (const key of keys) {
+      if (isValidPrefValue(key, saved[key])) prefs[key] = saved[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(saved, 'zerodrop_batch_draft_v1')) {
+      try {
+        writePreferences(prefs);
+      } catch (writeErr) {
+        console.warn('Cannot rewrite sanitized UI preferences', writeErr);
+      }
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      console.warn('Cannot read UI preferences', err);
+      try {
+        fs.copyFileSync(prefsPath, `${prefsPath}.corrupt.bak`);
+      } catch {
+        // ignore backup failure
+      }
+    }
+  }
+  if (!prefs['zerodrop-theme'] && desktopSettings.theme) prefs['zerodrop-theme'] = desktopSettings.theme;
+  const trusted = (event) =>
+    Boolean(
+      mainWindow &&
+        !mainWindow.isDestroyed() &&
+        event.sender === mainWindow.webContents &&
+        event.senderFrame === mainWindow.webContents.mainFrame
+    );
+  ipcMain.on('zerodrop:preferences:read', (event) => {
+    event.returnValue = trusted(event) ? prefs : {};
+  });
+  ipcMain.on('zerodrop:preferences:write', (event, key, value) => {
+    if (!trusted(event) || !keys.has(key) || !isValidPrefValue(key, value)) {
+      event.returnValue = false;
+      return;
+    }
+    if (prefs[key] === value) {
+      event.returnValue = true;
+      return;
+    }
+    try {
+      const next = { ...prefs, [key]: value };
+      writePreferences(next);
+      prefs[key] = value;
+      event.returnValue = true;
+    } catch (err) {
+      event.returnValue = false;
+      console.warn('Cannot save UI preferences', err);
+    }
+  });
+
   ipcMain.handle('zerodrop:settings:get', () => getSettingsSnapshot());
 
   ipcMain.handle('zerodrop:settings:set-quicksave', (_event, enabled) => {
@@ -936,35 +1239,47 @@ function registerIpcHandlers() {
     if (files.length === 0) {
       throw new Error('No files provided to save');
     }
-    const baseDir = getEffectiveSaveDir();
-    fs.mkdirSync(baseDir, { recursive: true });
 
-    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
-    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
-    fs.mkdirSync(targetDir, { recursive: true });
+    return enqueueDesktopFsSave(async () => {
+      const baseDir = getEffectiveSaveDir();
+      fs.mkdirSync(baseDir, { recursive: true });
 
-    const savedPaths = [];
-    for (const item of files) {
-      const safeName = sanitizeOutputFilename(item?.name || `zerodrop-${Date.now()}.bin`);
-      const targetPath = getUniqueDownloadPath(targetDir, safeName);
-      const buf = Buffer.from(item.data);
-      await fs.promises.writeFile(targetPath, buf);
-      savedPaths.push(targetPath);
-    }
+      const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+      const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+      fs.mkdirSync(targetDir, { recursive: true });
 
-    if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0) {
-      mainWindow.webContents.send('zerodrop:download-complete', {
-        filename:
-          savedPaths.length > 1
-            ? `${path.basename(targetDir)} (${savedPaths.length})`
-            : path.basename(savedPaths[0]),
-        savedPath: savedPaths[0],
-        savedDir: targetDir,
-        count: savedPaths.length,
-      });
-    }
+      let existing = [];
+      try {
+        existing = await fs.promises.readdir(targetDir);
+      } catch {
+        existing = [];
+      }
+      const plannedNames = uniqueOutputNamesDesktop(
+        files.map((item, idx) => item?.name || `zerodrop-${Date.now()}-${idx}.bin`),
+        existing
+      );
 
-    return { savedDir: targetDir, savedPaths, count: savedPaths.length };
+      const savedPaths = [];
+      for (let i = 0; i < files.length; i++) {
+        const buf = Buffer.from(files[i].data);
+        const targetPath = await writeBufferExclusive(targetDir, plannedNames[i], buf);
+        savedPaths.push(targetPath);
+      }
+
+      if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0) {
+        mainWindow.webContents.send('zerodrop:download-complete', {
+          filename:
+            savedPaths.length > 1
+              ? `${path.basename(targetDir)} (${savedPaths.length})`
+              : path.basename(savedPaths[0]),
+          savedPath: savedPaths[0],
+          savedDir: targetDir,
+          count: savedPaths.length,
+        });
+      }
+
+      return { savedDir: targetDir, savedPaths, count: savedPaths.length };
+    });
   });
 
   ipcMain.handle('zerodrop:fs:save-native-ffmpeg', async (_event, payload) => {
@@ -973,26 +1288,28 @@ function registerIpcHandlers() {
     if (!entry || !fs.existsSync(entry.filePath)) {
       throw new Error('Processed output file expired — please run again.');
     }
-    const baseDir = getEffectiveSaveDir();
-    fs.mkdirSync(baseDir, { recursive: true });
 
-    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
-    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
-    fs.mkdirSync(targetDir, { recursive: true });
+    return enqueueDesktopFsSave(async () => {
+      const baseDir = getEffectiveSaveDir();
+      fs.mkdirSync(baseDir, { recursive: true });
 
-    const safeName = sanitizeOutputFilename(payload?.filename || 'zerodrop-video.mp4');
-    const targetPath = getUniqueDownloadPath(targetDir, safeName);
-    await fs.promises.copyFile(entry.filePath, targetPath);
+      const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+      const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+      fs.mkdirSync(targetDir, { recursive: true });
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('zerodrop:download-complete', {
-        filename: path.basename(targetPath),
-        savedPath: targetPath,
-        savedDir: targetDir,
-        count: 1,
-      });
-    }
-    return { savedDir: targetDir, savedPaths: [targetPath], count: 1 };
+      const safeName = sanitizeOutputFilename(payload?.filename || 'zerodrop-video.mp4', '', 'zerodrop-video.mp4');
+      const targetPath = await copyFileExclusive(entry.filePath, targetDir, safeName, 'zerodrop-video.mp4');
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('zerodrop:download-complete', {
+          filename: path.basename(targetPath),
+          savedPath: targetPath,
+          savedDir: targetDir,
+          count: 1,
+        });
+      }
+      return { savedDir: targetDir, savedPaths: [targetPath], count: 1 };
+    });
   });
 
   ipcMain.on('zerodrop:renderer-ready', () => {
@@ -1302,7 +1619,9 @@ function registerIpcHandlers() {
     let targetPath;
 
     if (desktopSettings.quickSave) {
-      targetPath = getUniqueDownloadPath(saveBaseDir, safeName);
+      targetPath = await enqueueDesktopFsSave(() =>
+        copyFileExclusive(entry.filePath, saveBaseDir, safeName, 'zerodrop-output.mp4')
+      );
     } else {
       const res = await dialog.showSaveDialog(mainWindow || undefined, {
         defaultPath: path.join(saveBaseDir, safeName),
@@ -1311,9 +1630,8 @@ function registerIpcHandlers() {
         return { canceled: true };
       }
       targetPath = res.filePath;
+      await fs.promises.copyFile(entry.filePath, targetPath);
     }
-
-    await fs.promises.copyFile(entry.filePath, targetPath);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('zerodrop:download-complete', {
         filename: path.basename(targetPath),
@@ -1416,6 +1734,7 @@ async function createWindow() {
         `--zerodrop-ffmpeg=${hasBundledFFmpeg() ? '1' : '0'}`,
         `--zerodrop-native-ffmpeg=${nativeFFmpegOk ? '1' : '0'}`,
         `--zerodrop-ocr=${hasBundledOcr() ? '1' : '0'}`,
+        `--zerodrop-tesseract=${hasBundledTesseract() ? '1' : '0'}`,
         `--zerodrop-version=${app.getVersion()}`,
       ],
     },
@@ -1512,7 +1831,7 @@ async function createWindow() {
 
   mainWindow.webContents.session.on('will-download', (_event, item) => {
     const saveBaseDir = desktopSettings.saveDir ? getEffectiveSaveDir() : app.getPath('downloads');
-    const filename = item.getFilename();
+    const filename = sanitizeOutputFilename(item.getFilename(), '', 'zerodrop-download');
 
     if (desktopSettings.quickSave) {
       fs.mkdirSync(saveBaseDir, { recursive: true });

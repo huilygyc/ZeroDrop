@@ -88,6 +88,7 @@ export interface ZeroDropDesktopBridge {
   hasBundledFFmpeg: boolean;
   hasNativeFFmpeg: boolean;
   hasBundledOcr: boolean;
+  hasBundledTesseract?: boolean;
   getPathForFile?: (file: File) => string;
   getSettings: () => Promise<DesktopSettingsState>;
   setQuickSave: (enabled: boolean) => Promise<DesktopSettingsState>;
@@ -97,6 +98,7 @@ export interface ZeroDropDesktopBridge {
     autoBatchSubfolder?: boolean;
   }) => Promise<DesktopSettingsState>;
   pickSaveDir?: () => Promise<{ canceled: boolean; settings: DesktopSettingsState }>;
+  savePreference?: (key: string, value: string) => boolean;
   setTheme?: (theme: 'light' | 'dark') => void;
   showItemInFolder: (filePath: string) => Promise<void>;
   openFolder?: (dirPath?: string) => Promise<void>;

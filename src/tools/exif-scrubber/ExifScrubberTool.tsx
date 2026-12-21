@@ -44,6 +44,7 @@ interface PhotoItem {
   scrubbed?: ScrubResult;
   verifiedClean?: boolean;
   scrubbing: boolean;
+  error?: string;
 }
 
 function formatTagValue(val: unknown): string {
@@ -166,7 +167,9 @@ export default function ExifScrubberTool({
   const scrubItem = async (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
     if (!target) return;
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, scrubbing: true } : i)));
+    setItems((prev) =>
+      prev.map((i) => (i.id === id ? { ...i, scrubbing: true, error: undefined } : i))
+    );
 
     try {
       const scrubbed = await scrubImageMetadata(target.file);
@@ -191,12 +194,23 @@ export default function ExifScrubberTool({
       setItems((prev) =>
         prev.map((i) =>
           i.id === id
-            ? { ...i, scrubbing: false, scrubbed, verifiedClean: remainingCount === 0 }
+            ? { ...i, scrubbing: false, scrubbed, verifiedClean: remainingCount === 0, error: undefined }
             : i
         )
       );
-    } catch {
-      setItems((prev) => prev.map((i) => (i.id === id ? { ...i, scrubbing: false } : i)));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '';
+      const msg =
+        reason === 'ANIMATED_IMAGE'
+          ? locale === 'zh'
+            ? '该动图无法在不丢帧的情况下清理，已跳过以保护所有帧。'
+            : 'This animation cannot be stripped without flattening frames, so it was skipped to protect all frames.'
+          : locale === 'zh'
+            ? '元数据清理失败，请检查文件是否损坏。'
+            : 'Failed to scrub metadata. Please check whether the image file is valid.';
+      setItems((prev) =>
+        prev.map((i) => (i.id === id ? { ...i, scrubbing: false, error: msg } : i))
+      );
     }
   };
 
@@ -342,6 +356,12 @@ export default function ExifScrubberTool({
                 </button>
               )}
             </div>
+
+            {selected.error && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.08] p-3 text-xs text-rose-700 dark:text-rose-300">
+                {selected.error}
+              </div>
+            )}
 
             {/* Scrubbed Verified Banner */}
             {selected.scrubbed && (
@@ -525,7 +545,11 @@ export default function ExifScrubberTool({
                     {item.file.name}
                   </p>
                   <div className="mt-0.5 flex items-center gap-1.5 text-[10px]">
-                    {item.scrubbed ? (
+                    {item.error ? (
+                      <span className="font-semibold text-rose-600 dark:text-rose-400">
+                        {locale === 'zh' ? '处理失败' : 'Failed'}
+                      </span>
+                    ) : item.scrubbed ? (
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                         ✓ {locale === 'zh' ? '已脱敏' : 'Clean'}
                       </span>

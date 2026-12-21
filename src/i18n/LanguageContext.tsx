@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import { savePreference } from '../lib/preferences';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { translations, type Locale } from './locales';
 
 interface LanguageContextValue {
@@ -12,14 +13,20 @@ const LanguageContext = createContext<LanguageContextValue | null>(null);
 
 const STORAGE_KEY = 'zerodrop-locale';
 
-function getInitialLocale(): Locale {
-  if (typeof window === 'undefined') return 'en';
+function readSavedLocale(): Locale | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === 'en' || saved === 'zh') return saved;
+    return saved === 'en' || saved === 'zh' ? saved : null;
   } catch {
-    // ignore
+    return null;
   }
+}
+
+function getInitialLocale(): Locale {
+  if (typeof window === 'undefined') return 'en';
+  const saved = readSavedLocale();
+  if (saved) return saved;
   // Auto-detect Chinese device/browser language; default to English for global audience
   const navLang = (
     navigator.language ||
@@ -31,18 +38,44 @@ function getInitialLocale(): Locale {
 
 export function LanguageProvider({ children }: { children: React.ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(getInitialLocale);
+  const lastPersistedRef = useRef<Locale | null>(readSavedLocale());
+  const userChangedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
-    try {
-      localStorage.setItem(STORAGE_KEY, locale);
-    } catch {
-      // ignore
+    if (userChangedRef.current && lastPersistedRef.current !== locale) {
+      userChangedRef.current = false;
+      lastPersistedRef.current = locale;
+      try {
+        savePreference(STORAGE_KEY, locale);
+      } catch {
+        // ignore
+      }
     }
   }, [locale]);
 
-  const setLocale = (next: Locale) => setLocaleState(next);
-  const toggleLocale = () => setLocaleState((prev) => (prev === 'en' ? 'zh' : 'en'));
+  const setLocale = useCallback(
+    (next: Locale) => {
+      userChangedRef.current = true;
+      if (next === locale && lastPersistedRef.current !== next) {
+        userChangedRef.current = false;
+        lastPersistedRef.current = next;
+        try {
+          savePreference(STORAGE_KEY, next);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      setLocaleState(next);
+    },
+    [locale]
+  );
+
+  const toggleLocale = useCallback(() => {
+    userChangedRef.current = true;
+    setLocaleState((prev) => (prev === 'en' ? 'zh' : 'en'));
+  }, []);
   const t = translations[locale] as unknown as typeof translations.en;
 
   return (

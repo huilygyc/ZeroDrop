@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import { savePreference } from '../lib/preferences';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 export type Theme = 'light' | 'dark';
 
@@ -12,11 +13,21 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 const STORAGE_KEY = 'zerodrop-theme';
 
-function getInitialTheme(): Theme {
-  if (typeof window === 'undefined') return 'dark';
+function readSavedTheme(): Theme | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
+    return saved === 'light' || saved === 'dark' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function getInitialTheme(): Theme {
+  if (typeof window === 'undefined') return 'dark';
+  const saved = readSavedTheme();
+  if (saved) return saved;
+  try {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch {
     return 'dark';
@@ -25,6 +36,8 @@ function getInitialTheme(): Theme {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(getInitialTheme);
+  const lastPersistedRef = useRef<Theme | null>(readSavedTheme());
+  const userChangedRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -52,15 +65,39 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore bridge errors on web/mobile
     }
-    try {
-      localStorage.setItem(STORAGE_KEY, theme);
-    } catch {
-      // Ignore storage quota errors
+    if (userChangedRef.current && lastPersistedRef.current !== theme) {
+      userChangedRef.current = false;
+      lastPersistedRef.current = theme;
+      try {
+        savePreference(STORAGE_KEY, theme);
+      } catch {
+        // Ignore storage quota errors
+      }
     }
   }, [theme]);
 
-  const setTheme = (next: Theme) => setThemeState(next);
-  const toggleTheme = () => setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  const setTheme = useCallback(
+    (next: Theme) => {
+      userChangedRef.current = true;
+      if (next === theme && lastPersistedRef.current !== next) {
+        userChangedRef.current = false;
+        lastPersistedRef.current = next;
+        try {
+          savePreference(STORAGE_KEY, next);
+        } catch {
+          // Ignore storage quota errors
+        }
+        return;
+      }
+      setThemeState(next);
+    },
+    [theme]
+  );
+
+  const toggleTheme = useCallback(() => {
+    userChangedRef.current = true;
+    setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   return (
     <ThemeContext.Provider value={{ theme, toggleTheme, setTheme }}>
