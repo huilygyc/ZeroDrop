@@ -1,5 +1,5 @@
 import {
-  createDefaultStep, plannedFilename, resolveOutputMimeFromSteps, SINGLETON_STEP_TYPES,
+  createDefaultStep, MAX_STEGO_SCAN_PIXELS, plannedFilename, resolveOutputMimeFromSteps, SINGLETON_STEP_TYPES,
   WORKFLOW_GRADIENTS, type StepRule, type WorkflowStep, type WorkflowStepType,
 } from './batchImageWorkflow';
 import { getFileExtension } from './format';
@@ -9,41 +9,80 @@ export const formats = ['png', 'jpeg', 'webp', 'avif', 'bmp', 'gif'];
 export type Source = { file: File; width?: number; height?: number; animated?: boolean };
 
 function formatOf(file: File) {
-  return (file.type.split('/')[1] || getFileExtension(file.name)).toLowerCase().replace(/^jpg$/, 'jpeg');
+  const raw = (file.type.split('/')[1] || getFileExtension(file.name)).toLowerCase();
+  if (raw === 'jpg' || raw === 'pjpeg') return 'jpeg';
+  if (raw === 'x-ms-bmp') return 'bmp';
+  if (raw === 'apng') return 'png';
+  return raw;
 }
 
 export function matches(rule: StepRule, source: Source) {
   if (rule.field === 'format') return (formatOf(source.file) === rule.value) === (rule.op === 'is');
   const { width = 0, height = 0 } = source;
   const n = { width, height, edge: Math.max(width, height), size: source.file.size / 1048576 }[rule.field];
-  return rule.op === 'gt' ? n > rule.value : rule.op === 'lt' ? n < rule.value : n === rule.value;
+  if (rule.op === 'gt') return n > rule.value;
+  if (rule.op === 'lt') return n < rule.value;
+  return rule.field === 'size' ? Math.abs(n - rule.value) < 0.01 : n === rule.value;
 }
 
-export function planBatch(items: Source[], steps: WorkflowStep[], allowFlatten = false) {
+export function planBatch(
+  items: Source[],
+  steps: WorkflowStep[],
+  allowFlatten = false,
+  allowSkipLargeStego = false
+) {
   const enabled = steps.filter(s => s.enabled);
   const rows = items.map((item, index) => {
-    const { file, width } = item;
-    const active = enabled.filter(s => s.rules?.every(r => matches(r, item)) ?? true);
-    const byteSafe = active.every(s => s.type === 'rename' ||
-      (s.type === 'stripMetadata' && ['png','webp'].includes(formatOf(file))));
-    const animation = !!item.animated && !byteSafe;
-    const blocked = animation && !allowFlatten;
-    const ready = !!width && item.animated !== undefined && active.length > 0 && !blocked;
-    const name = plannedFilename(file, index, active);
+    const { file, width, height } = item;
+    const readable = !!width && !!height;
+    const fmt = formatOf(file);
+    const active = readable ? enabled.filter(s => s.rules?.every(r => matches(r, item)) ?? true) : [];
+    const hasStrip = active.some(s => s.type === 'stripMetadata');
     const converts = active.some(s => s.type !== 'rename');
+    const convertStep = [...active].reverse().find(s => s.type === 'convert');
+    const isStripOnly = hasStrip &&
+      active.every(s =>
+        s.type === 'stripMetadata' ||
+        s.type === 'rename' ||
+        (s.type === 'convert' && (s.format === 'original' || s.format === `image/${fmt}`))
+      ) &&
+      ['png', 'jpeg', 'webp'].includes(fmt);
+
+    const byteSafe = active.every(s =>
+      s.type === 'rename' ||
+      (s.type === 'stripMetadata' && ['png', 'webp'].includes(fmt)) ||
+      (s.type === 'convert' && hasStrip && ['png', 'webp'].includes(fmt) &&
+        (s.format === 'original' || s.format === `image/${fmt}`))
+    );
+    const animation = readable && active.length > 0 && !!item.animated && !byteSafe;
+    const blocked = animation && !allowFlatten;
+
+    const largePngStego = readable && !item.animated && hasStrip && fmt === 'png' &&
+      (width! * height! > MAX_STEGO_SCAN_PIXELS);
+    const largePngBlocked = largePngStego && isStripOnly && !allowSkipLargeStego;
+    const largePngAutoFallback = largePngStego && !isStripOnly;
+
+    const ready = readable && item.animated !== undefined && active.length > 0 && !blocked && !largePngBlocked;
+    const name = plannedFilename(file, index, active);
     const jpeg = converts && resolveOutputMimeFromSteps(file, active) === 'image/jpeg';
-    let mayHaveAlpha = formatOf(file) !== 'jpeg';
+    let mayHaveAlpha = fmt !== 'jpeg' && fmt !== 'bmp';
     for (const step of active) {
       if (step.type === 'aiBgRemove') mayHaveAlpha = true;
-      if (step.type === 'fillBackground') mayHaveAlpha = false;
+      if (step.type === 'fillBackground' || step.type === 'mockup' || step.type === 'border') {
+        mayHaveAlpha = false;
+      }
     }
     const alpha = jpeg && mayHaveAlpha;
-    const fallback = converts && !['png','jpeg','webp','gif'].includes(formatOf(file)) &&
-      !active.some(s => s.type === 'convert' && s.format !== 'original');
+    const fallback = converts && !['png', 'jpeg', 'webp'].includes(fmt) &&
+      !(convertStep && convertStep.format !== 'original');
     const privacySkipped = enabled.some(s =>
       (s.type === 'stripMetadata' || s.type === 'privacyBlur') && !active.includes(s));
 
-    return { active, ready, name, alpha, animation, blocked, fallback, privacySkipped, skipped: enabled.length - active.length };
+    return {
+      active, ready, name, alpha, animation, blocked,
+      largePngStego, largePngBlocked, largePngAutoFallback,
+      fallback, privacySkipped, skipped: enabled.length - active.length,
+    };
   });
   const names = uniqueOutputNames(rows.filter(r => r.ready).map(r => r.name));
   let next = 0;
@@ -106,6 +145,7 @@ export function decodeWorkflow(json: string) {
       !Array.isArray(data.steps) || !data.steps.length || data.steps.length > 100) throw Error('INVALID');
   const seen = new Set<WorkflowStepType>();
   const steps = data.steps.map((raw: Record<string, unknown>): WorkflowStep => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('INVALID');
     const type = raw.type as WorkflowStepType;
     const step = createDefaultStep(type);
     if (!step || (SINGLETON_STEP_TYPES.has(type) && seen.has(type))) throw Error('INVALID');
@@ -114,7 +154,7 @@ export function decodeWorkflow(json: string) {
       if (key === 'type') continue;
       if (key === 'rules') {
         if (!Array.isArray(raw.rules) || raw.rules.length > 6 || !raw.rules.every(validRule)) throw Error('INVALID');
-        step.rules = raw.rules;
+        if (raw.rules.length) step.rules = raw.rules;
         continue;
       }
       if (key === 'id' || !Object.prototype.hasOwnProperty.call(step, key) ||

@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { FileDown, FileUp, Plus, X } from 'lucide-react';
 import type { StepRule, WorkflowStep } from '../../lib/batchImageWorkflow';
 import { decodeWorkflow, encodeWorkflow, formats } from '../../lib/workflowPlan';
-import { downloadBlob } from '../../lib/format';
+import { downloadBlob, sanitizeFilename } from '../../lib/format';
+import { clipName } from '../../lib/localSave';
 
 const input = 'min-w-0 rounded-lg border border-slate-500/20 bg-white px-2 py-1.5 text-xs dark:bg-[#13151A]';
 const button = 'inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-500/10 disabled:opacity-40 dark:text-violet-300';
@@ -63,7 +64,8 @@ export function WorkflowFiles({ name, steps, disabled, zh, apply }: {
       setError(zh ? '请检查参数、名称长度和步骤数量，导出上限为 100 步、256 KB。' : 'Check values and name length. Limit: 100 steps, 256 KB.');
       return;
     }
-    downloadBlob(blob, (name.trim() || 'ZeroDrop') + '.workflow.json');
+    const stem = clipName(sanitizeFilename(name.trim() || 'ZeroDrop'), 96).replace(/[. ]+$/, '') || 'ZeroDrop';
+    downloadBlob(blob, `${stem}.workflow.json`);
     setExporting(false);
     setError('');
   }
@@ -79,21 +81,26 @@ export function WorkflowFiles({ name, steps, disabled, zh, apply }: {
       <span className="ml-auto text-[11px] text-slate-500 dark:text-slate-400">{zh ? '仅分享设置，不含图片' : 'Settings only · no images'}</span>
     </div>
     {imported && <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl bg-violet-500/10 p-3 text-xs">
-      <strong className="break-all">{imported.name} · {imported.steps.length} {zh ? '步' : 'steps'}</strong>
+      <strong className="break-all">
+        {imported.name.trim() || (zh ? '未命名流程' : 'Untitled')} · {imported.steps.length}{' '}
+        {zh ? '步' : imported.steps.length === 1 ? 'step' : 'steps'}
+      </strong>
       <span>{zh ? '替换当前编辑内容，已保存的流程不受影响。' : 'Replace current settings. Saved workflows are unchanged.'}</span>
-      <button className={button} onClick={() => { apply(imported); setImported(null); }}>{zh ? '载入流程' : 'Load workflow'}</button>
-      <button className={button} onClick={() => setImported(null)}>{zh ? '取消' : 'Cancel'}</button>
+      <button type="button" className={button} onClick={() => { apply(imported); setImported(null); }}>{zh ? '载入流程' : 'Load workflow'}</button>
+      <button type="button" className={button} onClick={() => setImported(null)}>{zh ? '取消' : 'Cancel'}</button>
     </div>}
     {exporting && <div className="mt-2 space-y-1 rounded-xl bg-violet-500/10 p-3 text-xs">
-      <strong className="block break-all">{name.trim() || 'ZeroDrop'} · {steps.length} {zh ? '步' : 'steps'}</strong>
+      <strong className="block break-all">
+        {name.trim() || 'ZeroDrop'} · {steps.length} {zh ? '步' : steps.length === 1 ? 'step' : 'steps'}
+      </strong>
       <p>{zh ? '包含流程名称、步骤顺序、开关、参数和执行条件。' : 'Includes the workflow name, order, switches, settings and conditions.'}</p>
       {hasText && <label className="flex items-center gap-2 py-1">
         <input type="checkbox" checked={includeText} onChange={e => setIncludeText(e.target.checked)}/>
         {zh ? '包含水印文字和命名规则（默认清空并禁用文字水印，重置命名内容）' :
           'Include watermark and naming text. Otherwise text watermarks are cleared and disabled, and names reset.'}
       </label>}
-      <button className={button} onClick={save}>{zh ? '下载 JSON' : 'Download JSON'}</button>
-      <button className={button} onClick={() => setExporting(false)}>{zh ? '取消' : 'Cancel'}</button>
+      <button type="button" className={button} onClick={save}>{zh ? '下载 JSON' : 'Download JSON'}</button>
+      <button type="button" className={button} onClick={() => setExporting(false)}>{zh ? '取消' : 'Cancel'}</button>
     </div>}
     {error && <p role="alert" className="mt-2 text-xs text-rose-600 dark:text-rose-400">{error}</p>}
     <input hidden type="file" accept=".json,application/json" ref={ref} onChange={e => {
@@ -141,11 +148,16 @@ export function Conditions({ rules = [], zh, count, change }: {
         {formats.map(f => <option value={f} key={f}>{f.toUpperCase()}</option>)}
       </select> : <label className="flex items-center gap-1 text-[11px]">
         <input type="number" min={0} max={1000000} step={rule.field === 'size' ? 'any' : 1}
-          aria-label={zh ? '条件数值' : 'Threshold'} value={rule.value} className={input + ' w-[74px]'}
-          onChange={e => replace(i, { ...rule, value: Math.min(1000000, Math.max(0, Number(e.target.value))) })}/>
+          aria-label={zh ? '条件数值' : 'Threshold'} value={Number.isFinite(rule.value) ? rule.value : 0} className={input + ' w-[74px]'}
+          onChange={e => {
+            const raw = e.target.value;
+            const parsed = raw === '' ? 0 : Number(raw);
+            if (!Number.isFinite(parsed)) return;
+            replace(i, { ...rule, value: Math.min(1000000, Math.max(0, parsed)) });
+          }}/>
         {rule.field === 'size' ? 'MB' : 'px'}
       </label>}
-      <button className="rounded p-1 hover:text-rose-500" aria-label={zh ? '移除条件' : 'Remove condition'}
+      <button type="button" className="rounded p-1 hover:text-rose-500" aria-label={zh ? '移除条件' : 'Remove condition'}
         onClick={() => change(rules.filter((_, j) => i !== j))}><X size={14}/></button>
     </div>)}
     {rules.length < 6 && <button type="button" className={button} onClick={() => change([...rules, initial('size')])}>

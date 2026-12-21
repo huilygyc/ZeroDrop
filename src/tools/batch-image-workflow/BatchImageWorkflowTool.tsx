@@ -124,6 +124,13 @@ interface QueueItem {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|avif|bmp|gif)$/i;
 
+const CONTINUOUS_STEP_KEYS = new Set([
+  'text', 'prefix', 'suffix', 'template', 'width', 'height', 'maxSizeKb', 'percent',
+  'brightness', 'contrast', 'opacity', 'sensitivity', 'saturation', 'intensity', 'strength',
+  'fontSizePct', 'radiusPct', 'radiusPx', 'paddingPct', 'sharpen', 'sizePct',
+  'quality', 'angle', 'color', 'bgColor', 'rules',
+]);
+
 interface StepCatalogItem {
   type: WorkflowStepType;
   zh: string;
@@ -186,9 +193,10 @@ export default function BatchImageWorkflowTool({
   );
   const [running, setRunning] = useState(false);
   const [zipping, setZipping] = useState(false);
-  const editor = useWorkflowHistory(running || zipping);
+  const busy = running || zipping;
+  const editor = useWorkflowHistory(busy);
   const { present: { id: activeWorkflowId, name: workflowName, steps },
-    setSteps, setName: setWorkflowName, replace, associate } = editor;
+    setSteps, setName: setWorkflowName, replace, associate, detachId } = editor;
   useEffect(() => {
     // Remove the obsolete automatic snapshot only, never the saved workflow list.
     try {
@@ -199,16 +207,32 @@ export default function BatchImageWorkflowTool({
   }, []);
   const [saveFailed, setSaveFailed] = useState(false);
   const [allowFlatten, setAllowFlatten] = useState(false);
+  const [allowSkipLargeStego, setAllowSkipLargeStego] = useState(false);
   const previewSection = useRef<HTMLDivElement>(null);
+  const preflightSection = useRef<HTMLElement>(null);
   const actionSection = useRef<HTMLDivElement>(null);
   const queueSection = useRef<HTMLDivElement>(null);
   const uploadSection = useRef<HTMLDivElement>(null);
   const [typing, setTyping] = useState(false);
   useEffect(() => {
-    const sync = () => setTyping(!!document.activeElement?.matches('input[type=text],input[type=number],textarea'));
+    const EDITABLE = 'input:not([type]),input[type=text],input[type=number],input[type=search],textarea';
+    let rafId: number | null = null;
+    const sync = (e?: FocusEvent) => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      const candidate = e?.type === 'focusout' ? e.relatedTarget : e?.target ?? document.activeElement;
+      if (candidate instanceof Element) {
+        setTyping(candidate.matches(EDITABLE));
+        return;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        setTyping(!!document.activeElement?.matches(EDITABLE));
+      });
+    };
     document.addEventListener('focusin', sync);
     document.addEventListener('focusout', sync);
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       document.removeEventListener('focusin', sync);
       document.removeEventListener('focusout', sync);
     };
@@ -247,6 +271,10 @@ export default function BatchImageWorkflowTool({
   const cancelRef = useRef(false);
   const runningRef = useRef(false);
   runningRef.current = running;
+  const zippingRef = useRef(false);
+  zippingRef.current = zipping;
+  const queueEpochRef = useRef(0);
+  const lastPreviewItemIdRef = useRef<string | null>(null);
   const [batchFolderName, setBatchFolderName] = useState<string>(() =>
     buildBatchFolderName('批处理')
   );
@@ -268,6 +296,7 @@ export default function BatchImageWorkflowTool({
   }, []);
 
   useUnmountCleanup(() => {
+    queueEpochRef.current++;
     cancelRef.current = true;
     runningRef.current = false;
     for (const item of itemsRef.current) {
@@ -290,13 +319,17 @@ export default function BatchImageWorkflowTool({
       status: 'idle',
     }));
 
+    const epoch = queueEpochRef.current;
     setAllowFlatten(false);
+    setAllowSkipLargeStego(false);
     // Bound concurrent header reads even when a large folder is dropped.
     void (async () => {
       for (let i = 0; i < created.length; i += 8) {
+        if (queueEpochRef.current !== epoch) break;
         const group = created.slice(i, i + 8);
         const flags = new Map(await Promise.all(group.map(async item =>
           [item.id, await hasAnimation(item.file)] as const)));
+        if (queueEpochRef.current !== epoch) break;
         setItems(prev => prev.map(item => flags.has(item.id) ? { ...item, animated: flags.get(item.id) } : item));
       }
     })();
@@ -312,7 +345,7 @@ export default function BatchImageWorkflowTool({
   // Clipboard Ctrl+V paste support
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
-      if (runningRef.current) return;
+      if (runningRef.current || zippingRef.current) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
       const files = Array.from(e.clipboardData?.files || []).filter(
@@ -334,21 +367,26 @@ export default function BatchImageWorkflowTool({
       }
       const next = prev.filter((i) => i.id !== id);
       setSelectedId((cur) => (cur === id ? next[0]?.id || null : cur));
+      if (next.length === 0) setLastRunSig(null);
       return next;
     });
   }, []);
 
   const clearAllItems = useCallback(() => {
+    queueEpochRef.current++;
     for (const item of itemsRef.current) {
       URL.revokeObjectURL(item.sourceUrl);
     }
     heavyCacheRef.current.clear();
     setItems([]);
     setSelectedId(null);
+    setAllowFlatten(false);
+    setAllowSkipLargeStego(false);
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
     }
+    lastPreviewItemIdRef.current = null;
     setPreviewUrl(null);
     setPreviewInfo(null);
     setLastRunSig(null);
@@ -380,13 +418,15 @@ export default function BatchImageWorkflowTool({
   );
 
   const updateStep = useCallback((id: string, patch: Partial<WorkflowStep>) => {
-    const key = Object.keys(patch)[0];
-    const continuous = ['text','prefix','suffix','template','width','height','maxSizeKb','percent',
-      'brightness','contrast','opacity','sensitivity','saturation','intensity','strength','fontSizePct',
-      'radiusPct','radiusPx','paddingPct','sharpen','sizePct'].includes(key);
-    setSteps(prev => prev.map(s => s.id === id ? { ...s, ...patch } as WorkflowStep : s),
-      continuous ? id + key : undefined);
-  }, []);
+    const keys = Object.keys(patch);
+    const isPresetApply =
+      keys.length > 2 && 'preset' in patch && (patch as Partial<AdjustStep>).preset !== 'custom';
+    const continuousKey = isPresetApply ? undefined : keys.find((k) => CONTINUOUS_STEP_KEYS.has(k));
+    setSteps(
+      (prev) => prev.map((s) => (s.id === id ? ({ ...s, ...patch } as WorkflowStep) : s)),
+      continuousKey ? `${id}:${continuousKey}` : undefined
+    );
+  }, [setSteps]);
 
   const removeStep = useCallback((id: string) => {
     setSteps((prev) => prev.filter((s) => s.id !== id));
@@ -482,14 +522,16 @@ export default function BatchImageWorkflowTool({
   }, [persist, savedWorkflows]);
 
   const canSwitch = useCallback(() => {
-    if (!isCurrentDirty || !editor.canUndo) return true;
+    if (!isCurrentDirty) return true;
     return window.confirm(zh ? '当前修改尚未保存为流程。切换后可通过撤销找回，继续吗？'
       : 'Switch workflows with unsaved changes? You can undo this switch.');
-  }, [isCurrentDirty, editor.canUndo]);
+  }, [isCurrentDirty, zh]);
 
   const handleSelectWorkflow = useCallback(
     (wf: SavedWorkflowPreset) => {
       if (!canSwitch()) return;
+      setAllowFlatten(false);
+      setAllowSkipLargeStego(false);
       replace({ id: wf.id, name: getDisplayWorkflowName(wf), steps: cloneSteps(wf.steps) });
       setExpandedStepIds({});
       setWorkflowMenuOpen(false);
@@ -500,6 +542,8 @@ export default function BatchImageWorkflowTool({
 
   const handleStartNewWorkflow = useCallback(() => {
     if (!canSwitch()) return;
+    setAllowFlatten(false);
+    setAllowSkipLargeStego(false);
     if (activeWorkflowId || steps.length || workflowName) replace(emptyWorkflow());
     setExpandedStepIds({});
     setWorkflowMenuOpen(false);
@@ -510,6 +554,7 @@ export default function BatchImageWorkflowTool({
   }, [activeWorkflowId, steps.length, workflowName, replace, canSwitch]);
 
   const handleSaveCurrentWorkflow = useCallback(() => {
+    if (steps.length === 0) return;
     const trimmed = workflowName.trim() || (zh ? `自定义流程 ${savedWorkflows.length + 1}` : `Workflow ${savedWorkflows.length + 1}`);
     const now = Date.now();
     if (activeWorkflowId && savedWorkflows.some((w) => w.id === activeWorkflowId)) {
@@ -545,9 +590,10 @@ export default function BatchImageWorkflowTool({
       associate(created.id, trimmed);
       flashSaveFeedback(zh ? '已保存流程' : 'Workflow saved');
     }
-  }, [activeWorkflowId, flashSaveFeedback, savedWorkflows, steps, workflowName, zh]);
+  }, [activeWorkflowId, associate, flashSaveFeedback, persist, savedWorkflows, steps, workflowName, zh]);
 
   const handleSaveAsNewWorkflow = useCallback(() => {
+    if (steps.length === 0) return;
     const baseName = workflowName.trim() || (zh ? '自定义流程' : 'Custom Workflow');
     const existingNames = new Set(savedWorkflows.map((w) => getDisplayWorkflowName(w).trim()));
     let finalName = baseName;
@@ -569,35 +615,36 @@ export default function BatchImageWorkflowTool({
     if (!persist(next)) return;
     associate(created.id, finalName);
     flashSaveFeedback(zh ? '已另存为新流程' : 'Saved as new');
-  }, [flashSaveFeedback, getDisplayWorkflowName, savedWorkflows, steps, workflowName, zh]);
+  }, [associate, flashSaveFeedback, getDisplayWorkflowName, persist, savedWorkflows, steps, workflowName, zh]);
 
   const handleDeleteWorkflowById = useCallback(
     (id: string) => {
       const next = savedWorkflows.filter((w) => w.id !== id);
       if (!persist(next)) return;
-      if (activeWorkflowId === id) {
-        associate(null, workflowName);
-      }
+      detachId(id);
     },
-    [activeWorkflowId, savedWorkflows, workflowName, associate, persist]
+    [detachId, persist, savedWorkflows]
   );
 
   const handleRestoreStarters = useCallback(() => {
     const next = restoreMissingStarterWorkflows(savedWorkflows);
     if (!persist(next)) return;
     flashSaveFeedback(zh ? '已恢复推荐流程' : 'Starters restored');
-  }, [flashSaveFeedback, savedWorkflows, zh]);
+  }, [flashSaveFeedback, persist, savedWorkflows, zh]);
 
   const currentRunSig = useMemo(
-    () => `${allowFlatten}|${serializeStepsForCompare(steps)}|${items.map((i) => i.id).join(',')}`,
-    [steps, items, allowFlatten]
+    () => `${allowFlatten}|${allowSkipLargeStego}|${serializeStepsForCompare(steps)}|${items.map((i) => i.id).join(',')}`,
+    [steps, items, allowFlatten, allowSkipLargeStego]
   );
   const resultsAreStale = useMemo(
     () => lastRunSig !== null && lastRunSig !== currentRunSig,
     [lastRunSig, currentRunSig]
   );
 
-  const plans = useMemo(() => planBatch(items, steps, allowFlatten), [items, steps, allowFlatten]);
+  const plans = useMemo(
+    () => planBatch(items, steps, allowFlatten, allowSkipLargeStego),
+    [items, steps, allowFlatten, allowSkipLargeStego]
+  );
   const selectedIndex = selectedItem ? items.indexOf(selectedItem) : -1;
   const selectedPlan = plans[selectedIndex];
   const checking = items.some(i => i.width === undefined || i.animated === undefined);
@@ -616,14 +663,37 @@ export default function BatchImageWorkflowTool({
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
       }
+      lastPreviewItemIdRef.current = null;
       setPreviewUrl(null);
       setPreviewInfo(null);
       return;
     }
 
+    if (!resultsAreStale && selectedItem.status === 'error') {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+      lastPreviewItemIdRef.current = selectedItem.id;
+      setPreviewUrl(null);
+      setPreviewInfo(null);
+      setPreviewError(true);
+      return;
+    }
+
+    // Clear stale preview only when switching to a different image, not on parameter tweaks
+    // (preserves <BeforeAfterSlider> position and eliminates flicker while editing sliders).
+    if (lastPreviewItemIdRef.current !== selectedItem.id) {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+      lastPreviewItemIdRef.current = selectedItem.id;
+      setPreviewUrl(null);
+      setPreviewInfo(null);
+    }
+
     setPreviewLoading(true);
-    setPreviewInfo(null);
-    setPreviewUrl(null);
     let cancelled = false;
     const runHeavy = forceHeavyPreviewRef.current;
     forceHeavyPreviewRef.current = false;
@@ -637,6 +707,7 @@ export default function BatchImageWorkflowTool({
             heavyCache: heavyCacheRef.current,
             fileKey: selectedItem.id,
             skipUncachedHeavy: !runHeavy,
+            allowSkipLargeStego,
             locale,
             onStepProgress: (msg) => {
               if (!cancelled) setPreviewStageText(msg);
@@ -660,6 +731,7 @@ export default function BatchImageWorkflowTool({
             if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
             previewUrlRef.current = null;
             setPreviewUrl(null);
+            setPreviewInfo(null);
             setPreviewError(true);
           }
         } finally {
@@ -676,7 +748,7 @@ export default function BatchImageWorkflowTool({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [selectedItem, selectedIndex, previewSteps, locale, previewNonce, running, resultsAreStale, selectedPlan?.ready]);
+  }, [selectedItem, selectedIndex, previewSteps, locale, previewNonce, running, resultsAreStale, selectedPlan?.ready, allowSkipLargeStego]);
 
   const triggerHeavyPreview = useCallback(() => {
     forceHeavyPreviewRef.current = true;
@@ -685,7 +757,8 @@ export default function BatchImageWorkflowTool({
 
   // Run batch across all queued files
   const handleRunBatch = useCallback(async (resume = false) => {
-    if (running || zipping || checking || !readyCount || itemsRef.current.length === 0) return;
+    if (runningRef.current || zippingRef.current || checking || !readyCount || itemsRef.current.length === 0) return;
+    runningRef.current = true;
     cancelRef.current = false;
     setRunning(true);
     setProgress(0);
@@ -705,67 +778,77 @@ export default function BatchImageWorkflowTool({
       ? { ...item, status: 'idle', limitMissed: false, output: undefined, error: undefined }
       : item));
 
-    for (let pos = 0; pos < total; pos++) {
-      if (cancelRef.current) break;
-      const { item, idx } = work[pos];
-      const plan = plans[idx];
-      if (!plan.ready) {
-        setItems(prev => prev.map(x => x.id === item.id ? {
-          ...x, status: item.width ? 'skipped' : 'error',
-          error: item.width ? undefined : (zh ? '无法读取图片' : 'Cannot read image'),
-        } : x));
+    try {
+      for (let pos = 0; pos < total; pos++) {
+        if (cancelRef.current) break;
+        const { item, idx } = work[pos];
+        const plan = plans[idx];
+        if (!plan.ready) {
+          setItems(prev => prev.map(x => x.id === item.id ? {
+            ...x, status: item.width ? 'skipped' : 'error',
+            error: item.width ? undefined : (zh ? '无法读取图片' : 'Cannot read image'),
+          } : x));
+          setProgress(Math.round(((pos + 1) / total) * 100));
+          continue;
+        }
+        setItems((prev) =>
+          prev.map((x) => (x.id === item.id ? { ...x, status: 'processing', error: undefined } : x))
+        );
+
+        try {
+          const output = await runImageWorkflowOnFile(item.file, idx, plan.active, {
+            heavyCache: heavyCacheRef.current,
+            fileKey: item.id,
+            skipUncachedHeavy: false,
+            allowSkipLargeStego,
+            locale,
+            onStepProgress: (msg, stepPct) => {
+              setRunStageText(msg);
+              if (typeof stepPct === 'number') {
+                const frac = Math.max(0, Math.min(0.99, stepPct / 100));
+                setProgress(Math.max(1, Math.min(99, Math.round(((pos + frac) / total) * 100))));
+              }
+            },
+          });
+          if (output.filename === plan.name) output.filename = plan.filename;
+          if (cancelRef.current && !runningRef.current) break;
+          setItems((prev) =>
+            prev.map((x) =>
+              x.id === item.id ? { ...x, status: 'done', output } : x
+            )
+          );
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          const msg = reason === 'SIZE_LIMIT_UNREACHABLE'
+            ? (zh ? '无法压到指定体积，请提高上限或改用其他格式' : 'Size limit unreachable. Raise the limit or change format.')
+            : reason === 'ANIMATED_IMAGE'
+              ? (zh ? '带旋转方向的动图暂不支持保留动画清理，请勾选允许导出为静态图或改用仅重命名。' : 'Rotated animated images cannot preserve animation during metadata stripping. Enable still-image export or rename only.')
+              : reason;
+          setItems((prev) =>
+            prev.map((x) => (x.id === item.id ? { ...x, status: 'error', error: msg, limitMissed: reason === 'SIZE_LIMIT_UNREACHABLE' } : x))
+          );
+        }
+
         setProgress(Math.round(((pos + 1) / total) * 100));
-        continue;
-      }
-      setItems((prev) =>
-        prev.map((x) => (x.id === item.id ? { ...x, status: 'processing', error: undefined } : x))
-      );
-
-      try {
-        const output = await runImageWorkflowOnFile(item.file, idx, plan.active, {
-          heavyCache: heavyCacheRef.current,
-          fileKey: item.id,
-          skipUncachedHeavy: false,
-          locale,
-          onStepProgress: (msg, stepPct) => {
-            setRunStageText(msg);
-            if (typeof stepPct === 'number') {
-              const frac = Math.max(0, Math.min(0.99, stepPct / 100));
-              setProgress(Math.max(1, Math.min(99, Math.round(((pos + frac) / total) * 100))));
-            }
-          },
-        });
-        if (output.filename === plan.name) output.filename = plan.filename;
-        if (cancelRef.current && !runningRef.current) break;
-        setItems((prev) =>
-          prev.map((x) =>
-            x.id === item.id ? { ...x, status: 'done', output } : x
-          )
-        );
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        const msg = reason === 'SIZE_LIMIT_UNREACHABLE'
-          ? (zh ? '无法压到指定体积，请提高上限或改用其他格式' : 'Size limit unreachable. Raise the limit or change format.')
-          : reason;
-        setItems((prev) =>
-          prev.map((x) => (x.id === item.id ? { ...x, status: 'error', error: msg, limitMissed: reason === 'SIZE_LIMIT_UNREACHABLE' } : x))
-        );
       }
 
-      setProgress(Math.round(((pos + 1) / total) * 100));
+      setLastRunSig(currentRunSig);
+    } finally {
+      runningRef.current = false;
+      setRunning(false);
+      setRunStageText('');
     }
-
-    setLastRunSig(currentRunSig);
-    setRunning(false);
-    setRunStageText('');
-  }, [running, zipping, items, checking, readyCount, plans, currentRunSig, locale, zh, workflowName, activeWorkflowId, touchWorkflowInList]);
+  }, [items, checking, readyCount, plans, currentRunSig, allowSkipLargeStego, locale, zh, workflowName, activeWorkflowId, touchWorkflowInList]);
 
   const doneItems = useMemo(
     () => items.filter((i): i is QueueItem & { output: BatchImageOutput } => i.status === 'done' && Boolean(i.output)),
     [items]
   );
 
-  const outputFolder = clipName(sanitizeFolderSegment(batchFolderName, 'ZeroDrop-Batch'), 60).trim();
+  const outputFolder = sanitizeFolderSegment(
+    clipName(sanitizeFolderSegment(batchFolderName, 'ZeroDrop-Batch'), 60),
+    'ZeroDrop-Batch'
+  );
   const latestSig = useRef(currentRunSig);
   latestSig.current = currentRunSig;
   const handleDownloadZip = useCallback(async () => {
@@ -818,6 +901,7 @@ export default function BatchImageWorkflowTool({
 
   const cleanedPngs = doneItems.filter(i => i.output.pngPrivacy === 'removed').length;
   const unscannedAnimations = doneItems.filter(i => i.output.pngPrivacy === 'animated').length;
+  const skippedLimitPngs = doneItems.filter(i => i.output.pngPrivacy === 'skipped-limit').length;
   const failed = items.filter(i => i.status === 'error');
   const missed = failed.filter(i => i.limitMissed).length;
   const skipped = items.filter(i => i.status === 'skipped').length;
@@ -827,16 +911,35 @@ export default function BatchImageWorkflowTool({
   const privacySkipped = plans.filter(p => p.ready && p.privacySkipped).length;
   const animatedRisk = plans.filter(p => p.animation).length;
   const blockedCount = plans.filter(p => p.blocked).length;
+  const largePngBlockedCount = plans.filter(p => p.largePngBlocked).length;
+  const largePngStripOnlyCount = plans.filter(p => p.largePngStego && !p.largePngAutoFallback).length;
+  const largePngAutoCount = plans.filter(p => p.ready && p.largePngAutoFallback).length;
   const shortened = plans.filter(p => p.ready && p.shortened).length;
-  const skippedCount = items.length - readyCount - unreadable - blockedCount;
+  const skippedCount = plans.filter((p, idx) => !!items[idx].width && !p.ready && !p.blocked && !p.largePngBlocked).length;
   const saved = totalOrigBytes - totalOutBytes;
   const exportReport = () => {
     const report = items.map((i, index) => ({
-      source: i.file.name, sourceBytes: i.file.size, status: i.status,
-      steps: plans[index].active.map(s => s.type), skippedSteps: plans[index].skipped,
-      output: i.output?.filename, bytes: i.output?.outputSize, pngPrivacy: i.output?.pngPrivacy,
-      width: i.output?.width, height: i.output?.height,
-      reason: plans[index].blocked ? 'ANIMATION_PROTECTED' : i.limitMissed ? 'SIZE_LIMIT_UNREACHABLE' : i.error,
+      source: i.file.name,
+      sourceBytes: i.file.size,
+      status: i.status,
+      steps: plans[index].active.map(s => s.type),
+      skippedSteps: plans[index].skipped,
+      output: i.output?.filename,
+      bytes: i.output?.outputSize,
+      pngPrivacy: i.output?.pngPrivacy,
+      width: i.output?.width,
+      height: i.output?.height,
+      reason: i.status === 'error'
+        ? (i.limitMissed ? 'SIZE_LIMIT_UNREACHABLE' : i.error)
+        : plans[index].blocked
+          ? 'ANIMATION_PROTECTED'
+          : plans[index].largePngBlocked
+            ? 'PNG_STEGO_PIXEL_LIMIT'
+            : i.status === 'skipped'
+              ? 'NO_MATCHING_STEPS'
+              : i.status === 'idle'
+                ? 'UNPROCESSED'
+                : undefined,
     }));
     downloadBlob(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }),
       outputFolder + '.report.json');
@@ -844,6 +947,8 @@ export default function BatchImageWorkflowTool({
 
   const goTo = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   const hasResults = !!lastRunSig && !resultsAreStale && !running;
+  const hasDownloadableResults = hasResults && doneItems.length > 0;
+  const mobileNeedsReview = !readyCount || blockedCount > 0 || largePngBlockedCount > 0 || privacySkipped > 0;
   const historyButton = 'inline-flex items-center gap-1.5 rounded-lg border border-slate-500/20 px-2.5 py-1.5 text-xs font-semibold hover:bg-blue-500/10 disabled:opacity-40';
   return (
     <div className="space-y-4 pb-20 lg:pb-0">
@@ -859,7 +964,7 @@ export default function BatchImageWorkflowTool({
             <div className="min-w-0 flex-1 lg:w-64 lg:flex-none">
               <button
                 type="button"
-                disabled={running}
+                disabled={busy}
                 onClick={() => setWorkflowMenuOpen((v) => !v)}
                 aria-expanded={workflowMenuOpen}
                 aria-label={zh ? '切换已保存流程（按最近使用排序）' : 'Switch saved workflow'}
@@ -964,7 +1069,7 @@ export default function BatchImageWorkflowTool({
                                   </span>
                                 )}
                                 <span className="ml-auto shrink-0 font-mono text-[10px] text-slate-400">
-                                  {wf.steps.length} {zh ? '步' : 'steps'}
+                                  {wf.steps.length} {zh ? '步' : wf.steps.length === 1 ? 'step' : 'steps'}
                                 </span>
                               </div>
                               <p className="mt-0.5 truncate text-[10px] text-slate-500 dark:text-slate-400">
@@ -1020,14 +1125,15 @@ export default function BatchImageWorkflowTool({
                 ref={nameInputRef}
                 type="text"
                 maxLength={256}
+                disabled={busy}
                 value={workflowName}
                 onChange={(e) => setWorkflowName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && (steps.length || activeSavedWorkflow)) handleSaveCurrentWorkflow();
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && steps.length > 0 && !busy) handleSaveCurrentWorkflow();
                 }}
                 aria-label={zh ? '当前流程名称' : 'Workflow name'}
                 placeholder={zh ? '给当前流程命名，如：电商白底主图…' : 'Name this workflow…'}
-                className="w-full rounded-xl border border-slate-900/10 bg-white py-2 pl-8 pr-3 text-xs font-semibold text-slate-900 outline-none transition-colors focus:border-blue-500/50 dark:border-white/10 dark:bg-[#13151A] dark:text-white"
+                className="w-full rounded-xl border border-slate-900/10 bg-white py-2 pl-8 pr-3 text-xs font-semibold text-slate-900 outline-none transition-colors focus:border-blue-500/50 disabled:opacity-50 dark:border-white/10 dark:bg-[#13151A] dark:text-white"
               />
             </div>
 
@@ -1035,7 +1141,7 @@ export default function BatchImageWorkflowTool({
               <button
                 type="button"
                 onClick={handleSaveCurrentWorkflow}
-                disabled={steps.length === 0 && !activeSavedWorkflow}
+                disabled={steps.length === 0 || busy}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-45 ${
                   isCurrentDirty
                     ? 'bg-blue-600 text-white hover:bg-blue-700'
@@ -1057,9 +1163,10 @@ export default function BatchImageWorkflowTool({
               {activeSavedWorkflow && (
                 <button
                   type="button"
+                  disabled={steps.length === 0 || busy}
                   onClick={handleSaveAsNewWorkflow}
                   title={zh ? '保留原流程，另存为一条新的自定义流程' : 'Save as a new workflow copy'}
-                  className="inline-flex items-center gap-1 rounded-xl border border-slate-900/10 bg-white px-2.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-blue-500/40 hover:text-blue-600 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-300 dark:hover:text-blue-400"
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-900/10 bg-white px-2.5 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-blue-500/40 hover:text-blue-600 disabled:opacity-45 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-300 dark:hover:text-blue-400"
                 >
                   <CopyPlus className="h-3.5 w-3.5" />
                   <span>{zh ? '另存新流程' : 'Save As'}</span>
@@ -1069,10 +1176,11 @@ export default function BatchImageWorkflowTool({
               {activeSavedWorkflow && (
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={() => handleDeleteWorkflowById(activeSavedWorkflow.id)}
                   aria-label={zh ? '删除当前流程' : 'Delete current workflow'}
                   title={zh ? '删除当前流程' : 'Delete current workflow'}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/5 text-rose-500 transition-colors hover:bg-rose-500/15"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/5 text-rose-500 transition-colors hover:bg-rose-500/15 disabled:opacity-45"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -1101,8 +1209,10 @@ export default function BatchImageWorkflowTool({
           {zh ? '流程列表写入失败，修改未保存到列表。请检查存储空间，或导出 JSON 备份。'
             : 'Could not update saved workflows. Check storage space or export a JSON backup.'}
         </p>}
-        <WorkflowFiles key={activeWorkflowId} zh={zh} name={workflowName} steps={steps} disabled={running}
+        <WorkflowFiles key={activeWorkflowId} zh={zh} name={workflowName} steps={steps} disabled={busy}
           apply={workflow => {
+            setAllowFlatten(false);
+            setAllowSkipLargeStego(false);
             replace({ id: null, name: workflow.name, steps: workflow.steps });
             setExpandedStepIds({});
             setWorkflowMenuOpen(false);
@@ -1135,7 +1245,7 @@ export default function BatchImageWorkflowTool({
                   <button
                     key={item.type}
                     type="button"
-                    disabled={running}
+                    disabled={busy}
                     onClick={() => addStep(item.type)}
                     className={`group inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-all active:scale-[0.98] disabled:opacity-45 ${
                       active
@@ -1178,7 +1288,7 @@ export default function BatchImageWorkflowTool({
               {steps.length > 0 && (
                 <button
                   type="button"
-                  disabled={running}
+                  disabled={busy}
                   onClick={clearAllSteps}
                   className="text-xs font-medium text-slate-400 transition-colors hover:text-rose-500 disabled:opacity-35 dark:text-slate-500 dark:hover:text-rose-400"
                 >
@@ -1188,12 +1298,41 @@ export default function BatchImageWorkflowTool({
             </div>
 
             {steps.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-900/15 bg-well-light/40 px-4 py-8 text-center dark:border-white/15 dark:bg-well-dark/30">
+              <div className="rounded-xl border border-dashed border-slate-900/15 bg-well-light/40 px-4 py-6 text-center dark:border-white/15 dark:bg-well-dark/30">
                 <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
                   {zh
-                    ? '流程为空。点击上方工具添加步骤，或从「我的流程」中选择已保存的流程。'
-                    : 'No steps yet. Add a tool above or choose a saved workflow from My Flows.'}
+                    ? '流程为空。点击上方工具添加步骤，或一键套用下方常用模板：'
+                    : 'No steps yet. Add a tool above, or start from a 1-click template:'}
                 </p>
+                <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                  {DEFAULT_STARTER_WORKFLOWS.map((tpl) => {
+                    const existing = savedWorkflows.find((w) => w.id === tpl.id);
+                    const target = existing || tpl;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (existing) {
+                            handleSelectWorkflow(existing);
+                          } else {
+                            if (!canSwitch()) return;
+                            setAllowFlatten(false);
+                            setAllowSkipLargeStego(false);
+                            replace({ id: null, name: getDisplayWorkflowName(tpl), steps: cloneSteps(tpl.steps) });
+                            setExpandedStepIds({});
+                            setWorkflowMenuOpen(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-900/10 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:border-blue-500/45 hover:bg-blue-50/50 hover:text-blue-700 disabled:opacity-45 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-200 dark:hover:border-blue-400/45 dark:hover:text-blue-300"
+                      >
+                        <Sparkles className="h-3 w-3 shrink-0 text-violet-500" />
+                        <span>{getDisplayWorkflowName(target)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
               <div className="space-y-2">
@@ -1210,7 +1349,7 @@ export default function BatchImageWorkflowTool({
                     <div
                       key={step.id}
                       onDragOver={(e) => {
-                        if (running) return;
+                        if (busy) return;
                         e.preventDefault();
                         if (dragOverIndex !== index) setDragOverIndex(index);
                       }}
@@ -1219,7 +1358,7 @@ export default function BatchImageWorkflowTool({
                       }}
                       onDrop={(e) => {
                         e.preventDefault();
-                        if (!running && dragStepIndex !== null && dragStepIndex !== index) {
+                        if (!busy && dragStepIndex !== null && dragStepIndex !== index) {
                           moveStep(dragStepIndex, index);
                         }
                         setDragStepIndex(null);
@@ -1235,9 +1374,9 @@ export default function BatchImageWorkflowTool({
                     >
                       {/* Step Header Row ONLY is draggable so sliders & text inputs in expanded body NEVER trigger DnD */}
                       <div
-                        draggable={!running}
+                        draggable={!busy}
                         onDragStart={(e) => {
-                          if (running) {
+                          if (busy) {
                             e.preventDefault();
                             return;
                           }
@@ -1259,7 +1398,7 @@ export default function BatchImageWorkflowTool({
 
                         <button
                           type="button"
-                          disabled={running}
+                          disabled={busy}
                           onClick={() => updateStep(step.id, { enabled: !step.enabled })}
                           role="switch"
                           aria-checked={step.enabled}
@@ -1310,7 +1449,7 @@ export default function BatchImageWorkflowTool({
                           <button
                             type="button"
                             onClick={() => moveStep(index, index - 1)}
-                            disabled={running || index === 0}
+                            disabled={busy || index === 0}
                             aria-label={zh ? '上移' : 'Move up'}
                             className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-white/10 dark:hover:text-slate-200"
                           >
@@ -1319,7 +1458,7 @@ export default function BatchImageWorkflowTool({
                           <button
                             type="button"
                             onClick={() => moveStep(index, index + 1)}
-                            disabled={running || index === steps.length - 1}
+                            disabled={busy || index === steps.length - 1}
                             aria-label={zh ? '下移' : 'Move down'}
                             className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-white/10 dark:hover:text-slate-200"
                           >
@@ -1327,10 +1466,10 @@ export default function BatchImageWorkflowTool({
                           </button>
                           <button
                             type="button"
-                            disabled={running}
+                            disabled={busy}
                             onClick={() => removeStep(step.id)}
                             aria-label={zh ? '移除步骤' : 'Remove step'}
-                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-25"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -1341,10 +1480,10 @@ export default function BatchImageWorkflowTool({
                       {expanded && (
                         <div
                           className={`border-t border-slate-900/[0.06] px-3.5 pb-3.5 pt-3 dark:border-white/[0.06] ${
-                            running ? 'pointer-events-none opacity-60' : ''
+                            busy ? 'pointer-events-none opacity-60' : ''
                           }`}
                         >
-                          <fieldset disabled={running} className="min-w-0">
+                          <fieldset disabled={busy} className="min-w-0">
                           <StepConfigEditor
                             step={step}
                             locale={locale}
@@ -1439,6 +1578,7 @@ export default function BatchImageWorkflowTool({
                     <span className="text-slate-500 dark:text-slate-400">
                       {!selectedItem.width ? (selectedItem.width === 0 ? (zh ? '无法读取图片' : 'Cannot read image') : (zh ? '读取中…' : 'Reading…'))
                         : selectedPlan?.blocked ? (zh ? '动图已保护，当前显示原图' : 'Animation protected. Showing original.')
+                        : selectedPlan?.largePngBlocked ? (zh ? '超过 16.7MP 隐写扫描上限，当前显示原图' : 'Exceeds 16.7MP scan limit. Showing original.')
                         : !previewSteps.length ? (zh ? '无匹配步骤，显示原图' : 'No matching steps. Showing original.')
                         : previewError ? (zh ? '预览失败，显示原图。请检查参数或体积限制。' : 'Preview failed. Showing original. Check settings or size limit.')
                         : (zh ? '匹配 ' + previewSteps.length + ' 步' : previewSteps.length + (previewSteps.length === 1 ? ' matching step' : ' matching steps')) +
@@ -1524,7 +1664,7 @@ export default function BatchImageWorkflowTool({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={running}
+                      disabled={busy}
                       onClick={() => addInputRef.current?.click()}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-200"
                     >
@@ -1534,7 +1674,7 @@ export default function BatchImageWorkflowTool({
                     <button
                       type="button"
                       onClick={clearAllItems}
-                      disabled={running}
+                      disabled={busy}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-white px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-rose-500 disabled:opacity-40 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-400"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -1589,7 +1729,8 @@ export default function BatchImageWorkflowTool({
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
                             {item.width === 0 && item.status !== 'error' && <span className="text-rose-500">{zh ? '无法读取' : 'Unreadable'}</span>}
                             {plan.blocked && <span className="text-amber-600">{zh ? '动图保护 · 跳过' : 'Animation protected'}</span>}
-                            {!!item.width && !checking && !plan.ready && !plan.blocked && <span>{zh ? '无匹配，跳过' : 'No match · skipped'}</span>}
+                            {plan.largePngBlocked && <span className="text-amber-600">{zh ? '超 16.7MP 隐写上限 · 跳过' : '>16.7MP scan limit'}</span>}
+                            {!!item.width && !checking && !plan.ready && !plan.blocked && !plan.largePngBlocked && <span>{zh ? '无匹配，跳过' : 'No match · skipped'}</span>}
                             {plan.ready && (item.status === 'idle' || resultsAreStale) &&
                               <span>{zh ? '执行 ' + plan.active.length + ' 步' : plan.active.length + (plan.active.length === 1 ? ' step' : ' steps')}</span>}
                             {item.status === 'processing' && (
@@ -1631,7 +1772,7 @@ export default function BatchImageWorkflowTool({
                               e.stopPropagation();
                               removeItem(item.id);
                             }}
-                            disabled={running}
+                            disabled={busy}
                             className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-30"
                           >
                             <X className="h-3.5 w-3.5" />
@@ -1643,7 +1784,7 @@ export default function BatchImageWorkflowTool({
                 </div>
               </div>
 
-              {!running && <section className="zd-panel scroll-mt-20 space-y-2 p-4 text-xs" aria-live="polite">
+              {!running && <section ref={preflightSection} className="zd-panel scroll-mt-20 space-y-2 p-4 text-xs" aria-live="polite">
                 <h3 className="flex flex-wrap items-center justify-between gap-2 font-bold">
                   <span>{zh ? '执行前检查' : 'Preflight'}</span>
                   <span className="rounded-lg bg-violet-500/10 px-2 py-1 text-violet-700 dark:text-violet-300">
@@ -1654,27 +1795,41 @@ export default function BatchImageWorkflowTool({
                 {!checking && <div className="space-y-1.5 leading-relaxed text-slate-600 dark:text-slate-300">
                   {!steps.some(s => s.enabled) && <p>{zh ? '请至少启用一个步骤。' : 'Enable at least one step.'}</p>}
                   {skippedCount > 0 && <p>{zh ? skippedCount + ' 张未匹配任何步骤，将跳过且不导出。'
-                    : skippedCount + ' unmatched images will be skipped and excluded from export.'}</p>}
+                    : `${skippedCount} unmatched ${skippedCount === 1 ? 'image' : 'images'} will be skipped and excluded from export.`}</p>}
                   {unreadable > 0 && <p className="text-rose-600 dark:text-rose-400">{zh ? unreadable + ' 张无法读取，请检查文件。'
-                    : unreadable + ' unreadable images. Check the files.'}</p>}
+                    : `${unreadable} unreadable ${unreadable === 1 ? 'image' : 'images'}. Check the ${unreadable === 1 ? 'file' : 'files'}.`}</p>}
                   {conflicts > 0 && <p>{zh ? conflicts + ' 个重名文件已自动编号，保留全部结果。'
-                    : conflicts + ' naming conflicts resolved. All copies kept.'}</p>}
+                    : `${conflicts} naming ${conflicts === 1 ? 'conflict' : 'conflicts'} resolved. All copies kept.`}</p>}
                   {alphaRisk > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
                     ? alphaRisk + ' 张将输出 JPEG，透明区域可能变白。需要透明背景时请选择 PNG 或 WebP。'
-                    : alphaRisk + ' JPEG outputs may lose transparency. Use PNG or WebP to keep it.'}</p>}
+                    : `${alphaRisk} JPEG ${alphaRisk === 1 ? 'output' : 'outputs'} may lose transparency. Use PNG or WebP to keep it.`}</p>}
                   {privacySkipped > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
                     ? privacySkipped + ' 张仍会导出，但跳过了清除元数据或隐私打码。请核对执行条件。'
-                    : privacySkipped + ' outputs skip a metadata or redaction step. Check conditions before sharing.'}</p>}
+                    : `${privacySkipped} ${privacySkipped === 1 ? 'output skips' : 'outputs skip'} a metadata or redaction step. Check conditions before sharing.`}</p>}
                   {fallbackCount > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
                     ? fallbackCount + ' 张原格式不支持直接编码，将转为其他格式，请核对扩展名。'
-                    : fallbackCount + ' images need a different output format. Check the extensions.'}</p>}
+                    : `${fallbackCount} ${fallbackCount === 1 ? 'image needs' : 'images need'} a different output format. Check the ${fallbackCount === 1 ? 'extension' : 'extensions'}.`}</p>}
                   {shortened > 0 && <p>{zh ? shortened + ' 个过长文件名已缩短，扩展名与重名编号保留。'
-                    : shortened + ' long names shortened. Extensions and copy numbers are preserved.'}</p>}
-                  {animatedRisk > 0 && <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
-                    <p>{zh ? animatedRisk + ' 张动图执行当前流程会丢失动画，默认跳过。仅重命名可保留动画。'
-                      : animatedRisk + ' animated images would lose frames and are skipped by default. Rename only to keep animation.'}</p>
+                    : `${shortened} long ${shortened === 1 ? 'name' : 'names'} shortened. Extensions and copy numbers are preserved.`}</p>}
+                  {largePngAutoCount > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
+                    ? `${largePngAutoCount} 张超 16.7MP 静态 PNG 将跳过原始像素隐写扫描，改为清除容器元数据后继续执行后续处理。`
+                    : `${largePngAutoCount} >16.7MP still ${largePngAutoCount === 1 ? 'PNG skips' : 'PNGs skip'} raw stealth pixel scanning; container metadata is stripped before downstream transforms.`}</p>}
+                  {largePngStripOnlyCount > 0 && <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                    <p>{zh
+                      ? `${largePngStripOnlyCount} 张静态 PNG 超过 16,777,216 像素隐写扫描上限，仅清除元数据模式默认跳过。`
+                      : `${largePngStripOnlyCount} still ${largePngStripOnlyCount === 1 ? 'PNG exceeds' : 'PNGs exceed'} the 16,777,216-pixel stealth scan limit and ${largePngStripOnlyCount === 1 ? 'is' : 'are'} skipped by default in metadata-only mode.`}</p>
                     <label className="flex cursor-pointer items-center gap-2 font-semibold">
-                      <input type="checkbox" checked={allowFlatten} onChange={e => setAllowFlatten(e.target.checked)} />
+                      <input type="checkbox" disabled={busy} checked={allowSkipLargeStego}
+                        onChange={e => setAllowSkipLargeStego(e.target.checked)} />
+                      {zh ? '跳过超大图隐写扫描，仅清除常规容器元数据并导出'
+                        : 'Skip stealth pixel scan on >16.7MP PNGs (strip container metadata only)'}
+                    </label>
+                  </div>}
+                  {animatedRisk > 0 && <div className="space-y-2 rounded-lg bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                    <p>{zh ? animatedRisk + ' 张动图执行当前流程会丢失动画，默认跳过。仅重命名或动图 PNG/WebP 仅去元数据可保留动画。'
+                      : `${animatedRisk} animated ${animatedRisk === 1 ? 'image' : 'images'} would lose frames and ${animatedRisk === 1 ? 'is' : 'are'} skipped by default. Rename-only (or metadata-only on APNG/WebP) keeps animation.`}</p>
+                    <label className="flex cursor-pointer items-center gap-2 font-semibold">
+                      <input type="checkbox" disabled={busy} checked={allowFlatten} onChange={e => setAllowFlatten(e.target.checked)} />
                       {zh ? '允许将这些动图导出为静态图' : 'Export these animations as still images'}
                     </label>
                   </div>}
@@ -1755,18 +1910,21 @@ export default function BatchImageWorkflowTool({
                     </div>
                     {cleanedPngs > 0 && <p>{zh
                       ? `${cleanedPngs} 张 PNG 已清除已知隐写信息并通过复检。`
-                      : `Known stealth data removed and rechecked in ${cleanedPngs} PNG files.`}</p>}
+                      : `Known stealth data removed and rechecked in ${cleanedPngs} PNG ${cleanedPngs === 1 ? 'file' : 'files'}.`}</p>}
+                    {skippedLimitPngs > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
+                      ? `${skippedLimitPngs} 张超 16.7MP PNG 已清理容器元数据，未进行原始像素隐写扫描。`
+                      : `${skippedLimitPngs} >16.7MP ${skippedLimitPngs === 1 ? 'PNG' : 'PNGs'} had container metadata removed without raw pixel stealth scanning.`}</p>}
                     {unscannedAnimations > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
                       ? `${unscannedAnimations} 张动态 PNG 仅清理了常规元数据，未检查帧内隐写。`
-                      : `${unscannedAnimations} animated PNGs had metadata removed without scanning frames for stealth data.`}</p>}
+                      : `${unscannedAnimations} animated ${unscannedAnimations === 1 ? 'PNG' : 'PNGs'} had metadata removed without scanning frames for stealth data.`}</p>}
                     {pending > 0 && <p>{zh ? '已停止，未处理 ' + pending + ' 张' : 'Stopped with ' + pending + ' unprocessed'}</p>}
                     {doneItems.length > 0 && <p>{formatBytes(totalOrigBytes)} → {formatBytes(totalOutBytes)} · {
                       saved < 0 ? (zh ? '增加 ' : 'Added ') : (zh ? '节省 ' : 'Saved ')}{formatBytes(Math.abs(saved))}</p>}
                     {missed > 0 && <p className="text-amber-700 dark:text-amber-300">{zh
                       ? missed + ' 张未达到体积要求，已列为失败。' : missed + ' failed to meet the size limit.'}</p>}
                     {(pending > 0 || failed.some(i => i.width)) &&
-                      <button type="button" onClick={() => void handleRunBatch(true)}
-                        className="rounded-lg bg-violet-500/10 px-3 py-2 font-semibold text-violet-700 dark:text-violet-300">
+                      <button type="button" disabled={zipping} onClick={() => void handleRunBatch(true)}
+                        className="rounded-lg bg-violet-500/10 px-3 py-2 font-semibold text-violet-700 disabled:opacity-45 dark:text-violet-300">
                         {zh ? '仅重试失败和未完成项' : 'Retry failed and unfinished'}
                       </button>}
                     {failed.length > 0 && <div className="max-h-32 space-y-1 overflow-auto break-all text-rose-600 dark:text-rose-400">
@@ -1885,21 +2043,22 @@ export default function BatchImageWorkflowTool({
           </button>
           <button type="button" disabled={checking || zipping}
             className={'inline-flex min-h-10 items-center justify-center gap-1 rounded-xl px-3 font-bold text-white disabled:opacity-50 ' +
-              (running ? 'bg-rose-600' : hasResults ? 'bg-emerald-600' : 'bg-blue-600')}
+              (running ? 'bg-rose-600' : hasDownloadableResults ? 'bg-emerald-600' : 'bg-blue-600')}
             onClick={() => {
-              if (!items.length) return uploadSection.current?.querySelector('input')?.click();
+              if (!items.length) return uploadSection.current?.querySelector<HTMLInputElement>('input[type=file]')?.click();
               if (running) { cancelRef.current = true; return; }
               if (hasResults) return goTo(actionSection.current);
-              if (!readyCount || animatedRisk || privacySkipped || alphaRisk || fallbackCount) {
-                return goTo(actionSection.current?.previousElementSibling as HTMLElement | null);
+              if (mobileNeedsReview) {
+                return goTo(preflightSection.current);
               }
               void handleRunBatch();
               goTo(actionSection.current);
             }}>
             {!items.length ? (zh ? '添加图片' : 'Add images') : running ? (zh ? '停止' : 'Stop batch')
-              : hasResults ? (zh ? '查看结果' : 'Results')
+              : hasDownloadableResults ? (zh ? '查看结果' : 'Results')
+              : hasResults ? (zh ? '查看报告' : 'Report')
               : checking ? (zh ? '检查中' : 'Checking')
-              : !readyCount || animatedRisk || privacySkipped || alphaRisk || fallbackCount
+              : mobileNeedsReview
                 ? (zh ? '查看检查项' : 'Review')
                 : (zh ? '开始处理' : 'Start') + ' (' + readyCount + ')'}
           </button>

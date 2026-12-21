@@ -240,6 +240,10 @@ export interface SavedWorkflowPreset {
   steps: WorkflowStep[];
 }
 
+export const MAX_STEGO_SCAN_PIXELS = 16_777_216;
+
+export type BatchPngPrivacyStatus = PngPrivacyCheck | 'skipped-limit';
+
 export interface BatchImageOutput {
   blob: Blob;
   filename: string;
@@ -251,7 +255,7 @@ export interface BatchImageOutput {
   outputSize: number;
   mime: string;
   losslessPassThrough: boolean;
-  pngPrivacy?: PngPrivacyCheck;
+  pngPrivacy?: BatchPngPrivacyStatus;
   skippedHeavySteps?: boolean;
 }
 
@@ -262,10 +266,14 @@ export interface WorkflowRunOptions {
   fileKey?: string;
   /** When true, skip uncached heavy ML/CV steps during automatic preview (returns skippedHeavySteps=true) */
   skipUncachedHeavy?: boolean;
+  /** Allow stripping container metadata only when a static PNG exceeds 16.7MP in strip-only pipelines */
+  allowSkipLargeStego?: boolean;
   /** Optional progress callback for heavy steps like local AI cutout */
   onStepProgress?: (stageText: string, percent?: number) => void;
   locale?: 'zh' | 'en';
 }
+
+const PNG_SCRUB_META = new WeakMap<Blob, { lossless: boolean; check: PngPrivacyCheck }>();
 
 export const HEAVY_STEP_TYPES: ReadonlySet<WorkflowStepType> = new Set([
   'aiBgRemove',
@@ -763,7 +771,11 @@ export function serializeStepsForCompare(steps: WorkflowStep[]): string {
 }
 
 export function cloneSteps(steps: WorkflowStep[]): WorkflowStep[] {
-  return steps.map((s) => ({ ...s, id: makeStepId(s.type) }));
+  return steps.map((s) => ({
+    ...s,
+    ...(s.rules ? { rules: s.rules.map((r) => ({ ...r })) } : {}),
+    id: makeStepId(s.type),
+  }));
 }
 
 export function getStepSummary(step: WorkflowStep, locale: 'zh' | 'en'): string {
@@ -1640,6 +1652,7 @@ async function encodeCanvasWithTarget(
       if (ctx) {
         const rgba = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height).data;
         for (const cnum of [128, 64, 32, 16]) {
+          await yieldFrame();
           try {
             const encoded = UPNG.encode(
               [rgba.buffer],
@@ -1684,16 +1697,21 @@ async function encodeCanvasWithTarget(
 
     // If even minimum quality/palette still exceeds maxSizeKb, gently downscale until target KB is honored
     if (maxBytes > 0 && bestBlob.size > maxBytes) {
-      // Round the short edge first. Even a one-pixel rounding error on that
-      // axis can noticeably distort a very wide banner or long screenshot.
+      // Round the short edge first to preserve long-strip aspect ratios, while enforcing a proportional
+      // minimum floor (longEdge >= min(origLongEdge, 64), shortEdge >= 1) so normal photos hit
+      // SIZE_LIMIT_UNREACHABLE instead of being crushed to unreadable tiny smudges.
       const shortEdge = Math.min(targetCanvas.width, targetCanvas.height);
+      const longEdge = Math.max(targetCanvas.width, targetCanvas.height);
+      const minLongEdge = Math.min(longEdge, 64);
+      const minShortEdge = Math.max(1, Math.ceil((minLongEdge / longEdge) * shortEdge));
       let nextEdge = shortEdge;
-      for (let pass = 0; pass < 24 && nextEdge > 1 && bestBlob.size > maxBytes; pass++) {
+      for (let pass = 0; pass < 24 && nextEdge > minShortEdge && bestBlob.size > maxBytes; pass++) {
+        await yieldFrame();
         const factor = 0.78 * Math.pow(0.76, pass);
-        nextEdge = Math.max(1, Math.min(nextEdge - 1, Math.round(shortEdge * factor)));
+        nextEdge = Math.max(minShortEdge, Math.min(nextEdge - 1, Math.round(shortEdge * factor)));
         const scale = nextEdge / shortEdge;
-        const sw = Math.round(targetCanvas.width * scale);
-        const sh = Math.round(targetCanvas.height * scale);
+        const sw = Math.max(1, Math.round(targetCanvas.width * scale));
+        const sh = Math.max(1, Math.round(targetCanvas.height * scale));
         const scaled = document.createElement('canvas');
         scaled.width = sw;
         scaled.height = sh;
@@ -1798,11 +1816,12 @@ export function formatWorkflowFilenameFromSteps(
 }
 
 export function plannedFilename(file: File, index: number, steps: WorkflowStep[]) {
-  const mime = resolveOutputMimeFromSteps(file, steps);
-  const name = formatWorkflowFilenameFromSteps(file.name, index, mime, steps);
-  if (!steps.every(s => s.type === 'rename')) return name;
+  const active = steps.filter((s) => s.enabled);
+  const mime = resolveOutputMimeFromSteps(file, active);
+  const name = formatWorkflowFilenameFromSteps(file.name, index, mime, active);
+  if (!active.every(s => s.type === 'rename')) return name;
   const dot = file.name.lastIndexOf('.');
-  return sanitizeFilename(steps.length
+  return sanitizeFilename(active.length
     ? name.slice(0, name.lastIndexOf('.')) + (dot > 0 ? file.name.slice(dot) : '')
     : file.name);
 }
@@ -1858,22 +1877,6 @@ export async function runImageWorkflowOnFile(
           ? 'image/jpeg'
           : null;
 
-  // Detect PNG by signature as well, including files with an incorrect extension.
-  let png: Awaited<ReturnType<typeof scrubWorkflowPng>> | undefined;
-  if (hasStripStep) {
-    const header = new Uint8Array(await new Response(file.slice(0, 12)).arrayBuffer());
-    if (detectImageFormat(header) === 'png') {
-      try {
-        png = await scrubWorkflowPng(file);
-      } catch (error) {
-        const tooLarge = error instanceof Error && error.message === 'PIXEL_LIMIT';
-        throw new Error(options.locale === 'en'
-          ? (tooLarge ? 'PNG exceeds the 16,777,216-pixel scan limit. No output saved.' : 'PNG privacy check failed. No output saved.')
-          : (tooLarge ? 'PNG 超过隐写检测上限（16,777,216 像素），未导出。' : 'PNG 隐写检查未通过，未导出。'));
-      }
-    }
-  }
-
   const stripOnly =
     pixelSteps.length === 0 &&
     hasStripStep &&
@@ -1881,13 +1884,57 @@ export async function runImageWorkflowOnFile(
     inputMimeNorm !== null &&
     (!convertStep || convertStep.format === 'original' || convertStep.format === inputMimeNorm);
 
-  if (stripOnly) {
-    const decoded = await decodeImageSource(png?.blob ?? file);
-    const origW = decoded.width;
-    const origH = decoded.height;
-    decoded.close();
+  // Detect PNG by signature as well, including files with an incorrect extension.
+  let png: Awaited<ReturnType<typeof scrubWorkflowPng>> | undefined;
+  let pngPrivacyStatus: BatchPngPrivacyStatus | undefined;
+  if (hasStripStep) {
+    const header = new Uint8Array(await new Response(file.slice(0, 12)).arrayBuffer());
+    if (detectImageFormat(header) === 'png') {
+      const pngCacheKey = options.fileKey ? `png::${options.fileKey}` : '';
+      const cachedPngBlob = pngCacheKey && options.heavyCache ? options.heavyCache.get(pngCacheKey) : undefined;
+      const cachedPngMeta = cachedPngBlob ? PNG_SCRUB_META.get(cachedPngBlob) : undefined;
+      if (cachedPngBlob && cachedPngMeta) {
+        png = { blob: cachedPngBlob, lossless: cachedPngMeta.lossless, check: cachedPngMeta.check };
+        pngPrivacyStatus = png.check;
+      } else {
+        try {
+          png = await scrubWorkflowPng(file);
+          pngPrivacyStatus = png.check;
+          if (pngCacheKey && options.heavyCache) {
+            if (options.heavyCache.size >= 24) {
+              const oldest = options.heavyCache.keys().next().value;
+              if (oldest !== undefined) options.heavyCache.delete(oldest);
+            }
+            PNG_SCRUB_META.set(png.blob, { lossless: png.lossless, check: png.check });
+            options.heavyCache.set(pngCacheKey, png.blob);
+          }
+        } catch (error) {
+          const tooLarge = error instanceof Error && error.message === 'PIXEL_LIMIT';
+          if (tooLarge && (!stripOnly || options.allowSkipLargeStego)) {
+            const containerScrubbed = await scrubImageMetadata(file);
+            png = {
+              blob: containerScrubbed.blob,
+              lossless: containerScrubbed.lossless,
+              check: 'no-marker',
+            };
+            pngPrivacyStatus = 'skipped-limit';
+          } else {
+            throw new Error(options.locale === 'en'
+              ? (tooLarge ? 'PNG exceeds the 16,777,216-pixel scan limit. No output saved.' : 'PNG privacy check failed. No output saved.')
+              : (tooLarge ? 'PNG 超过隐写检测上限（16,777,216 像素），未导出。' : 'PNG 隐写检查未通过，未导出。'));
+          }
+        }
+      }
+    }
+  }
 
+  if (stripOnly) {
     const scrubbed = png ?? await scrubImageMetadata(file);
+    const decodedOut = await decodeImageSource(scrubbed.blob);
+    const outW = decodedOut.width;
+    const outH = decodedOut.height;
+    decodedOut.close();
+
     const actualMime = scrubbed.blob.type || outputMime;
     const actualFilename = formatWorkflowFilenameFromSteps(
       file.name,
@@ -1898,15 +1945,15 @@ export async function runImageWorkflowOnFile(
     return {
       blob: scrubbed.blob,
       filename: actualFilename,
-      width: origW,
-      height: origH,
-      originalWidth: origW,
-      originalHeight: origH,
+      width: outW,
+      height: outH,
+      originalWidth: outW,
+      originalHeight: outH,
       originalSize: file.size,
       outputSize: scrubbed.blob.size,
       mime: actualMime,
       losslessPassThrough: scrubbed.lossless,
-      pngPrivacy: png?.check,
+      pngPrivacy: pngPrivacyStatus,
     };
   }
 
@@ -2111,7 +2158,7 @@ export async function runImageWorkflowOnFile(
       outputSize: encoded.blob.size,
       mime: encoded.blob.type || outputMime,
       losslessPassThrough: false,
-      pngPrivacy: png?.check,
+      pngPrivacy: pngPrivacyStatus,
       skippedHeavySteps,
     };
   } finally {

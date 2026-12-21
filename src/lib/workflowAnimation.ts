@@ -29,6 +29,7 @@ async function animatedGif(file: File, data: Uint8Array) {
   while (pos < file.size) {
     const tag = await byte();
     if (tag === 0x3b) return false;
+    if (tag === 0x00) continue;
     if (tag === 0x2c) {
       if (++frames > 1) return true;
       pos += 8;
@@ -62,9 +63,12 @@ export async function hasAnimation(file: File): Promise<boolean> {
     if (ascii(data, 4, 4) === 'ftyp') return isImageSequence(data);
     if (ascii(data, 0, 3) === 'GIF') return await animatedGif(file, data);
     if (ascii(data, 8, 4) === 'WEBP') {
-      return ascii(data, 12, 4) === 'VP8X' && !!(data[20] & 2);
+      if (ascii(data, 12, 4) !== 'VP8X') return false;
+      if (data.length <= 20) return true;
+      return !!(data[20] & 2);
     }
     if (ascii(data, 1, 3) !== 'PNG') return false;
+    if (file.size < 33) return true;
     let offset = 0;
     let pos = 8;
     while (pos + 8 <= file.size) {
@@ -73,12 +77,15 @@ export async function hasAnimation(file: File): Promise<boolean> {
         data = await readPart(file, pos, 4096);
       }
       const i = pos - offset;
+      if (i + 8 > data.length) return true;
       const tag = ascii(data, i + 4, 4);
       if (tag === 'acTL') return true;
       if (tag === 'IDAT' || tag === 'IEND') return false;
-      pos += 12 + new DataView(data.buffer).getUint32(i);
+      const len = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(i);
+      if (pos + 12 + len > file.size) return true;
+      pos += 12 + len;
     }
-    return false;
+    return true;
   } catch {
     // If the header is unreadable, require consent before flattening.
     return true;
