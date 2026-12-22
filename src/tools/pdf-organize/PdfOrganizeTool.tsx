@@ -4,6 +4,8 @@ import JSZip from 'jszip';
 import {
   Archive,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FilePlus2,
   GripVertical,
@@ -315,6 +317,16 @@ export default function PdfOrganizeTool({
             const entry = entries[pos];
             const pageNum = entry.pageIndex + 1;
             if (pageNum < 1 || pageNum > pdfDoc.numPages) continue;
+            const pageObj = await pdfDoc.getPage(pageNum);
+            let pageW = 595.28;
+            let pageH = 841.89;
+            try {
+              const vp = pageObj.getViewport({ scale: 1 });
+              pageW = Math.max(72, vp.width);
+              pageH = Math.max(72, vp.height);
+            } finally {
+              pageObj.cleanup();
+            }
             const { canvas } = await renderPdfPageToCanvas(pdfDoc, pageNum, 2.0, 2200);
             try {
               const jpgBlob = await new Promise<Blob>((resolve, reject) => {
@@ -325,8 +337,6 @@ export default function PdfOrganizeTool({
                 );
               });
               const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
-              const pageW = Math.max(72, Math.round(canvas.width / 2));
-              const pageH = Math.max(72, Math.round(canvas.height / 2));
               preparedPages[pos] = {
                 kind: 'raster',
                 jpgBytes,
@@ -425,7 +435,11 @@ export default function PdfOrganizeTool({
     setInfoNotice(null);
     try {
       const blob = await buildPdfFromEntries(subset, setExportProgress);
-      downloadBlob(blob, `zerodrop-pages-${rangeText.replace(/\s+/g, '')}.pdf`);
+      const safeRange =
+        rangeText
+          .replace(/[^0-9,-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'selection';
+      downloadBlob(blob, `zerodrop-pages-${safeRange}.pdf`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -442,48 +456,98 @@ export default function PdfOrganizeTool({
     setInfoNotice(null);
     try {
       const zip = new JSZip();
-      // Cache parsed source PDFDocument ONCE per sourceId instead of re-parsing the entire PDF per page!
+      // Cache parsed source PDFDocument and PDF.js render proxy ONCE per sourceId instead of re-opening per page!
       const parsedCache = new Map<string, PDFDocument | null>();
-      for (let i = 0; i < pages.length; i++) {
-        const entry = pages[i];
-        let srcDoc = parsedCache.get(entry.sourceId);
-        if (srcDoc === undefined) {
-          const bytes = sourceMapRef.current.get(entry.sourceId);
-          if (!bytes) continue;
-          try {
-            const loaded = await PDFDocument.load(bytes, {
-              ignoreEncryption: false,
-              throwOnInvalidObject: false,
-            });
-            srcDoc = loaded.isEncrypted ? null : loaded;
-          } catch {
-            srcDoc = null;
-          }
-          parsedCache.set(entry.sourceId, srcDoc);
-        }
-        let wroteVector = false;
-        if (srcDoc) {
-          try {
-            const singleDoc = await PDFDocument.create();
-            const [copied] = await singleDoc.copyPages(srcDoc, [entry.pageIndex]);
-            if (entry.rotation !== 0) {
-              const nativeRot = copied.getRotation().angle;
-              copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+      const renderCache = new Map<string, Awaited<ReturnType<typeof openPdfForRender>>>();
+      try {
+        for (let i = 0; i < pages.length; i++) {
+          const entry = pages[i];
+          let srcDoc = parsedCache.get(entry.sourceId);
+          if (srcDoc === undefined) {
+            const bytes = sourceMapRef.current.get(entry.sourceId);
+            if (!bytes) continue;
+            try {
+              const loaded = await PDFDocument.load(bytes, {
+                ignoreEncryption: false,
+                throwOnInvalidObject: false,
+              });
+              srcDoc = loaded.isEncrypted ? null : loaded;
+            } catch {
+              srcDoc = null;
             }
-            singleDoc.addPage(copied);
-            const singleBytes = await singleDoc.save({ useObjectStreams: false });
-            zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
-            wroteVector = true;
-          } catch {
-            wroteVector = false;
+            parsedCache.set(entry.sourceId, srcDoc);
           }
+          let wroteVector = false;
+          if (srcDoc) {
+            try {
+              const singleDoc = await PDFDocument.create();
+              const [copied] = await singleDoc.copyPages(srcDoc, [entry.pageIndex]);
+              if (entry.rotation !== 0) {
+                const nativeRot = copied.getRotation().angle;
+                copied.setRotation(degrees((nativeRot + entry.rotation) % 360));
+              }
+              singleDoc.addPage(copied);
+              const singleBytes = await singleDoc.save({ useObjectStreams: false });
+              zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
+              wroteVector = true;
+            } catch {
+              wroteVector = false;
+            }
+          }
+          if (!wroteVector) {
+            const bytes = sourceMapRef.current.get(entry.sourceId);
+            if (!bytes) continue;
+            let renderDoc = renderCache.get(entry.sourceId);
+            if (!renderDoc) {
+              renderDoc = await openPdfForRender(bytes);
+              renderCache.set(entry.sourceId, renderDoc);
+            }
+            const pageNum = entry.pageIndex + 1;
+            if (pageNum >= 1 && pageNum <= renderDoc.numPages) {
+              const pageObj = await renderDoc.getPage(pageNum);
+              let pageW = 595.28;
+              let pageH = 841.89;
+              try {
+                const vp = pageObj.getViewport({ scale: 1 });
+                pageW = Math.max(72, vp.width);
+                pageH = Math.max(72, vp.height);
+              } finally {
+                pageObj.cleanup();
+              }
+              const { canvas } = await renderPdfPageToCanvas(renderDoc, pageNum, 2.0, 2200);
+              let jpgBytes: Uint8Array;
+              try {
+                const jpgBlob = await new Promise<Blob>((resolve, reject) => {
+                  canvas.toBlob(
+                    (b) => (b ? resolve(b) : reject(new Error('Raster fallback encode failed'))),
+                    'image/jpeg',
+                    0.9
+                  );
+                });
+                jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+              } finally {
+                canvas.width = 0;
+                canvas.height = 0;
+              }
+              const singleDoc = await PDFDocument.create();
+              const embedded = await singleDoc.embedJpg(jpgBytes);
+              const outPage = singleDoc.addPage([pageW, pageH]);
+              outPage.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
+              if (entry.rotation !== 0) {
+                outPage.setRotation(degrees(entry.rotation % 360));
+              }
+              const singleBytes = await singleDoc.save({ useObjectStreams: false });
+              zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBytes);
+            }
+          }
+          setExportProgress(Math.round(((i + 1) / pages.length) * 90));
+          if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
         }
-        if (!wroteVector) {
-          const singleBlob = await buildPdfFromEntries([entry]);
-          zip.file(`page-${String(i + 1).padStart(3, '0')}.pdf`, singleBlob);
+      } finally {
+        for (const doc of renderCache.values()) {
+          await doc.destroy().catch(() => {});
         }
-        setExportProgress(Math.round(((i + 1) / pages.length) * 90));
-        if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
+        renderCache.clear();
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       setExportProgress(100);
@@ -744,7 +808,31 @@ export default function PdfOrganizeTool({
                 )}
                 <span>#{idx + 1}</span>
               </button>
-              <GripVertical className="h-4 w-4 cursor-grab text-slate-400 active:cursor-grabbing" />
+              <div className="flex items-center gap-0.5">
+                {pages.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => handleDropReorder(idx, idx - 1)}
+                      title={locale === 'zh' ? '前移一页' : 'Move earlier'}
+                      className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === pages.length - 1}
+                      onClick={() => handleDropReorder(idx, idx + 1)}
+                      title={locale === 'zh' ? '后移一页' : 'Move later'}
+                      className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
+                <GripVertical className="h-4 w-4 cursor-grab text-slate-400 active:cursor-grabbing" />
+              </div>
             </div>
 
             {/* Thumbnail Preview */}

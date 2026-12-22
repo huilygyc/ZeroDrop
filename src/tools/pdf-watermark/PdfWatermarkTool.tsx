@@ -35,11 +35,19 @@ import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles'
 
 type TabMode = 'watermark' | 'export-images';
 
-const WATERMARK_PRESETS = [
-  'CONFIDENTIAL · DO NOT DISTRIBUTE',
+const WATERMARK_PRESETS_ZH = [
   '仅供办理业务使用 · 他用无效',
   '仅供入职/实名核验使用 · 复印无效',
+  'CONFIDENTIAL · DO NOT DISTRIBUTE',
+  '内部审阅草稿 · 请勿外传',
+  '🔒 ZeroDrop 核验副本',
+];
+
+const WATERMARK_PRESETS_EN = [
+  'CONFIDENTIAL · DO NOT DISTRIBUTE',
+  'FOR VERIFICATION USE ONLY',
   'DRAFT · INTERNAL REVIEW ONLY',
+  'DO NOT COPY · AUTHORIZED USE ONLY',
   '🔒 ZeroDrop Verified Copy',
 ];
 
@@ -51,6 +59,7 @@ interface ExportedPageImage {
   blob: Blob;
   width: number;
   height: number;
+  format: 'png' | 'jpg';
 }
 
 export default function PdfWatermarkTool({
@@ -87,7 +96,10 @@ export default function PdfWatermarkTool({
 
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const basePageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseRenderScaleRef = useRef<number>(1.35);
   const exportedUrlsRef = useRef<string[]>([]);
+  const runSeqRef = useRef<number>(0);
+  const unmountedRef = useRef<boolean>(false);
 
   const releaseBaseCanvas = () => {
     if (basePageCanvasRef.current) {
@@ -95,10 +107,17 @@ export default function PdfWatermarkTool({
       basePageCanvasRef.current.height = 0;
       basePageCanvasRef.current = null;
     }
+    if (previewCanvasRef.current) {
+      previewCanvasRef.current.width = 0;
+      previewCanvasRef.current.height = 0;
+    }
   };
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    runSeqRef.current += 1;
     for (const u of exportedUrlsRef.current) URL.revokeObjectURL(u);
+    exportedUrlsRef.current = [];
     releaseBaseCanvas();
   });
 
@@ -150,7 +169,7 @@ export default function PdfWatermarkTool({
     ctx.clearRect(0, 0, out.width, out.height);
     ctx.drawImage(base, 0, 0);
 
-    // Match the exact scale factor (base was rendered at scale 1.35)
+    // Match the exact effective render scale of the base canvas (handles maxSidePx clamping on large pages)
     const config: DiagonalWatermarkConfig = {
       text: wmText,
       fontSize,
@@ -159,7 +178,7 @@ export default function PdfWatermarkTool({
       color,
       spacing,
     };
-    drawDiagonalWatermarkOnContext(ctx, out.width, out.height, config, 1.35);
+    drawDiagonalWatermarkOnContext(ctx, out.width, out.height, config, baseRenderScaleRef.current);
   }, [angle, color, fontSize, opacity, spacing, wmText]);
 
   const paintCompositePreviewRef = useRef(paintCompositePreview);
@@ -173,9 +192,18 @@ export default function PdfWatermarkTool({
       try {
         const doc = await openPdfForRender(rawBytes);
         let canvas: HTMLCanvasElement | null = null;
+        let effectiveScale = 1.35;
         try {
+          const page = await doc.getPage(previewPageNum);
+          let pagePtWidth = 595.28;
+          try {
+            pagePtWidth = Math.max(1, page.getViewport({ scale: 1 }).width);
+          } finally {
+            page.cleanup();
+          }
           const rendered = await renderPdfPageToCanvas(doc, previewPageNum, 1.35, 2200);
           canvas = rendered.canvas;
+          effectiveScale = canvas.width / pagePtWidth;
         } finally {
           await doc.destroy();
         }
@@ -188,6 +216,7 @@ export default function PdfWatermarkTool({
         }
         releaseBaseCanvas();
         basePageCanvasRef.current = canvas;
+        baseRenderScaleRef.current = effectiveScale;
         paintCompositePreviewRef.current();
       } catch (err) {
         if (!cancelled) {
@@ -211,6 +240,65 @@ export default function PdfWatermarkTool({
     return () => cancelAnimationFrame(rafId);
   }, [activeTab, paintCompositePreview]);
 
+  const buildWatermarkedPdfBlob = async (
+    onProgress?: (pct: number, label: string) => void
+  ): Promise<Blob | null> => {
+    if (!rawBytes || !file || !wmText.trim()) return null;
+    const mySeq = ++runSeqRef.current;
+    const isStale = () => unmountedRef.current || runSeqRef.current !== mySeq;
+
+    const { pdfDoc } = await loadEditablePdfDocument(rawBytes);
+    if (isStale()) return null;
+    const pages = pdfDoc.getPages();
+    const total = pages.length;
+
+    const config: DiagonalWatermarkConfig = {
+      text: wmText,
+      fontSize,
+      opacity,
+      angle,
+      color,
+      spacing,
+    };
+
+    // Cache PNG overlays per unique visual page size (most PDFs share identical page dimensions!)
+    const overlayCache = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
+
+    for (let i = 0; i < total; i++) {
+      if (isStale()) return null;
+      const label = replaceTemplate(t.tools.pdfWatermark.applyingPage, {
+        current: i + 1,
+        total,
+      });
+      onProgress?.(Math.round((i / Math.max(1, total)) * 90) + 5, label);
+      const page = pages[i];
+      const { width, height } = getVisualPageSize(page);
+      const dimKey = `${Math.round(width)}x${Math.round(height)}`;
+
+      let embeddedWatermark = overlayCache.get(dimKey);
+      if (!embeddedWatermark) {
+        const pngBytes = await generateWatermarkOverlayPng(width, height, config);
+        if (isStale()) return null;
+        embeddedWatermark = await pdfDoc.embedPng(pngBytes);
+        overlayCache.set(dimKey, embeddedWatermark);
+      }
+
+      drawImageInVisualCoords(page, embeddedWatermark, {
+        x: 0,
+        y: 0,
+        width,
+        height,
+      });
+
+      onProgress?.(Math.round(((i + 1) / Math.max(1, total)) * 95), label);
+    }
+
+    if (isStale()) return null;
+    const outBytes = await pdfDoc.save({ useObjectStreams: true });
+    if (isStale()) return null;
+    return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+  };
+
   const handleApplyWatermark = async () => {
     if (!rawBytes || !file) return;
     setBusy(true);
@@ -218,63 +306,33 @@ export default function PdfWatermarkTool({
     setError(null);
 
     try {
-      const { pdfDoc } = await loadEditablePdfDocument(rawBytes);
-      const pages = pdfDoc.getPages();
-      const total = pages.length;
-
-      const config: DiagonalWatermarkConfig = {
-        text: wmText,
-        fontSize,
-        opacity,
-        angle,
-        color,
-        spacing,
-      };
-
-      // Cache PNG overlays per unique visual page size (most PDFs share identical page dimensions!)
-      const overlayCache = new Map<string, Awaited<ReturnType<typeof pdfDoc.embedPng>>>();
-
-      for (let i = 0; i < total; i++) {
-        setProgressLabel(
-          replaceTemplate(t.tools.pdfWatermark.applyingPage, {
-            current: i + 1,
-            total,
-          })
-        );
-        const page = pages[i];
-        const { width, height } = getVisualPageSize(page);
-        const dimKey = `${Math.round(width)}x${Math.round(height)}`;
-
-        let embeddedWatermark = overlayCache.get(dimKey);
-        if (!embeddedWatermark) {
-          const pngBytes = await generateWatermarkOverlayPng(width, height, config);
-          embeddedWatermark = await pdfDoc.embedPng(pngBytes);
-          overlayCache.set(dimKey, embeddedWatermark);
-        }
-
-        drawImageInVisualCoords(page, embeddedWatermark, {
-          x: 0,
-          y: 0,
-          width,
-          height,
-        });
-
-        setProgress(Math.round(((i + 1) / total) * 95));
-      }
-
-      const outBytes = await pdfDoc.save({ useObjectStreams: true });
-      const blob = new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+      const blob = await buildWatermarkedPdfBlob((pct, label) => {
+        setProgress(pct);
+        setProgressLabel(label);
+      });
+      if (!blob) return;
       downloadBlob(blob, `${getBaseName(file.name)}-watermarked.pdf`);
       setProgress(100);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!unmountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(false);
+      if (!unmountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleExportAllImages = async () => {
     if (!rawBytes) return;
+    const mySeq = ++runSeqRef.current;
+    const isStale = () => unmountedRef.current || runSeqRef.current !== mySeq;
+    const snapMime = exportFormat;
+    const snapExt: 'png' | 'jpg' = snapMime === 'image/png' ? 'png' : 'jpg';
+    const snapQuality = jpgQuality;
+    const snapScale = exportScale;
+
     setBusy(true);
     setProgress(2);
     setError(null);
@@ -287,6 +345,7 @@ export default function PdfWatermarkTool({
         const total = doc.numPages;
 
         for (let p = 1; p <= total; p++) {
+          if (isStale()) break;
           setProgressLabel(
             replaceTemplate(t.tools.pdfWatermark.renderingPage, {
               current: p,
@@ -296,61 +355,80 @@ export default function PdfWatermarkTool({
           const { canvas, width, height } = await renderPdfPageToCanvas(
             doc,
             p,
-            exportScale,
+            snapScale,
             3200
           );
           let blob: Blob;
           try {
+            if (isStale()) break;
             blob = await new Promise<Blob>((resolve, reject) => {
               canvas.toBlob(
                 (b) => (b ? resolve(b) : reject(new Error('Image export failed'))),
-                exportFormat,
-                exportFormat === 'image/jpeg' ? jpgQuality / 100 : undefined
+                snapMime,
+                snapMime === 'image/jpeg' ? snapQuality / 100 : undefined
               );
             });
           } finally {
             canvas.width = 0;
             canvas.height = 0;
           }
+          if (isStale()) break;
           const url = URL.createObjectURL(blob);
           exportedUrlsRef.current.push(url);
-          results.push({ pageNum: p, url, blob, width, height });
+          results.push({ pageNum: p, url, blob, width, height, format: snapExt });
           setProgress(Math.round((p / total) * 100));
         }
       } finally {
         await doc.destroy();
       }
+      if (isStale()) {
+        for (const r of results) {
+          URL.revokeObjectURL(r.url);
+        }
+        exportedUrlsRef.current = exportedUrlsRef.current.filter(
+          (u) => !results.some((r) => r.url === u)
+        );
+        return;
+      }
       setExportedImages(results);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(false);
+      if (!unmountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleDownloadImagesZip = async () => {
     if (exportedImages.length === 0 || !file) return;
-    const ext = exportFormat === 'image/png' ? 'png' : 'jpg';
     if (exportedImages.length === 1) {
-      downloadBlob(exportedImages[0].blob, `${getBaseName(file.name)}-page-1.${ext}`);
+      downloadBlob(
+        exportedImages[0].blob,
+        `${getBaseName(file.name)}-page-1.${exportedImages[0].format}`
+      );
       return;
     }
     const zip = new JSZip();
     const base = getBaseName(file.name);
     for (const img of exportedImages) {
-      zip.file(`${base}-page-${String(img.pageNum).padStart(3, '0')}.${ext}`, img.blob);
+      zip.file(`${base}-page-${String(img.pageNum).padStart(3, '0')}.${img.format}`, img.blob);
     }
     const zipBlob = await zip.generateAsync({ type: 'blob' });
     downloadBlob(zipBlob, `${base}-images.zip`);
   };
 
   const handleReset = () => {
+    runSeqRef.current += 1;
     clearExported();
     releaseBaseCanvas();
     setFile(null);
     setRawBytes(null);
     setPageCount(0);
     setError(null);
+    setBusy(false);
   };
 
   if (!file || !rawBytes) {
@@ -521,7 +599,7 @@ export default function PdfWatermarkTool({
                   className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-well-dark dark:text-white"
                 />
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  {WATERMARK_PRESETS.map((preset) => (
+                  {(locale === 'zh' ? WATERMARK_PRESETS_ZH : WATERMARK_PRESETS_EN).map((preset) => (
                     <button
                       key={preset}
                       type="button"
@@ -639,15 +717,30 @@ export default function PdfWatermarkTool({
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={busy || !wmText.trim()}
-                onClick={() => void handleApplyWatermark()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
-              >
-                <Download className="h-4 w-4" />
-                <span>{t.tools.pdfWatermark.applyDownload}</span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={busy || !wmText.trim()}
+                  onClick={() => void handleApplyWatermark()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>{t.tools.pdfWatermark.applyDownload}</span>
+                </button>
+                <MobileSaveToVaultButton
+                  sourceToolId="pdf-watermark"
+                  disabled={busy || !wmText.trim()}
+                  resetKey={`${file.name}-${wmText}-${opacity}-${fontSize}-${angle}-${spacing}-${color}`}
+                  labelZh="加水印并保存本地"
+                  labelEn="Watermark & Save Local"
+                  className="w-full"
+                  getFiles={async () => {
+                    const blob = await buildWatermarkedPdfBlob();
+                    if (!blob) return [];
+                    return [{ blob, filename: `${getBaseName(file.name)}-watermarked.pdf` }];
+                  }}
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -690,20 +783,18 @@ export default function PdfWatermarkTool({
                       sourceToolId="pdf-watermark"
                       labelZh={exportedImages.length > 1 ? `全部存本地 (${exportedImages.length})` : '保存本地'}
                       labelEn="Save Local"
-                      getFiles={async () => {
-                        const ext = exportFormat === 'image/png' ? 'png' : 'jpg';
-                        return exportedImages.map((img) => ({
+                      getFiles={async () =>
+                        exportedImages.map((img) => ({
                           blob: img.blob,
-                          filename: `${getBaseName(file.name)}-page-${img.pageNum}.${ext}`,
-                        }));
-                      }}
+                          filename: `${getBaseName(file.name)}-page-${img.pageNum}.${img.format}`,
+                        }))
+                      }
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
                   {exportedImages.map((img) => {
-                    const ext = exportFormat === 'image/png' ? 'png' : 'jpg';
                     return (
                       <div
                         key={img.pageNum}
@@ -728,7 +819,7 @@ export default function PdfWatermarkTool({
                             onClick={() =>
                               downloadBlob(
                                 img.blob,
-                                `${getBaseName(file.name)}-page-${img.pageNum}.${ext}`
+                                `${getBaseName(file.name)}-page-${img.pageNum}.${img.format}`
                               )
                             }
                             className="rounded-lg bg-white p-1.5 text-slate-700 shadow-sm hover:bg-blue-600 hover:text-white dark:bg-[#1A1D24] dark:text-slate-200"

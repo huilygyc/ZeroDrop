@@ -1,6 +1,8 @@
 import React, { useCallback, useRef, useState } from 'react';
 import { PDFDocument } from 'pdf-lib';
 import {
+  ChevronLeft,
+  ChevronRight,
   Download,
   FilePlus2,
   GripVertical,
@@ -33,66 +35,114 @@ const PAGE_DIMENSIONS: Record<'a4' | 'letter', [number, number]> = {
   letter: [612, 792],
 };
 
+async function decodeImageSource(
+  file: File
+): Promise<{ source: CanvasImageSource; width: number; height: number; release: () => void }> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        release: () => bitmap.close(),
+      };
+    } catch {
+      // Fallback to HTMLImageElement below (older Android WebView or unusual EXIF/PNG)
+    }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to decode image: ${file.name}`));
+      el.src = url;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      release: () => URL.revokeObjectURL(url),
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
 async function prepareImageForPdf(
   file: File,
   rotation: number
 ): Promise<{ bytes: Uint8Array; isPng: boolean; width: number; height: number }> {
-  const bitmap = await createImageBitmap(file);
-  const rotated = rotation === 90 || rotation === 270;
-  const outW = rotated ? bitmap.height : bitmap.width;
-  const outH = rotated ? bitmap.width : bitmap.height;
+  // Sniff magic bytes so Android content:// uploads with empty file.type preserve PNG transparency & JPEG lossless fast-path
+  const header = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  const isPngMagic =
+    header.length >= 4 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47;
+  const isJpegMagic = header.length >= 2 && header[0] === 0xff && header[1] === 0xd8;
+  const isPng = isPngMagic || (!isJpegMagic && file.type === 'image/png');
+  const isJpeg = isJpegMagic || (!isPngMagic && file.type === 'image/jpeg');
 
-  // Fast lossless path ONLY when user didn't rotate AND JPEG has upright EXIF Orientation === 1
-  // (Portrait phone JPEGs have EXIF Orientation 6/8; embedding raw bytes without baking rotation produces sideways squished pages!)
-  if (rotation === 0 && (file.type === 'image/jpeg' || file.type === 'image/png')) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const isPng = file.type === 'image/png';
-    if (isPng || readJpegExifOrientation(bytes) === 1) {
-      bitmap.close();
-      return { bytes, isPng, width: outW, height: outH };
-    }
-  }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
+  const decoded = await decodeImageSource(file);
   try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Canvas 2D context unavailable');
+    const rotated = rotation === 90 || rotation === 270;
+    const outW = rotated ? decoded.height : decoded.width;
+    const outH = rotated ? decoded.width : decoded.height;
+
+    // Fast lossless path ONLY when user didn't rotate AND JPEG has upright EXIF Orientation === 1
+    // (Portrait phone JPEGs have EXIF Orientation 6/8; embedding raw bytes without baking rotation produces sideways squished pages!)
+    if (rotation === 0 && (isJpeg || isPng)) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (isPng || readJpegExifOrientation(bytes) === 1) {
+        return { bytes, isPng, width: outW, height: outH };
+      }
     }
 
-    const usePng = file.type === 'image/png';
-    if (!usePng) {
-      // Fill opaque white background so transparent WebP/AVIF/GIF never turn solid black in JPEG
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, outW, outH);
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas 2D context unavailable');
+      }
+
+      if (!isPng) {
+        // Fill opaque white background so transparent WebP/AVIF/GIF never turn solid black in JPEG
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+      }
+
+      ctx.save();
+      ctx.translate(outW / 2, outH / 2);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.drawImage(decoded.source, -decoded.width / 2, -decoded.height / 2);
+      ctx.restore();
+
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Image conversion failed'))),
+          isPng ? 'image/png' : 'image/jpeg',
+          isPng ? undefined : 0.92
+        );
+      });
+
+      return {
+        bytes: new Uint8Array(await blob.arrayBuffer()),
+        isPng,
+        width: outW,
+        height: outH,
+      };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-
-    ctx.save();
-    ctx.translate(outW / 2, outH / 2);
-    ctx.rotate((rotation * Math.PI) / 180);
-    ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
-    ctx.restore();
-
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Image conversion failed'))),
-        usePng ? 'image/png' : 'image/jpeg',
-        usePng ? undefined : 0.92
-      );
-    });
-
-    return {
-      bytes: new Uint8Array(await blob.arrayBuffer()),
-      isPng: usePng,
-      width: outW,
-      height: outH,
-    };
   } finally {
-    bitmap.close();
-    canvas.width = 0;
-    canvas.height = 0;
+    decoded.release();
   }
 }
 
@@ -322,7 +372,31 @@ export default function ImagesToPdfTool({
               >
                 <div className="mb-2 flex items-center justify-between text-xs font-mono font-semibold text-slate-500">
                   <span>#{idx + 1}</span>
-                  <GripVertical className="h-4 w-4 cursor-grab text-slate-400" />
+                  <div className="flex items-center gap-0.5">
+                    {items.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => reorder(idx, idx - 1)}
+                          title={locale === 'zh' ? '前移一张' : 'Move earlier'}
+                          className="rounded p-0.5 text-slate-500 hover:bg-slate-200/70 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === items.length - 1}
+                          onClick={() => reorder(idx, idx + 1)}
+                          title={locale === 'zh' ? '后移一张' : 'Move later'}
+                          className="rounded p-0.5 text-slate-500 hover:bg-slate-200/70 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+                    <GripVertical className="h-4 w-4 cursor-grab text-slate-400" />
+                  </div>
                 </div>
 
                 <div className="flex aspect-[3/4] items-center justify-center overflow-hidden rounded-lg border border-slate-900/[0.06] bg-white p-1.5 dark:border-white/[0.06] dark:bg-[#13151A]">

@@ -1293,7 +1293,11 @@ export function detectDocumentCornersDetailed(
   small.width = w;
   small.height = h;
   const ctx = small.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { corners: DEFAULT_INSET_CORNERS, found: false, confidence: 0 };
+  if (!ctx) {
+    small.width = 0;
+    small.height = 0;
+    return { corners: DEFAULT_INSET_CORNERS, found: false, confidence: 0 };
+  }
 
   ctx.drawImage(sourceCanvas, 0, 0, w, h);
   const { data } = ctx.getImageData(0, 0, w, h);
@@ -1922,7 +1926,11 @@ export function refineLockedCornersFast(
   probe.width = w;
   probe.height = h;
   const ctx = probe.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { corners: lockedCorners, valid: false };
+  if (!ctx) {
+    probe.width = 0;
+    probe.height = 0;
+    return { corners: lockedCorners, valid: false };
+  }
   ctx.drawImage(source, 0, 0, w, h);
   const pixels = ctx.getImageData(0, 0, w, h).data;
   probe.width = probe.height = 0;
@@ -1961,6 +1969,8 @@ export function detectDocumentCornersWithStatus(
   const h = (probe.height = Math.max(1, Math.round(source.height * scale)));
   const ctx = probe.getContext('2d', { willReadFrequently: true });
   if (!ctx || Math.min(w, h) < 48) {
+    probe.width = 0;
+    probe.height = 0;
     return hasUsableFallback
       ? { corners: fallback, found: true }
       : { corners: FULL_FRAME_CORNERS, found: false };
@@ -2102,18 +2112,22 @@ export function warpPerspectiveDocument(
   // axes after removing camera intrinsics. Projected edge lengths alone squeeze
   // a tilted page. Use bounded estimates for poorly conditioned vanishing points.
   if (dstW > 1 && dstH > 1 && isConvexQuad(normCorners)) {
-    const H = computeInverseHomography(1, 1, srcPts);
-    const ux = H[0] - sw * 0.5 * H[6], uy = H[3] - sh * 0.5 * H[6];
-    const vx = H[1] - sw * 0.5 * H[7], vy = H[4] - sh * 0.5 * H[7];
-    const longSide = Math.max(sw, sh);
-    const f2 = -(ux * vx + uy * vy) / (H[6] * H[7]);
-    const focal = f2 > (0.45 * longSide) ** 2 && f2 < (2 * longSide) ** 2
-      ? Math.sqrt(f2) : 0.85 * longSide;
-    const ratio = Math.hypot(ux, uy, focal * H[6]) / Math.hypot(vx, vy, focal * H[7]);
-    const measured = dstW / dstH;
-    if (Number.isFinite(ratio) && ratio > measured * 0.65 && ratio < measured * 1.55) {
-      dstW = Math.max(dstW, dstH * ratio);
-      dstH = dstW / ratio;
+    try {
+      const H = computeInverseHomography(1, 1, srcPts);
+      const ux = H[0] - sw * 0.5 * H[6], uy = H[3] - sh * 0.5 * H[6];
+      const vx = H[1] - sw * 0.5 * H[7], vy = H[4] - sh * 0.5 * H[7];
+      const longSide = Math.max(sw, sh);
+      const f2 = -(ux * vx + uy * vy) / (H[6] * H[7]);
+      const focal = f2 > (0.45 * longSide) ** 2 && f2 < (2 * longSide) ** 2
+        ? Math.sqrt(f2) : 0.85 * longSide;
+      const ratio = Math.hypot(ux, uy, focal * H[6]) / Math.hypot(vx, vy, focal * H[7]);
+      const measured = dstW / dstH;
+      if (Number.isFinite(ratio) && ratio > measured * 0.65 && ratio < measured * 1.55) {
+        dstW = Math.max(dstW, dstH * ratio);
+        dstH = dstW / ratio;
+      }
+    } catch {
+      // Degenerate or near-collinear homography: fall back to edge-length aspect estimate
     }
   }
   // Keep native detail and bound peak memory on a phone. When a slip or cropped region

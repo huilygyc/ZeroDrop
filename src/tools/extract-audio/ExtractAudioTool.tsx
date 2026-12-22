@@ -42,6 +42,7 @@ export default function ExtractAudioTool({
 
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [outputFormat, setOutputFormat] = useState<AudioFormat>('mp3');
   const [phase, setPhase] = useState<'idle' | 'loading-core' | 'encoding'>('idle');
   const [progress, setProgress] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
@@ -86,21 +87,22 @@ export default function ExtractAudioTool({
     abortRef.current = controller;
 
     const ext = getFileExtension(file.name) || 'mp4';
+    const snapFormat = audioFormat;
     const inputName = `input.${ext}`;
-    const outputName = `audio.${audioFormat}`;
+    const outputName = `audio.${snapFormat}`;
 
     let outputMime = 'audio/mpeg';
-    const args: string[] = ['-i', inputName, '-vn'];
+    const args: string[] = ['-i', inputName, '-vn', '-sn', '-dn'];
 
-    if (audioFormat === 'mp3') {
+    if (snapFormat === 'mp3') {
       outputMime = 'audio/mpeg';
       args.push('-c:a', 'libmp3lame', '-b:a', bitrate, outputName);
-    } else if (audioFormat === 'wav') {
+    } else if (snapFormat === 'wav') {
       outputMime = 'audio/wav';
       args.push('-c:a', 'pcm_s16le', outputName);
     } else {
       outputMime = 'audio/mp4';
-      args.push('-c:a', 'aac', '-b:a', '192k', outputName);
+      args.push('-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outputName);
     }
 
     setProgress(0);
@@ -127,8 +129,10 @@ export default function ExtractAudioTool({
         },
       });
 
+      if (controller.signal.aborted) return;
       const url = URL.createObjectURL(result);
       urlsRef.current.out = url;
+      setOutputFormat(snapFormat);
       setAudioBlob(result);
       setAudioUrl(url);
     } catch (err) {
@@ -258,7 +262,7 @@ export default function ExtractAudioTool({
                       {t.tools.extractAudio.listenPreview}
                     </p>
                     <p className="font-mono text-[11px] uppercase tabular-nums text-emerald-700 dark:text-emerald-300">
-                      {audioFormat} · {formatBytes(audioBlob.size)}
+                      {outputFormat} · {formatBytes(audioBlob.size)}
                     </p>
                   </div>
                 </div>
@@ -267,19 +271,19 @@ export default function ExtractAudioTool({
                   <button
                     type="button"
                     onClick={() =>
-                      downloadBlob(audioBlob, `${getBaseName(file.name)}.${audioFormat}`)
+                      downloadBlob(audioBlob, `${getBaseName(file.name)}.${outputFormat}`)
                     }
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>
-                      {t.common.download} .{audioFormat.toUpperCase()}
+                      {t.common.download} .{outputFormat.toUpperCase()}
                     </span>
                   </button>
                   <MobileSaveToVaultButton
                     sourceToolId="extract-audio"
                     blob={audioBlob}
-                    filename={`${getBaseName(file.name)}.${audioFormat}`}
+                    filename={`${getBaseName(file.name)}.${outputFormat}`}
                   />
                 </div>
               </div>

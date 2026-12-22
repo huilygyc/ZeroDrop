@@ -96,6 +96,10 @@ export async function compressAndroidNativeVideo(
     });
 
     const result = await NativeAndroidVideoCompressor.compressVideo(options);
+    if (callbacks.signal?.aborted) {
+      void NativeAndroidVideoCompressor.cleanup({ outputPath: result.outputPath }).catch(() => {});
+      throw new DOMException('Task aborted', 'AbortError');
+    }
     const url = Capacitor.convertFileSrc(result.outputPath);
     let released = false;
 

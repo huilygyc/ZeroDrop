@@ -368,7 +368,7 @@ async function fetchModelAsset(
         : lastError.message
       : String(lastError);
   throw new Error(
-    `OCR 模型加载失败 (${filename})，请检查网络或刷新页面重试。详情: ${detail}`
+    `Failed to load OCR model (${filename}). Check network or reload. Details: ${detail}`
   );
 }
 
@@ -824,10 +824,14 @@ async function runTurboRecBatched(
   sourceCanvas: HTMLCanvasElement,
   rects: DetectedRect[],
   minConfidence: number,
-  onRecProgress?: (done: number, total: number) => void
+  onRecProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<OcrBoxLine[]> {
   const total = rects.length;
   if (total === 0) return [];
+  if (signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
 
   // Prepare width-sorted crop descriptors so mini-batches have minimal right-padding waste
   interface CropItem {
@@ -871,7 +875,11 @@ async function runTurboRecBatched(
   cropCanvas.height = REC_IMG_HEIGHT;
   cropCanvas.width = 64;
   const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-  if (!cropCtx) throw new Error('Canvas 2D context unavailable');
+  if (!cropCtx) {
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
+    throw new Error('Canvas 2D context unavailable');
+  }
 
   const inputName = engine.recSession.inputNames[0];
   const outputName = engine.recSession.outputNames[0];
@@ -973,18 +981,30 @@ async function runTurboRecBatched(
 
   try {
     for (const batch of batches) {
+      if (signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
       if (batch.length > 1 && engine.supportsDynamicBatch) {
         try {
           await runSingleBatch(batch);
         } catch {
+          if (signal?.aborted) {
+            throw new DOMException('OCR aborted', 'AbortError');
+          }
           // Safe fallback if a runtime/model ever rejects dynamic batch > 1
           engine.supportsDynamicBatch = false;
           for (const single of batch) {
+            if (signal?.aborted) {
+              throw new DOMException('OCR aborted', 'AbortError');
+            }
             await runSingleBatch([single]);
           }
         }
       } else {
         for (const single of batch) {
+          if (signal?.aborted) {
+            throw new DOMException('OCR aborted', 'AbortError');
+          }
           await runSingleBatch([single]);
         }
       }
@@ -1011,10 +1031,16 @@ export async function runTesseractOcrOnCanvas(
   lang = 'chi_sim+eng',
   minConfidence = 0.25,
   onProgress?: (percent: number, stage: string, detail?: string) => void,
-  options?: { psm?: string }
+  options?: { psm?: string; signal?: AbortSignal }
 ): Promise<OcrRunResult> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
   onProgress?.(6, 'compat-fallback');
   await yieldToUi(32);
+  if (options?.signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
 
   const mobile = isMobileViewport();
   const maxCap = mobile ? 1400 : 1800;
@@ -1031,25 +1057,28 @@ export async function runTesseractOcrOnCanvas(
   workCanvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
   workCanvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
 
-  const { createWorker } = await import('tesseract.js');
-  const baseOpts = getTesseractWorkerOptions(!supportsWasmSimd());
-
-  const makeLogger = () => (m: { status?: string; progress?: number }) => {
-    const p = typeof m.progress === 'number' ? m.progress : 0;
-    if (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') {
-      onProgress?.(Math.max(8, Math.min(24, Math.round(8 + p * 16))), 'compat-fallback');
-    } else if (m.status === 'loading language traineddata') {
-      onProgress?.(Math.max(24, Math.min(55, Math.round(24 + p * 31))), 'downloading');
-    } else if (m.status === 'initializing api') {
-      onProgress?.(58, 'initializing');
-    } else if (m.status === 'recognizing text') {
-      onProgress?.(Math.max(60, Math.min(98, Math.round(60 + p * 38))), 'recognizing');
-    }
-  };
-
-  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  let worker: { setParameters: Function; recognize: Function; terminate: () => Promise<unknown> } | null = null;
 
   try {
+    const { createWorker } = await import('tesseract.js');
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    const baseOpts = getTesseractWorkerOptions(!supportsWasmSimd());
+
+    const makeLogger = () => (m: { status?: string; progress?: number }) => {
+      const p = typeof m.progress === 'number' ? m.progress : 0;
+      if (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') {
+        onProgress?.(Math.max(8, Math.min(24, Math.round(8 + p * 16))), 'compat-fallback');
+      } else if (m.status === 'loading language traineddata') {
+        onProgress?.(Math.max(24, Math.min(55, Math.round(24 + p * 31))), 'downloading');
+      } else if (m.status === 'initializing api') {
+        onProgress?.(58, 'initializing');
+      } else if (m.status === 'recognizing text') {
+        onProgress?.(Math.max(60, Math.min(98, Math.round(60 + p * 38))), 'recognizing');
+      }
+    };
+
     const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
     if (!wCtx) throw new Error('Canvas 2D context unavailable');
     wCtx.fillStyle = '#FFFFFF';
@@ -1065,16 +1094,52 @@ export async function runTesseractOcrOnCanvas(
     ];
     let lastWorkerErr: unknown = null;
     for (const langPath of langPaths) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
+      let timeoutId: number | undefined;
+      let timedOut = false;
       try {
-        worker = await createWorker(lang, 1, {
+        const createPromise = createWorker(lang, 1, {
           ...baseOpts,
           ...(langPath ? { langPath } : {}),
           logger: makeLogger(),
         });
+        void createPromise
+          .then((lateWorker) => {
+            if (timedOut || options?.signal?.aborted) {
+              void lateWorker.terminate().catch(() => {});
+            }
+          })
+          .catch(() => {});
+        const created = await Promise.race([
+          createPromise,
+          new Promise<never>((_, reject) => {
+            timeoutId = window.setTimeout(() => {
+              timedOut = true;
+              reject(new Error('Tesseract worker initialization timed out'));
+            }, 25000);
+          }),
+        ]);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        if (options?.signal?.aborted) {
+          void created.terminate().catch(() => {});
+          throw new DOMException('OCR aborted', 'AbortError');
+        }
+        worker = created;
         lastWorkerErr = null;
         break;
       } catch (err) {
-        lastWorkerErr = err;
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        if (timedOut) {
+          // Ensure late-resolving worker terminates if timeout won the race
+          lastWorkerErr = err;
+        } else {
+          lastWorkerErr = err;
+        }
+        if (options?.signal?.aborted) {
+          throw new DOMException('OCR aborted', 'AbortError');
+        }
       }
     }
     if (!worker) {
@@ -1085,13 +1150,19 @@ export async function runTesseractOcrOnCanvas(
 
     if (options?.psm) {
       await worker.setParameters({
-        tessedit_pageseg_mode: options.psm as unknown as Parameters<
-          typeof worker.setParameters
-        >[0]['tessedit_pageseg_mode'],
+        tessedit_pageseg_mode: options.psm,
       });
     }
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
-    const { data } = await worker.recognize(workCanvas, {}, { text: true, blocks: true });
+    const { data } = (await worker.recognize(workCanvas, {}, { text: true, blocks: true })) as Awaited<
+      ReturnType<Awaited<ReturnType<(typeof import('tesseract.js'))['createWorker']>>['recognize']>
+    >;
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
     const lines: OcrBoxLine[] = [];
     const minConfPct = Math.max(0, Math.min(95, minConfidence * 100));
@@ -1250,16 +1321,20 @@ export async function runPaddleOcrOnCanvas(
     maxDetSide?: number;
     targetMinDetSide?: number;
     splitGridLines?: { horizontal: number[]; vertical: number[] };
+    signal?: AbortSignal;
   }
 ): Promise<OcrRunResult> {
   const runTask = async (): Promise<OcrRunResult> => {
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
     if (!supportsWasmSimd()) {
       return runTesseractOcrOnCanvas(
         sourceCanvas,
         'chi_sim+eng',
         Math.min(minConfidence, 0.2),
         onProgress,
-        options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+        { psm: options?.tesseractPsm, signal: options?.signal }
       );
     }
 
@@ -1267,7 +1342,7 @@ export async function runPaddleOcrOnCanvas(
     try {
       const alreadyLoaded = Boolean(cachedOcrEngine);
       engine = await loadPaddleOcr((pct, stage) => {
-        if (!alreadyLoaded) {
+        if (!alreadyLoaded && !options?.signal?.aborted) {
           onProgress?.(Math.round(pct * 0.55), stage);
         }
       });
@@ -1280,14 +1355,21 @@ export async function runPaddleOcrOnCanvas(
           'chi_sim+eng',
           Math.min(minConfidence, 0.2),
           onProgress,
-          options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+          { psm: options?.tesseractPsm, signal: options?.signal }
         );
       }
       throw err;
     }
 
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+
     onProgress?.(58, 'detecting');
     await yieldToUi(24);
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
     try {
       const rawRects = await runTurboDet(
@@ -1296,6 +1378,9 @@ export async function runPaddleOcrOnCanvas(
         options?.maxDetSide,
         options?.targetMinDetSide
       );
+      if (options?.signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
       const rects = splitRectsByGridLines(rawRects, options?.splitGridLines);
       onProgress?.(68, 'recognizing', `0/${rects.length}`);
       await yieldToUi(0);
@@ -1309,7 +1394,8 @@ export async function runPaddleOcrOnCanvas(
           const safeTotal = Math.max(1, total);
           const pct = Math.min(98, 68 + Math.round((done / safeTotal) * 30));
           onProgress?.(pct, 'recognizing', `${done}/${safeTotal}`);
-        }
+        },
+        options?.signal
       );
 
       // Sort cleanly in natural reading order (strictly transitive 2-pass row clustering)
@@ -1323,6 +1409,9 @@ export async function runPaddleOcrOnCanvas(
         engine: 'pp-ocrv4',
       };
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/WebAssembly SIMD|no available backend found|wasm.*simd/i.test(msg)) {
         cachedWasmSimdSupport = false;
@@ -1331,7 +1420,7 @@ export async function runPaddleOcrOnCanvas(
           'chi_sim+eng',
           Math.min(minConfidence, 0.2),
           onProgress,
-          options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+          { psm: options?.tesseractPsm, signal: options?.signal }
         );
       }
       throw err;

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { PDFDocument } from 'pdf-lib';
 import {
   ChevronLeft,
   ChevronRight,
@@ -26,10 +27,20 @@ import {
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type TabMode = 'sign' | 'protect';
 type SigSourceMode = 'draw' | 'type' | 'upload';
+
+function isPdfDocEncodingPassword(pw: string): boolean {
+  // Standard RC4 128-bit PDFDocEncoding supports printable ASCII (0x20-0x7E) and Latin-1 (0xA0-0xFF)
+  for (let i = 0; i < pw.length; i++) {
+    const code = pw.charCodeAt(i);
+    const valid = (code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff);
+    if (!valid) return false;
+  }
+  return true;
+}
 
 interface PlacedSignature {
   id: string;
@@ -86,6 +97,17 @@ export default function PdfSignProtectTool({
   const drawingRef = useRef(false);
   const draggingPlacementRef = useRef<string | null>(null);
   const uploadSigInputRef = useRef<HTMLInputElement>(null);
+
+  const releasePageCanvas = useCallback(() => {
+    if (pageCanvasRef.current) {
+      pageCanvasRef.current.width = 0;
+      pageCanvasRef.current.height = 0;
+    }
+  }, []);
+
+  useUnmountCleanup(() => {
+    releasePageCanvas();
+  });
 
   const loadFiles = useCallback(async (incoming: File[]) => {
     const f = incoming[0];
@@ -219,7 +241,7 @@ export default function PdfSignProtectTool({
       ctx.font = 'italic 600 72px Georgia, "Songti SC", "KaiTi", serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(trimmed, canvas.width / 2, canvas.height / 2);
+      ctx.fillText(trimmed, canvas.width / 2, canvas.height / 2, canvas.width - 32);
       setActiveSigUrl(canvas.toDataURL('image/png'));
       setActiveSigAspect(canvas.width / canvas.height);
     } finally {
@@ -365,12 +387,43 @@ export default function PdfSignProtectTool({
 
   const buildEncryptedPdfBlob = async (): Promise<Blob | null> => {
     if (!rawBytes || !file || !userPassword.trim()) return null;
+    const effectiveOwner = ownerPassword.trim() || userPassword;
+    if (!isPdfDocEncodingPassword(userPassword) || !isPdfDocEncodingPassword(effectiveOwner)) {
+      throw new Error(
+        locale === 'zh'
+          ? 'RC4 128-bit PDF 加密密码仅支持英文、数字和常见半角符号（暂不支持中文或 Emoji）。'
+          : 'RC4 128-bit PDF passwords only support ASCII / Latin-1 characters (letters, digits, and standard symbols).'
+      );
+    }
+
+    // Normalize already-encrypted / owner-locked PDFs into clean unencrypted bytes first
+    // so @pdfsmaller/pdf-encrypt-lite never throws AlreadyEncryptedError!
+    let sourceBytes = rawBytes;
+    try {
+      const probe = await PDFDocument.load(rawBytes, {
+        ignoreEncryption: false,
+        throwOnInvalidObject: false,
+      });
+      if (probe.isEncrypted) {
+        throw new Error('Encrypted source PDF');
+      }
+    } catch {
+      const { pdfDoc } = await loadEditablePdfDocument(rawBytes);
+      sourceBytes = await pdfDoc.save({ useObjectStreams: false });
+    }
+
     const { encryptPDF } = await import('@pdfsmaller/pdf-encrypt-lite');
-    const encrypted = await encryptPDF(rawBytes, userPassword, {
-      ownerPassword: ownerPassword.trim() || userPassword,
+    // Explicitly pass all 8 permission booleans because pdf-encrypt-lite defaults omitted flags to true!
+    const encrypted = await encryptPDF(sourceBytes, userPassword, {
+      ownerPassword: effectiveOwner,
       allowPrinting,
+      allowHighQualityPrint: allowPrinting,
       allowCopying,
+      allowExtraction: allowCopying,
       allowModifying,
+      allowAnnotating: allowModifying,
+      allowFillingForms: allowModifying,
+      allowAssembly: allowModifying,
     });
     return new Blob([encrypted as BlobPart], { type: 'application/pdf' });
   };
@@ -403,6 +456,7 @@ export default function PdfSignProtectTool({
   };
 
   const handleReset = () => {
+    releasePageCanvas();
     setFile(null);
     setRawBytes(null);
     setPageCount(0);
