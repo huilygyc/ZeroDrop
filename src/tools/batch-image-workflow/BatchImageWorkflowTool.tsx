@@ -360,16 +360,20 @@ export default function BatchImageWorkflowTool({
   }, [addFiles]);
 
   const removeItem = useCallback((id: string) => {
-    setItems((prev) => {
-      const target = prev.find((i) => i.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.sourceUrl);
+    const current = itemsRef.current;
+    const target = current.find((i) => i.id === id);
+    const next = current.filter((i) => i.id !== id);
+    if (target) {
+      URL.revokeObjectURL(target.sourceUrl);
+    }
+    for (const key of Array.from(heavyCacheRef.current.keys())) {
+      if (key.includes(id)) {
+        heavyCacheRef.current.delete(key);
       }
-      const next = prev.filter((i) => i.id !== id);
-      setSelectedId((cur) => (cur === id ? next[0]?.id || null : cur));
-      if (next.length === 0) setLastRunSig(null);
-      return next;
-    });
+    }
+    setItems(next);
+    setSelectedId((cur) => (cur === id ? next[0]?.id || null : cur));
+    if (next.length === 0) setLastRunSig(null);
   }, []);
 
   const clearAllItems = useCallback(() => {
@@ -1018,7 +1022,7 @@ export default function BatchImageWorkflowTool({
 
                   <div className="max-h-[300px] divide-y divide-slate-900/[0.05] overflow-y-auto dark:divide-white/[0.05]">
                     {savedWorkflows.length === 0 ? (
-                      <div className="px-4 py-6 text-center text-xs text-slate-400">
+                      <div className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
                         {zh
                           ? '暂无已保存流程，编辑上方名称并点击「保存流程」即可收藏。'
                           : 'No saved workflows yet. Name your flow and click Save.'}
@@ -1068,7 +1072,7 @@ export default function BatchImageWorkflowTool({
                                     {zh ? '最近' : 'Recent'}
                                   </span>
                                 )}
-                                <span className="ml-auto shrink-0 font-mono text-[10px] text-slate-400">
+                                <span className="ml-auto shrink-0 font-mono text-[10px] text-slate-500 dark:text-slate-400">
                                   {wf.steps.length} {zh ? '步' : wf.steps.length === 1 ? 'step' : 'steps'}
                                 </span>
                               </div>
@@ -1090,7 +1094,7 @@ export default function BatchImageWorkflowTool({
                                   : `Delete ${getDisplayWorkflowName(wf)}`
                               }
                               title={zh ? '删除该流程' : 'Delete workflow'}
-                              className="shrink-0 rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                              className="shrink-0 rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-500 dark:text-slate-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1280,7 +1284,7 @@ export default function BatchImageWorkflowTool({
                   {zh ? `处理顺序 · ${steps.length}` : `Pipeline Order · ${steps.length}`}
                 </h3>
                 {steps.length > 1 && (
-                  <span className="hidden text-[11px] text-slate-400 sm:inline">
+                  <span className="hidden text-[11px] text-slate-500 dark:text-slate-400 sm:inline">
                     {zh ? '可拖动左侧手柄或点箭头调整执行顺序' : 'Drag handle or use arrows to reorder'}
                   </span>
                 )}
@@ -1290,7 +1294,7 @@ export default function BatchImageWorkflowTool({
                   type="button"
                   disabled={busy}
                   onClick={clearAllSteps}
-                  className="text-xs font-medium text-slate-400 transition-colors hover:text-rose-500 disabled:opacity-35 dark:text-slate-500 dark:hover:text-rose-400"
+                  className="text-xs font-medium text-slate-500 transition-colors hover:text-rose-500 disabled:opacity-35 dark:text-slate-400 dark:hover:text-rose-400"
                 >
                   {zh ? '清空步骤' : 'Clear All'}
                 </button>
@@ -1438,7 +1442,7 @@ export default function BatchImageWorkflowTool({
                             type="button"
                             onClick={() => toggleExpandStep(step.id)}
                             aria-label={expanded ? (zh ? '收起参数' : 'Collapse') : zh ? '展开参数' : 'Expand'}
-                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-200"
                           >
                             {expanded ? (
                               <ChevronUp className="h-3.5 w-3.5" />
@@ -1451,7 +1455,7 @@ export default function BatchImageWorkflowTool({
                             onClick={() => moveStep(index, index - 1)}
                             disabled={busy || index === 0}
                             aria-label={zh ? '上移' : 'Move up'}
-                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-200"
                           >
                             <ArrowUp className="h-3.5 w-3.5" />
                           </button>
@@ -1460,7 +1464,7 @@ export default function BatchImageWorkflowTool({
                             onClick={() => moveStep(index, index + 1)}
                             disabled={busy || index === steps.length - 1}
                             aria-label={zh ? '下移' : 'Move down'}
-                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-25 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-200"
                           >
                             <ArrowDown className="h-3.5 w-3.5" />
                           </button>
@@ -1469,7 +1473,7 @@ export default function BatchImageWorkflowTool({
                             disabled={busy}
                             onClick={() => removeStep(step.id)}
                             aria-label={zh ? '移除步骤' : 'Remove step'}
-                            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-25"
+                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-25 dark:text-slate-400"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -1535,7 +1539,7 @@ export default function BatchImageWorkflowTool({
                 <p className="mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
                   {saveLocationText || (zh ? '系统下载/ZeroDrop' : 'Downloads/ZeroDrop')}
                 </p>
-                <p className="mt-1 text-[11px] text-slate-400">
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                   {zh
                     ? '处理完成后不会自动落盘，点击「保存到本地同目录」才会统一归档到同一个子文件夹。'
                     : 'Nothing writes automatically — click Save to Local Folder to group outputs into one subfolder.'}
@@ -1614,7 +1618,7 @@ export default function BatchImageWorkflowTool({
                     </div>
                   )}
 
-                  <div className="relative flex min-h-[200px] max-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.06] bg-[repeating-conic-gradient(#e2e8f0_0%_25%,#f8fafc_0%_50%)] [background-size:16px_16px] p-2.5 dark:border-white/[0.06] dark:bg-[repeating-conic-gradient(#1f2430_0%_25%,#14171f_0%_50%)]">
+                  <div className="checkerboard relative flex min-h-[200px] max-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.06] p-2.5 dark:border-white/[0.06]">
                     {previewUrl && compare ? (
                       <BeforeAfterSlider beforeSrc={selectedItem.sourceUrl} afterSrc={previewUrl}
                         beforeLabel={zh ? '原图' : 'Original'} afterLabel={zh ? '效果' : 'Result'} className="max-h-[270px]"/>
@@ -2010,7 +2014,7 @@ export default function BatchImageWorkflowTool({
                         sourceToolId="batch-image-workflow"
                         subfolderName={outputFolder}
                         forceSubfolder
-                        resetKey={`${doneItems.length}-${batchFolderName}`}
+                        resetKey={`${doneItems.length}-${batchFolderName}-${lastRunSig ?? ''}`}
                         labelZh={`保存到本地同目录 (${doneItems.length})`}
                         labelEn={`Save All to Same Folder (${doneItems.length})`}
                         getFiles={async () =>
@@ -2116,7 +2120,7 @@ function StepConfigEditor({ step, locale, sampleFilename, onChange }: StepConfig
                 }}
                 className="w-full rounded-xl border border-slate-900/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/10 dark:bg-[#13151A]"
               />
-              <span className="text-slate-400">%</span>
+              <span className="text-slate-500 dark:text-slate-400">%</span>
             </div>
           ) : s.mode === 'fit-box' || s.mode === 'cover-box' ? (
             <div className="flex items-center gap-1.5">
@@ -2136,7 +2140,7 @@ function StepConfigEditor({ step, locale, sampleFilename, onChange }: StepConfig
                 }}
                 className="w-full rounded-xl border border-slate-900/10 bg-white px-2 py-1.5 font-mono text-xs dark:border-white/10 dark:bg-[#13151A]"
               />
-              <span className="text-slate-400">×</span>
+              <span className="text-slate-500 dark:text-slate-400">×</span>
               <input
                 type="number"
                 min={32}
@@ -2172,28 +2176,30 @@ function StepConfigEditor({ step, locale, sampleFilename, onChange }: StepConfig
                 }}
                 className="w-full rounded-xl border border-slate-900/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/10 dark:bg-[#13151A]"
               />
-              <span className="text-slate-400">px</span>
+              <span className="text-slate-500 dark:text-slate-400">px</span>
             </div>
           )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap gap-1.5">
-            {[800, 1200, 1600, 1920, 2560].map((px) => (
-              <button
-                key={px}
-                type="button"
-                onClick={() => onChange({ width: px, height: px })}
-                className={`rounded-lg px-2 py-0.5 font-mono text-[11px] ${
-                  s.width === px && s.mode !== 'percent'
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-well-light text-slate-600 hover:bg-slate-200/70 dark:bg-well-dark dark:text-slate-300'
-                }`}
-              >
-                {px}px
-              </button>
-            ))}
-          </div>
+          {s.mode !== 'percent' && (
+            <div className="flex flex-wrap gap-1.5">
+              {[800, 1200, 1600, 1920, 2560].map((px) => (
+                <button
+                  key={px}
+                  type="button"
+                  onClick={() => onChange({ width: px, height: px })}
+                  className={`rounded-lg px-2 py-0.5 font-mono text-[11px] ${
+                    s.width === px
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-well-light text-slate-600 hover:bg-slate-200/70 dark:bg-well-dark dark:text-slate-300'
+                  }`}
+                >
+                  {px}px
+                </button>
+              ))}
+            </div>
+          )}
           {s.mode !== 'cover-box' && (
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
               <input
@@ -2718,7 +2724,7 @@ function StepConfigEditor({ step, locale, sampleFilename, onChange }: StepConfig
             </select>
           ) : (
             <div className="flex items-center gap-1 rounded-xl border border-slate-900/10 bg-white px-2 text-[11px] dark:border-white/10 dark:bg-[#13151A]">
-              <span className="text-slate-400">{zh ? '角度' : 'Deg'}</span>
+              <span className="text-slate-500 dark:text-slate-400">{zh ? '角度' : 'Deg'}</span>
               <input
                 type="number"
                 min={-60}
@@ -3037,7 +3043,7 @@ function StepConfigEditor({ step, locale, sampleFilename, onChange }: StepConfig
             placeholder="{name}_{index:03}"
             className="w-full rounded-xl border border-slate-900/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/10 dark:bg-[#13151A]"
           />
-          <p className="text-[10px] text-slate-400">
+          <p className="text-[10px] text-slate-500 dark:text-slate-400">
             {zh
               ? '可用变量：{name} 原名、{index:03} 补零序号、{date} 日期'
               : 'Tokens: {name}, {index:03}, {date}'}

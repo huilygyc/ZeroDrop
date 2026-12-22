@@ -113,6 +113,49 @@ type CameraStatus = 'searching' | 'tracking' | 'locking' | 'wait-turn';
 type StitchLayout = 'vertical' | 'horizontal' | 'grid-2' | 'a4-2v' | 'a4-2h' | 'a4-4';
 type StitchGapStyle = 'gray' | 'dashed' | 'white';
 
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function sanitizeDocTitle(title: string | null | undefined, fallback = 'ZeroDrop-Scan'): string {
+  const cleaned = (title || fallback).replace(/[\\/:*?"<>|]/g, '_').trim();
+  return cleaned || fallback;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand below (WebView / non-HTTPS context)
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function getA4PagesPerSheet(layout: StitchLayout): number {
+  if (layout === 'a4-2v' || layout === 'a4-2h') return 2;
+  if (layout === 'a4-4') return 4;
+  return 0;
+}
+
 interface StitchRenderOptions {
   layout: StitchLayout;
   gapPx: number;
@@ -309,45 +352,58 @@ function renderStitchedScanCanvas(
   }
 
   // Standard print-ready A4 sheet imposition (2-up vertical, 2-up horizontal, or 4-up 2x2)
+  // Supports multi-sheet pagination so >2 or >4 pages are never silently dropped!
   const isLand = layout === 'a4-2h';
   const a4W = Math.round((isLand ? 1754 : 1240) * sf);
   const a4H = Math.round((isLand ? 1240 : 1754) * sf);
   const cols = layout === 'a4-2v' ? 1 : 2;
   const rows = layout === 'a4-2h' ? 1 : 2;
+  const perSheet = cols * rows;
+  const sheetCount = Math.max(1, Math.ceil(sourcePages.length / perSheet));
+  const sheetGap = sheetCount > 1 ? Math.max(Math.round(24 * sf), gap) : 0;
   const outerPad = Math.max(Math.round(16 * sf), pad);
   const innerGap = Math.max(0, gap);
   const cellW = (a4W - outerPad * 2 - innerGap * (cols - 1)) / cols;
   const cellH = (a4H - outerPad * 2 - innerGap * (rows - 1) - labelH * rows) / rows;
-  const ctx = ctxSetup(a4W, a4H);
+  const totalH = a4H * sheetCount + sheetGap * (sheetCount - 1);
+  const ctx = ctxSetup(a4W, totalH);
   if (!ctx) return out;
 
-  const slice = sourcePages.slice(0, cols * rows);
-  slice.forEach((p, idx) => {
-    const col = idx % cols;
-    const row = Math.floor(idx / cols);
-    const cellX = outerPad + col * (cellW + innerGap);
-    const cellY = outerPad + row * (cellH + labelH + innerGap);
-    const src = p.enhancedCanvas;
-    const scale = Math.min(cellW / Math.max(1, src.width), cellH / Math.max(1, src.height));
-    const dw = Math.round(src.width * scale);
-    const dh = Math.round(src.height * scale);
-    drawPageCard(
-      ctx,
-      src,
-      cellX + Math.round((cellW - dw) * 0.5),
-      cellY + Math.round((cellH - dh) * 0.5),
-      dw,
-      dh,
-      idx + 1
-    );
-  });
-  if (rows > 1) {
-    const lineY = outerPad + cellH + labelH + innerGap * 0.5;
-    drawDashedLine(ctx, outerPad, lineY, a4W - outerPad, lineY);
-  }
-  if (cols > 1) {
-    const lineX = outerPad + cellW + innerGap * 0.5;
-    drawDashedLine(ctx, lineX, outerPad, lineX, a4H - outerPad);
+  for (let sheetIdx = 0; sheetIdx < sheetCount; sheetIdx++) {
+    const sheetY = sheetIdx * (a4H + sheetGap);
+    if (sheetIdx > 0) {
+      const sepY = sheetY - sheetGap * 0.5;
+      drawDashedLine(ctx, outerPad, sepY, a4W - outerPad, sepY);
+    }
+    const startIdx = sheetIdx * perSheet;
+    const slice = sourcePages.slice(startIdx, startIdx + perSheet);
+    slice.forEach((p, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const cellX = outerPad + col * (cellW + innerGap);
+      const cellY = sheetY + outerPad + row * (cellH + labelH + innerGap);
+      const src = p.enhancedCanvas;
+      const scale = Math.min(cellW / Math.max(1, src.width), cellH / Math.max(1, src.height));
+      const dw = Math.round(src.width * scale);
+      const dh = Math.round(src.height * scale);
+      drawPageCard(
+        ctx,
+        src,
+        cellX + Math.round((cellW - dw) * 0.5),
+        cellY + Math.round((cellH - dh) * 0.5),
+        dw,
+        dh,
+        startIdx + idx + 1
+      );
+    });
+    if (rows > 1) {
+      const lineY = sheetY + outerPad + cellH + labelH + innerGap * 0.5;
+      drawDashedLine(ctx, outerPad, lineY, a4W - outerPad, lineY);
+    }
+    if (cols > 1) {
+      const lineX = outerPad + cellW + innerGap * 0.5;
+      drawDashedLine(ctx, lineX, sheetY + outerPad, lineX, sheetY + a4H - outerPad);
+    }
   }
 
   return out;
@@ -672,7 +728,10 @@ function extractTinyGrayThumb(canvas: HTMLCanvasElement): Uint8Array {
   tmp.height = th;
   const ctx = tmp.getContext('2d', { willReadFrequently: true });
   const out = new Uint8Array(tw * th);
-  if (!ctx) return out;
+  if (!ctx) {
+    releaseCanvas(tmp);
+    return out;
+  }
   ctx.drawImage(canvas, 0, 0, tw, th);
   const d = ctx.getImageData(0, 0, tw, th).data;
   tmp.width = 0;
@@ -806,6 +865,8 @@ export default function DocScannerTool({
   const bgStillCleanupRef = useRef<(() => void) | null>(null);
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const mountedRef = useRef(true);
+  const cameraSessionRef = useRef(0);
 
   const cancelBgStillUpgrade = useCallback(() => {
     if (bgStillCleanupRef.current) {
@@ -815,6 +876,7 @@ export default function DocScannerTool({
   }, []);
 
   const stopCameraTracksOnly = useCallback(() => {
+    cameraSessionRef.current += 1;
     cancelBgStillUpgrade();
     cachedPhotoSettingsRef.current = undefined;
     if (streamRef.current) {
@@ -854,6 +916,46 @@ export default function DocScannerTool({
   const preMergeStateRef = useRef<ScannedPage[] | null>(null);
   preMergeStateRef.current = preMergePages;
 
+  // Only the page being edited needs a cached, unfiltered warp. Other pages
+  // keep their raw capture for recropping and the enhanced canvas for export.
+  const flatCache = useRef<{ raw: HTMLCanvasElement; corners: QuadCorners; flat: HTMLCanvasElement } | null>(null);
+
+  const isCanvasReferenced = useCallback((candidate: HTMLCanvasElement): boolean => {
+    if (flatCache.current?.flat === candidate) return true;
+    for (const p of pagesStateRef.current) {
+      if (p.rawCanvas === candidate || p.enhancedCanvas === candidate) return true;
+    }
+    if (preMergeStateRef.current) {
+      for (const p of preMergeStateRef.current) {
+        if (p.rawCanvas === candidate || p.enhancedCanvas === candidate) return true;
+      }
+    }
+    return false;
+  }, []);
+
+  const clearFlatCache = useCallback(() => {
+    const cached = flatCache.current;
+    flatCache.current = null;
+    if (cached?.flat && cached.flat !== cached.raw && !isCanvasReferenced(cached.flat)) {
+      releaseCanvas(cached.flat);
+    }
+  }, [isCanvasReferenced]);
+
+  const releaseIfUnusedSoon = useCallback(
+    (candidates: Array<HTMLCanvasElement | null | undefined>) => {
+      const unique = Array.from(new Set(candidates.filter((c): c is HTMLCanvasElement => Boolean(c))));
+      if (unique.length === 0) return;
+      window.setTimeout(() => {
+        for (const c of unique) {
+          if (!isCanvasReferenced(c)) {
+            releaseCanvas(c);
+          }
+        }
+      }, 60);
+    },
+    [isCanvasReferenced]
+  );
+
   const releaseAllSessionCanvases = useCallback(() => {
     const unique = new Set<HTMLCanvasElement>();
     for (const p of pagesStateRef.current) {
@@ -869,31 +971,35 @@ export default function DocScannerTool({
     if (flatCache.current?.flat) {
       unique.add(flatCache.current.flat);
     }
+    if (cropBaseRef.current?.scaled) {
+      unique.add(cropBaseRef.current.scaled);
+    }
     for (const c of unique) {
-      c.width = 0;
-      c.height = 0;
+      releaseCanvas(c);
     }
     flatCache.current = null;
+    cropBaseRef.current = null;
+    releaseCanvas(cropCanvasRef.current);
+    releaseCanvas(stitchPreviewCanvasRef.current);
   }, []);
 
   useUnmountCleanup(() => {
+    mountedRef.current = false;
+    if (strengthDebounceRef.current !== null) {
+      window.clearTimeout(strengthDebounceRef.current);
+      strengthDebounceRef.current = null;
+    }
     stopCameraTracksOnly();
     releaseAllSessionCanvases();
-    if (probeCanvasRef.current) {
-      probeCanvasRef.current.width = 0;
-      probeCanvasRef.current.height = 0;
-    }
+    releaseCanvas(probeCanvasRef.current);
+    probeCanvasRef.current = null;
   });
 
-  // Only the page being edited needs a cached, unfiltered warp. Other pages
-  // keep their raw capture for recropping and the enhanced canvas for export.
-  const flatCache = useRef<{ raw: HTMLCanvasElement; corners: QuadCorners; flat: HTMLCanvasElement } | null>(null);
   const getFlat = useCallback((raw: HTMLCanvasElement, corners: QuadCorners) => {
     const cached = flatCache.current;
     if (cached?.raw === raw && cached.corners === corners) return cached.flat;
     if (cached?.flat && cached.flat !== cached.raw) {
-      cached.flat.width = 0;
-      cached.flat.height = 0;
+      releaseCanvas(cached.flat);
     }
     const flat = warpPerspectiveDocument(raw, corners);
     flatCache.current = { raw, corners, flat };
@@ -922,6 +1028,49 @@ export default function DocScannerTool({
       };
     },
     [getFlat]
+  );
+
+  const withProcessedPage = useCallback(
+    async <T,>(rawPage: ScannedPage, fn: (page: ScannedPage) => Promise<T> | T): Promise<T> => {
+      const processed = rawPage.needsEnhance ? ensurePageProcessed(rawPage) : rawPage;
+      try {
+        return await fn(processed);
+      } finally {
+        if (
+          processed !== rawPage &&
+          processed.enhancedCanvas !== rawPage.rawCanvas &&
+          processed.enhancedCanvas !== rawPage.enhancedCanvas
+        ) {
+          releaseCanvas(processed.enhancedCanvas);
+        }
+      }
+    },
+    [ensurePageProcessed]
+  );
+
+  const withProcessedPages = useCallback(
+    async <T,>(rawPages: ScannedPage[], fn: (pages: ScannedPage[]) => Promise<T> | T): Promise<T> => {
+      const transient: HTMLCanvasElement[] = [];
+      const processed = rawPages.map((rawPage) => {
+        if (!rawPage.needsEnhance) return rawPage;
+        const next = ensurePageProcessed(rawPage);
+        if (
+          next.enhancedCanvas !== rawPage.rawCanvas &&
+          next.enhancedCanvas !== rawPage.enhancedCanvas
+        ) {
+          transient.push(next.enhancedCanvas);
+        }
+        return next;
+      });
+      try {
+        return await fn(processed);
+      } finally {
+        for (const c of transient) {
+          releaseCanvas(c);
+        }
+      }
+    },
+    [ensurePageProcessed]
   );
 
   const ingestCanvas = useCallback(
@@ -1085,24 +1234,50 @@ export default function DocScannerTool({
   const stitchResetKey = `${stitchLayout}-${stitchGap}-${stitchOuterMargin}-${stitchGapStyle}-${stitchShowPageNumbers}-${stitchActivePages.map((p) => p.id).join(',')}`;
 
   const buildStitchedPdfBlob = useCallback(async (): Promise<Blob> => {
-    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-    const pdfDoc = await PDFDocument.create();
-    const blob = await canvasToPngBlob(c);
-    const img = await pdfDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
-    const isLand = c.width > c.height;
-    const pw = isLand ? 841.89 : 595.28;
-    const ph = isLand ? 595.28 : 841.89;
-    const m = 14;
-    const sc = Math.min((pw - m * 2) / c.width, (ph - m * 2) / c.height);
-    const dw = c.width * sc;
-    const dh = c.height * sc;
-    const p = pdfDoc.addPage([pw, ph]);
-    p.drawImage(img, { x: (pw - dw) / 2, y: (ph - dh) / 2, width: dw, height: dh });
-    c.width = 0;
-    c.height = 0;
-    const bytes = await pdfDoc.save({ useObjectStreams: true });
-    return new Blob([bytes as BlobPart], { type: 'application/pdf' });
-  }, [stitchActivePages, stitchRenderOpts]);
+    return withProcessedPages(stitchActivePages, async (processedPages) => {
+      const pdfDoc = await PDFDocument.create();
+      const perSheet = getA4PagesPerSheet(stitchRenderOpts.layout);
+      const chunks: ScannedPage[][] =
+        perSheet > 0 && processedPages.length > perSheet
+          ? Array.from({ length: Math.ceil(processedPages.length / perSheet) }, (_, i) =>
+              processedPages.slice(i * perSheet, (i + 1) * perSheet)
+            )
+          : [processedPages];
+
+      for (const chunk of chunks) {
+        const c = renderStitchedScanCanvas(chunk, stitchRenderOpts);
+        try {
+          const blob = await canvasToPngBlob(c);
+          const img = await pdfDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
+          const isLand = c.width > c.height;
+          const pw = isLand ? 841.89 : 595.28;
+          const ph = isLand ? 595.28 : 841.89;
+          const m = 14;
+          const sc = Math.min((pw - m * 2) / Math.max(1, c.width), (ph - m * 2) / Math.max(1, c.height));
+          const dw = c.width * sc;
+          const dh = c.height * sc;
+          const p = pdfDoc.addPage([pw, ph]);
+          p.drawImage(img, { x: (pw - dw) / 2, y: (ph - dh) / 2, width: dw, height: dh });
+        } finally {
+          releaseCanvas(c);
+        }
+      }
+
+      const bytes = await pdfDoc.save({ useObjectStreams: true });
+      return new Blob([bytes as BlobPart], { type: 'application/pdf' });
+    });
+  }, [stitchActivePages, stitchRenderOpts, withProcessedPages]);
+
+  const buildStitchedPngBlob = useCallback(async (): Promise<Blob> => {
+    return withProcessedPages(stitchActivePages, async (processedPages) => {
+      const c = renderStitchedScanCanvas(processedPages, stitchRenderOpts);
+      try {
+        return await canvasToPngBlob(c);
+      } finally {
+        releaseCanvas(c);
+      }
+    });
+  }, [stitchActivePages, stitchRenderOpts, withProcessedPages]);
 
   /**
    * Merges the active pages into ONE combined page (replacing the current page list instead of appending a 3rd page!),
@@ -1110,10 +1285,27 @@ export default function DocScannerTool({
    */
   const handleConfirmMerge = useCallback(() => {
     if (stitchActivePages.length === 0) return;
-    const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
+    const transient: HTMLCanvasElement[] = [];
+    const processed = stitchActivePages.map((rawPage) => {
+      if (!rawPage.needsEnhance) return rawPage;
+      const next = ensurePageProcessed(rawPage);
+      if (
+        next.enhancedCanvas !== rawPage.rawCanvas &&
+        next.enhancedCanvas !== rawPage.enhancedCanvas
+      ) {
+        transient.push(next.enhancedCanvas);
+      }
+      return next;
+    });
+    let c: HTMLCanvasElement;
+    try {
+      c = renderStitchedScanCanvas(processed, stitchRenderOpts);
+    } finally {
+      for (const tc of transient) releaseCanvas(tc);
+    }
     const mergedPage: ScannedPage = {
       id: `scan-merged-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+      name: `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.png`,
       rawCanvas: c,
       corners: FULL_FRAME_CORNERS,
       filter: 'original',
@@ -1121,15 +1313,20 @@ export default function DocScannerTool({
       enhancedCanvas: c,
       previewUrl: scanThumbnail(c),
     };
+    const oldMergedId = mergedPageIdRef.current;
+    const oldMerged = oldMergedId ? pages.find((p) => p.id === oldMergedId) : undefined;
     setPreMergePages((prev) => prev ?? pages);
     mergedPageIdRef.current = mergedPage.id;
-    flatCache.current = null;
+    clearFlatCache();
     setPages([mergedPage]);
     setSelectedId(mergedPage.id);
     setStitchExcludedIds(new Set());
     setOcrText(null);
     setMode('view');
-  }, [stitchActivePages, stitchRenderOpts, activeDocTitle, stitchLayout, pages]);
+    if (oldMerged) {
+      releaseIfUnusedSoon([oldMerged.rawCanvas, oldMerged.enhancedCanvas]);
+    }
+  }, [stitchActivePages, stitchRenderOpts, activeDocTitle, stitchLayout, pages, ensurePageProcessed, clearFlatCache, releaseIfUnusedSoon]);
 
   /**
    * Splits a merged page right back into the original separate pages so each image can be edited or saved separately!
@@ -1137,16 +1334,18 @@ export default function DocScannerTool({
   const handleSplitMergedPages = useCallback(() => {
     if (!preMergePages || preMergePages.length === 0) return;
     const mId = mergedPageIdRef.current;
+    const discarded = mId ? pages.filter((p) => p.id === mId) : [];
     const extraNewPages = mId ? pages.filter((p) => p.id !== mId) : [];
     const restored = [...preMergePages, ...extraNewPages];
     mergedPageIdRef.current = null;
-    flatCache.current = null;
+    clearFlatCache();
     setPreMergePages(null);
     setPages(restored);
     setSelectedId(restored[0]?.id ?? null);
     setOcrText(null);
     setMode('view');
-  }, [preMergePages, pages]);
+    releaseIfUnusedSoon(discarded.flatMap((p) => [p.rawCanvas, p.enhancedCanvas]));
+  }, [preMergePages, pages, clearFlatCache, releaseIfUnusedSoon]);
 
   // Reorder pages cleanly by dragging pageId onto targetId's slot (live swap!)
   const reorderPagesById = useCallback((dragId: string, targetId: string) => {
@@ -1271,12 +1470,6 @@ export default function DocScannerTool({
       }
     };
 
-    const onTouchMove = (e: TouchEvent) => {
-      if (dragSessionRef.current?.active) {
-        e.preventDefault();
-      }
-    };
-
     const onPointerUp = (e: PointerEvent) => {
       const s = dragSessionRef.current;
       if (s && e.pointerId === s.pointerId) {
@@ -1285,16 +1478,28 @@ export default function DocScannerTool({
     };
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('touchmove', onTouchMove, { passive: false });
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
     };
   }, [reorderPagesById]);
+
+  // Attach non-passive touchmove scroll lock ONLY while a drag session is actively dragging
+  useEffect(() => {
+    if (!draggingPageId) return;
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragSessionRef.current?.active) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => {
+      window.removeEventListener('touchmove', onTouchMove);
+    };
+  }, [draggingPageId]);
 
   // Live final-export canvas preview (rAF-coalesced, 0 PNG encoding overhead!)
   useEffect(() => {
@@ -1539,8 +1744,16 @@ export default function DocScannerTool({
                 timer = window.setTimeout(() => reject(new Error('Photo timeout')), 1400);
               }),
             ]);
-            if (streamRef.current !== stream) return;
+            if (streamRef.current !== stream) {
+              releaseCanvas(frame);
+              return;
+            }
             const still = await blobOrFileToCanvas(photo, 2600);
+            if (streamRef.current !== stream) {
+              releaseCanvas(still);
+              releaseCanvas(frame);
+              return;
+            }
             const stillLong = Math.max(still.width, still.height);
             const sameOrientation =
               (still.width >= still.height) === (frame.width >= frame.height);
@@ -1566,7 +1779,11 @@ export default function DocScannerTool({
             // Keep instant frozen video frame
           }
         }
-        if (streamRef.current !== stream) return;
+        if (streamRef.current !== stream) {
+          releaseCanvas(fullCanvas);
+          if (fullCanvas !== frame) releaseCanvas(frame);
+          return;
+        }
         const sameAspect =
           Math.abs(
             fullCanvas.width / Math.max(1, fullCanvas.height) -
@@ -1612,6 +1829,7 @@ export default function DocScannerTool({
   const startCameraStream = useCallback(
     async (explicitDeviceId?: string) => {
       stopCameraTracksOnly();
+      const session = ++cameraSessionRef.current;
       setCameraError(null);
       setTorchOn(false);
 
@@ -1638,6 +1856,7 @@ export default function DocScannerTool({
           audio: false,
         });
       } catch {
+        if (!mountedRef.current || cameraSessionRef.current !== session) return;
         // Safe fallback if a device rejects aspectRatio constraint
         stream = await navigator.mediaDevices.getUserMedia({
           video: explicitDeviceId
@@ -1645,6 +1864,12 @@ export default function DocScannerTool({
             : { facingMode: { ideal: 'environment' } },
           audio: false,
         });
+      }
+
+      // Immediately release hardware camera tracks if unmounted, closed, or superseded mid-open!
+      if (!mountedRef.current || cameraSessionRef.current !== session) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
       }
 
       streamRef.current = stream;
@@ -1678,6 +1903,10 @@ export default function DocScannerTool({
           await track
             .applyConstraints({ advanced: advanced as MediaTrackConstraintSet[] })
             .catch(() => {});
+          if (!mountedRef.current || cameraSessionRef.current !== session || streamRef.current !== stream) {
+            for (const t of stream.getTracks()) t.stop();
+            return;
+          }
         }
       }
 
@@ -1685,6 +1914,9 @@ export default function DocScannerTool({
       if (navigator.mediaDevices?.enumerateDevices) {
         try {
           const allDevs = await navigator.mediaDevices.enumerateDevices();
+          if (!mountedRef.current || cameraSessionRef.current !== session || streamRef.current !== stream) {
+            return;
+          }
           const backs = allDevs.filter((d) => {
             if (d.kind !== 'videoinput') return false;
             const lbl = (d.label || '').toLowerCase();
@@ -2254,30 +2486,35 @@ export default function DocScannerTool({
   const applyDraftCrop = async () => {
     if (!selectedPage) return;
     cancelBgStillUpgrade();
+    const targetPage = selectedPage;
+    const oldEnhanced = targetPage.enhancedCanvas;
     const finalCorners = draftCornersRef.current;
     setProcessingPage(true);
     await nextFrame();
     try {
       const tableAxes = isFullFrameQuad(finalCorners)
-        ? selectedPage.tableAxes ?? estimateTableAxes(selectedPage.rawCanvas)
+        ? targetPage.tableAxes ?? estimateTableAxes(targetPage.rawCanvas)
         : undefined;
-      const flatCanvas = getFlat(selectedPage.rawCanvas, finalCorners);
+      const flatCanvas = getFlat(targetPage.rawCanvas, finalCorners);
       const enhancedCanvas = applyScanFilter(
         flatCanvas,
-        selectedPage.filter,
-        selectedPage.strength,
-        selectedPage.straightenRules ? tableAxes : undefined
+        targetPage.filter,
+        targetPage.strength,
+        targetPage.straightenRules ? tableAxes : undefined
       );
       const previewUrl = scanThumbnail(enhancedCanvas);
 
       setPages((prev) =>
         prev.map((p) =>
-          p.id === selectedPage.id
+          p.id === targetPage.id
             ? { ...p, corners: finalCorners, tableAxes, enhancedCanvas, previewUrl, needsEnhance: false }
             : p
         )
       );
       setMode('view');
+      if (oldEnhanced !== targetPage.rawCanvas && oldEnhanced !== enhancedCanvas) {
+        releaseIfUnusedSoon([oldEnhanced]);
+      }
     } finally {
       setProcessingPage(false);
     }
@@ -2289,7 +2526,9 @@ export default function DocScannerTool({
       window.clearTimeout(strengthDebounceRef.current);
       strengthDebounceRef.current = null;
     }
-    const rotatedRaw = rotateCanvas90(selectedPage.rawCanvas, true);
+    const oldRaw = selectedPage.rawCanvas;
+    const oldEnhanced = selectedPage.enhancedCanvas;
+    const rotatedRaw = rotateCanvas90(oldRaw, true);
     const activeCorners = mode === 'crop' ? draftCornersRef.current : selectedPage.corners;
     const rotatedCorners = rotateCorners90CW(activeCorners);
     const prior = activeCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
@@ -2297,7 +2536,7 @@ export default function DocScannerTool({
 
     // Fast direct rotation! Never re-warp or re-run 4-stage filter just to rotate 90°!
     if (mode === 'crop' || selectedPage.needsEnhance) {
-      flatCache.current = null;
+      clearFlatCache();
       const previewUrl = scanThumbnail(rotatedRaw, 420);
       draftCornersRef.current = rotatedCorners;
       setDraftCorners(rotatedCorners);
@@ -2316,11 +2555,12 @@ export default function DocScannerTool({
             : p
         )
       );
+      releaseIfUnusedSoon([oldRaw, oldEnhanced]);
       return;
     }
 
-    const rotatedEnhanced = rotateCanvas90(selectedPage.enhancedCanvas, true);
-    flatCache.current = null;
+    const rotatedEnhanced = rotateCanvas90(oldEnhanced, true);
+    clearFlatCache();
     const previewUrl = scanThumbnail(rotatedEnhanced, 560);
 
     setPages((prev) =>
@@ -2338,6 +2578,7 @@ export default function DocScannerTool({
           : p
       )
     );
+    releaseIfUnusedSoon([oldRaw, oldEnhanced]);
   };
 
   const updateFilterOrStrength = useCallback(
@@ -2352,14 +2593,16 @@ export default function DocScannerTool({
         window.clearTimeout(strengthDebounceRef.current);
         strengthDebounceRef.current = null;
       }
+      const targetPage = selectedPage;
+      const oldEnhanced = targetPage.enhancedCanvas;
       setPreferredPreset(nextFilter);
       setSliderStrength(nextStrength);
       setProcessingPage(true);
       await nextFrame();
       try {
-        const activeCorners = commitCrop ? draftCornersRef.current : selectedPage.corners;
-        const tableAxes = activeCorners === selectedPage.corners ? selectedPage.tableAxes : undefined;
-        const flatCanvas = getFlat(selectedPage.rawCanvas, activeCorners);
+        const activeCorners = commitCrop ? draftCornersRef.current : targetPage.corners;
+        const tableAxes = activeCorners === targetPage.corners ? targetPage.tableAxes : undefined;
+        const flatCanvas = getFlat(targetPage.rawCanvas, activeCorners);
         const enhancedCanvas = applyScanFilter(
           flatCanvas,
           nextFilter,
@@ -2369,7 +2612,7 @@ export default function DocScannerTool({
         const previewUrl = scanThumbnail(enhancedCanvas);
         setPages((prev) =>
           prev.map((p) =>
-            p.id === selectedPage.id
+            p.id === targetPage.id
               ? {
                   ...p,
                   corners: activeCorners,
@@ -2387,11 +2630,14 @@ export default function DocScannerTool({
         if (commitCrop) {
           setMode('view');
         }
+        if (oldEnhanced !== targetPage.rawCanvas && oldEnhanced !== enhancedCanvas) {
+          releaseIfUnusedSoon([oldEnhanced]);
+        }
       } finally {
         setProcessingPage(false);
       }
     },
-    [selectedPage, getFlat]
+    [selectedPage, getFlat, releaseIfUnusedSoon]
   );
 
   const handleStrengthSliderChange = (nextVal: number) => {
@@ -2419,13 +2665,17 @@ export default function DocScannerTool({
   };
 
   const removePage = (id: string) => {
-    flatCache.current = null;
+    const removed = pagesStateRef.current.find((p) => p.id === id);
+    clearFlatCache();
     setPages((prev) => {
       const next = prev.filter((p) => p.id !== id);
       if (selectedId === id) setSelectedId(next[0]?.id ?? null);
       if (next.length === 0) setMode('view');
       return next;
     });
+    if (removed) {
+      releaseIfUnusedSoon([removed.rawCanvas, removed.enhancedCanvas]);
+    }
   };
 
   const buildPdfFile = async (sourcePages: ScannedPage[], title: string): Promise<File> => {
@@ -2434,33 +2684,36 @@ export default function DocScannerTool({
     const A4_H = 841.89;
 
     for (const rawPage of sourcePages) {
-      const page = rawPage.needsEnhance ? ensurePageProcessed(rawPage) : rawPage;
-      const textScan = page.filter !== 'original' && page.filter !== 'lighten';
-      const blob = textScan ? await canvasToPngBlob(page.enhancedCanvas) : await canvasToJpegBlob(page.enhancedCanvas);
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      const img = textScan ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
-      const isLandscape = page.enhancedCanvas.width > page.enhancedCanvas.height;
-      const pw = isLandscape ? A4_H : A4_W;
-      const ph = isLandscape ? A4_W : A4_H;
-      const margin = 16;
-      const scale = Math.min(
-        (pw - margin * 2) / page.enhancedCanvas.width,
-        (ph - margin * 2) / page.enhancedCanvas.height
-      );
-      const dw = page.enhancedCanvas.width * scale;
-      const dh = page.enhancedCanvas.height * scale;
+      await withProcessedPage(rawPage, async (page) => {
+        const textScan = page.filter !== 'original' && page.filter !== 'lighten';
+        const blob = textScan
+          ? await canvasToPngBlob(page.enhancedCanvas)
+          : await canvasToJpegBlob(page.enhancedCanvas);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const img = textScan ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
+        const isLandscape = page.enhancedCanvas.width > page.enhancedCanvas.height;
+        const pw = isLandscape ? A4_H : A4_W;
+        const ph = isLandscape ? A4_W : A4_H;
+        const margin = 16;
+        const scale = Math.min(
+          (pw - margin * 2) / page.enhancedCanvas.width,
+          (ph - margin * 2) / page.enhancedCanvas.height
+        );
+        const dw = page.enhancedCanvas.width * scale;
+        const dh = page.enhancedCanvas.height * scale;
 
-      const outPage = pdfDoc.addPage([pw, ph]);
-      outPage.drawImage(img, {
-        x: (pw - dw) / 2,
-        y: (ph - dh) / 2,
-        width: dw,
-        height: dh,
+        const outPage = pdfDoc.addPage([pw, ph]);
+        outPage.drawImage(img, {
+          x: (pw - dw) / 2,
+          y: (ph - dh) / 2,
+          width: dw,
+          height: dh,
+        });
       });
     }
 
     const bytes = await pdfDoc.save({ useObjectStreams: true });
-    const safeTitle = (title || 'ZeroDrop-Scan').replace(/[\\/:*?"<>|]/g, '_');
+    const safeTitle = sanitizeDocTitle(title);
     return new File([bytes as BlobPart], `${safeTitle}.pdf`, { type: 'application/pdf' });
   };
 
@@ -2481,9 +2734,8 @@ export default function DocScannerTool({
     if (pages.length === 0) return;
     if (pages.length === 1) {
       try {
-        const p0 = pages[0].needsEnhance ? ensurePageProcessed(pages[0]) : pages[0];
-        const blob = await canvasToPngBlob(p0.enhancedCanvas);
-        downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}.png`);
+        const blob = await withProcessedPage(pages[0], (p0) => canvasToPngBlob(p0.enhancedCanvas));
+        downloadBlob(blob, `${sanitizeDocTitle(activeDocTitle)}.png`);
       } catch (err) {
         console.error('[DocScanner] Image export failed:', err);
       }
@@ -2493,12 +2745,11 @@ export default function DocScannerTool({
     try {
       const zip = new JSZip();
       for (let i = 0; i < pages.length; i++) {
-        const pi = pages[i].needsEnhance ? ensurePageProcessed(pages[i]) : pages[i];
-        const blob = await canvasToPngBlob(pi.enhancedCanvas);
+        const blob = await withProcessedPage(pages[i], (pi) => canvasToPngBlob(pi.enhancedCanvas));
         zip.file(`scan-page-${String(i + 1).padStart(2, '0')}.png`, blob);
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(zipBlob, `${activeDocTitle || 'ZeroDrop-Scans'}-${pages.length}p.zip`);
+      downloadBlob(zipBlob, `${sanitizeDocTitle(activeDocTitle, 'ZeroDrop-Scans')}-${pages.length}p.zip`);
     } catch (err) {
       console.error('[DocScanner] ZIP export failed:', err);
     } finally {
@@ -2512,10 +2763,11 @@ export default function DocScannerTool({
     setOcrProgress(8);
     setOcrText(null);
     try {
-      const targetPage = selectedPage.needsEnhance ? ensurePageProcessed(selectedPage) : selectedPage;
-      const res = await runPaddleOcrOnCanvas(targetPage.enhancedCanvas, 0.45, (pct) => {
-        setOcrProgress(pct);
-      });
+      const res = await withProcessedPage(selectedPage, (targetPage) =>
+        runPaddleOcrOnCanvas(targetPage.enhancedCanvas, 0.45, (pct) => {
+          setOcrProgress(pct);
+        })
+      );
       const text =
         res.text ||
         (locale === 'zh' ? '未检测到清晰文字，可尝试切换「超清黑白」后重试。' : 'No clear text detected.');
@@ -2767,7 +3019,9 @@ export default function DocScannerTool({
                               active ? 'bg-amber-400 text-black' : 'text-white/85 hover:text-white'
                             }`}
                           >
-                            {z < 0.95 ? `${z.toFixed(1)}×广角` : `${z.toFixed(1).replace('.0', '')}×`}
+                            {z < 0.95
+                              ? `${z.toFixed(1)}×${locale === 'zh' ? '广角' : ' Wide'}`
+                              : `${z.toFixed(1).replace('.0', '')}×`}
                           </button>
                         );
                       })}
@@ -3290,14 +3544,11 @@ export default function DocScannerTool({
                             labelEn="Save PNG Local"
                             className="w-full"
                             getFiles={async () => {
-                              const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-                              const blob = await canvasToPngBlob(c);
-                              c.width = 0;
-                              c.height = 0;
+                              const blob = await buildStitchedPngBlob();
                               return [
                                 {
                                   blob,
-                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+                                  filename: `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.png`,
                                 },
                               ];
                             }}
@@ -3314,7 +3565,7 @@ export default function DocScannerTool({
                               return [
                                 {
                                   blob: pdfBlob,
-                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
+                                  filename: `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.pdf`,
                                 },
                               ];
                             }}
@@ -3543,14 +3794,11 @@ export default function DocScannerTool({
                         labelEn="Save PNG Local"
                         className="w-full"
                         getFiles={async () => {
-                          const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-                          const blob = await canvasToPngBlob(c);
-                          c.width = 0;
-                          c.height = 0;
+                          const blob = await buildStitchedPngBlob();
                           return [
                             {
                               blob,
-                              filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`,
+                              filename: `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.png`,
                             },
                           ];
                         }}
@@ -3567,7 +3815,7 @@ export default function DocScannerTool({
                           return [
                             {
                               blob: pdfBlob,
-                              filename: `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`,
+                              filename: `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.pdf`,
                             },
                           ];
                         }}
@@ -3593,11 +3841,8 @@ export default function DocScannerTool({
                         type="button"
                         disabled={stitchActivePages.length === 0}
                         onClick={async () => {
-                          const c = renderStitchedScanCanvas(stitchActivePages, stitchRenderOpts);
-                          const blob = await canvasToPngBlob(c);
-                          c.width = 0;
-                          c.height = 0;
-                          downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.png`);
+                          const blob = await buildStitchedPngBlob();
+                          downloadBlob(blob, `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.png`);
                         }}
                         className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
                       >
@@ -3610,12 +3855,12 @@ export default function DocScannerTool({
                         disabled={stitchActivePages.length === 0}
                         onClick={async () => {
                           const pdfBlob = await buildStitchedPdfBlob();
-                          downloadBlob(pdfBlob, `${activeDocTitle || 'ZeroDrop-Scan'}-${stitchLayout}.pdf`);
+                          downloadBlob(pdfBlob, `${sanitizeDocTitle(activeDocTitle)}-${stitchLayout}.pdf`);
                         }}
                         className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-xs font-semibold text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                       >
                         <FileDown className="h-3.5 w-3.5 text-emerald-600" />
-                        <span>{locale === 'zh' ? '导出单页 PDF' : 'Export PDF'}</span>
+                        <span>{locale === 'zh' ? '导出合成 PDF' : 'Export PDF'}</span>
                       </button>
                     </div>
                   </div>
@@ -3800,9 +4045,11 @@ export default function DocScannerTool({
                         <button
                           type="button"
                           onClick={async () => {
-                            await navigator.clipboard.writeText(ocrText);
-                            setCopiedOcr(true);
-                            setTimeout(() => setCopiedOcr(false), 1600);
+                            const ok = await copyTextWithFallback(ocrText);
+                            if (ok) {
+                              setCopiedOcr(true);
+                              setTimeout(() => setCopiedOcr(false), 1600);
+                            }
                           }}
                           className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
                         >
@@ -4074,11 +4321,13 @@ export default function DocScannerTool({
                             className="w-full"
                             getFiles={async () => {
                               const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
-                              const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
+                              const blob = await withProcessedPage(selectedPage, (p) =>
+                                canvasToPngBlob(p.enhancedCanvas)
+                              );
                               return [
                                 {
                                   blob,
-                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`,
+                                  filename: `${sanitizeDocTitle(activeDocTitle)}-p${idx + 1}.png`,
                                 },
                               ];
                             }}
@@ -4092,10 +4341,12 @@ export default function DocScannerTool({
                             getFiles={async () => {
                               const results: Array<{ blob: Blob; filename: string }> = [];
                               for (let i = 0; i < pages.length; i++) {
-                                const blob = await canvasToPngBlob(pages[i].enhancedCanvas);
+                                const blob = await withProcessedPage(pages[i], (p) =>
+                                  canvasToPngBlob(p.enhancedCanvas)
+                                );
                                 results.push({
                                   blob,
-                                  filename: `${activeDocTitle || 'ZeroDrop-Scan'}-p${i + 1}.png`,
+                                  filename: `${sanitizeDocTitle(activeDocTitle)}-p${i + 1}.png`,
                                 });
                               }
                               return results;
@@ -4123,8 +4374,10 @@ export default function DocScannerTool({
                           labelEn="Save Img"
                           className="w-full"
                           getFiles={async () => {
-                            const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
-                            return [{ blob, filename: `${activeDocTitle || 'ZeroDrop-Scan'}.png` }];
+                            const blob = await withProcessedPage(selectedPage, (p) =>
+                              canvasToPngBlob(p.enhancedCanvas)
+                            );
+                            return [{ blob, filename: `${sanitizeDocTitle(activeDocTitle)}.png` }];
                           }}
                         />
                         <MobileSaveToVaultButton
@@ -4147,8 +4400,10 @@ export default function DocScannerTool({
                         type="button"
                         onClick={async () => {
                           const idx = Math.max(0, pages.findIndex((p) => p.id === selectedPage.id));
-                          const blob = await canvasToPngBlob(selectedPage.enhancedCanvas);
-                          downloadBlob(blob, `${activeDocTitle || 'ZeroDrop-Scan'}-p${idx + 1}.png`);
+                          const blob = await withProcessedPage(selectedPage, (p) =>
+                            canvasToPngBlob(p.enhancedCanvas)
+                          );
+                          downloadBlob(blob, `${sanitizeDocTitle(activeDocTitle)}-p${idx + 1}.png`);
                         }}
                         className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-blue-500/25 bg-blue-500/[0.08] px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-500/15 dark:text-blue-300"
                       >

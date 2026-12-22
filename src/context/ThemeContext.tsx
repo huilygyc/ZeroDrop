@@ -60,8 +60,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore bridge errors on web/desktop
     }
+    const shouldPersistDesktopTheme = userChangedRef.current || lastPersistedRef.current !== null;
     try {
-      window.zeroDropDesktop?.setTheme?.(theme);
+      window.zeroDropDesktop?.setTheme?.(theme, shouldPersistDesktopTheme);
     } catch {
       // Ignore bridge errors on web/mobile
     }
@@ -83,6 +84,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         userChangedRef.current = false;
         lastPersistedRef.current = next;
         try {
+          window.zeroDropDesktop?.setTheme?.(next, true);
           savePreference(STORAGE_KEY, next);
         } catch {
           // Ignore storage quota errors

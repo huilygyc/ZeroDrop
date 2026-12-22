@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { getBaseName, getFileExtension } from './format';
+import { readBlobBytes } from './metadataScrubber';
 
 export type EbookOutputFormat = 'epub' | 'mobi' | 'txt' | 'html' | 'md';
 
@@ -74,6 +75,7 @@ export interface EbookConvertOptions {
   title?: string;
   author?: string;
   autoSplitChapters?: boolean;
+  locale?: 'zh' | 'en';
 }
 
 export interface EbookConvertResult {
@@ -439,10 +441,13 @@ function parseHtmlToBook(
 
   const finalChapters =
     chapters.length > 0 ? chapters : [{ title: docTitle || '正文', paragraphs: [''] }];
-  const sampleText = finalChapters
-    .slice(0, 3)
-    .flatMap((c) => c.paragraphs.slice(0, 10))
-    .join(' ');
+  const sampleParts: string[] = [];
+  for (const c of finalChapters.slice(0, 3)) {
+    for (const p of c.paragraphs.slice(0, 10)) {
+      sampleParts.push(p);
+    }
+  }
+  const sampleText = sampleParts.join(' ');
 
   return {
     title: docTitle || fallbackTitle,
@@ -606,10 +611,13 @@ async function parseEpub(bytes: Uint8Array, fallbackTitle: string): Promise<Pars
     throw new Error('未能从该 EPUB 中提取到有效正文内容（可能是纯图片扫描版电子书）。');
   }
 
-  const sample = chapters
-    .slice(0, 3)
-    .flatMap((c) => c.paragraphs.slice(0, 6))
-    .join(' ');
+  const sampleParts: string[] = [];
+  for (const c of chapters.slice(0, 3)) {
+    for (const p of c.paragraphs.slice(0, 6)) {
+      sampleParts.push(p);
+    }
+  }
+  const sample = sampleParts.join(' ');
 
   return {
     title,
@@ -1066,7 +1074,7 @@ export async function parseEbookFile(
 ): Promise<ParsedEbook> {
   const ext = getFileExtension(file.name);
   const fallbackTitle = getBaseName(file.name) || 'Untitled';
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  const bytes = await readBlobBytes(file);
 
   if (ext === 'epub') {
     return parseEpub(bytes, fallbackTitle);
@@ -1469,10 +1477,11 @@ export function buildMobiBlob(book: ParsedEbook): Blob {
   return new Blob([out], { type: 'application/x-mobipocket-ebook' });
 }
 
-export function buildTxtBlob(book: ParsedEbook): Blob {
+export function buildTxtBlob(book: ParsedEbook, locale?: 'zh' | 'en'): Blob {
+  const isZh = locale ? locale === 'zh' : /^zh\b/i.test(book.language || '');
   const parts: string[] = [];
   if (book.title) parts.push(book.title);
-  if (book.author) parts.push(`作者：${book.author}`);
+  if (book.author) parts.push(isZh ? `作者：${book.author}` : `Author: ${book.author}`);
   if (parts.length > 0) parts.push('');
 
   for (const ch of book.chapters) {
@@ -1510,16 +1519,18 @@ export function buildMarkdownBlob(book: ParsedEbook): Blob {
   return new Blob([parts.join('\n').trim() + '\n'], { type: 'text/markdown;charset=utf-8' });
 }
 
-export function buildHtmlBlob(book: ParsedEbook): Blob {
+export function buildHtmlBlob(book: ParsedEbook, locale?: 'zh' | 'en'): Blob {
+  const isZh = locale ? locale === 'zh' : /^zh\b/i.test(book.language || '');
   const titleHtml = escapeHtml(book.title || 'Untitled');
   const authorHtml = book.author ? `<p class="author">${escapeHtml(book.author)}</p>` : '';
+  const fallbackChTitle = (idx: number) => (isZh ? `第 ${idx} 章` : `Chapter ${idx}`);
   const tocItems = book.chapters
-    .map((ch, i) => `<li><a href="#ch-${i + 1}">${escapeHtml(ch.title || `第 ${i + 1} 章`)}</a></li>`)
+    .map((ch, i) => `<li><a href="#ch-${i + 1}">${escapeHtml(ch.title || fallbackChTitle(i + 1))}</a></li>`)
     .join('\n');
   const chapterSections = book.chapters
     .map(
       (ch, i) => `<section id="ch-${i + 1}">
-  <h2>${escapeHtml(ch.title || `第 ${i + 1} 章`)}</h2>
+  <h2>${escapeHtml(ch.title || fallbackChTitle(i + 1))}</h2>
   ${ch.paragraphs
     .filter((p) => p.trim())
     .map((p) => `<p>${escapeHtml(p)}</p>`)
@@ -1529,7 +1540,7 @@ export function buildHtmlBlob(book: ParsedEbook): Blob {
     .join('\n');
 
   const doc = `<!DOCTYPE html>
-<html lang="${escapeHtml(book.language || 'zh-CN')}">
+<html lang="${escapeHtml(book.language || (isZh ? 'zh-CN' : 'en'))}">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -1560,9 +1571,9 @@ export function buildHtmlBlob(book: ParsedEbook): Blob {
 <header>
   <span class="brand">${titleHtml}</span>
   <div class="controls">
-    <button onclick="document.body.className=''">亮白</button>
-    <button onclick="document.body.className='sepia'">护眼</button>
-    <button onclick="document.body.className='dark'">夜间</button>
+    <button onclick="document.body.className=''">${isZh ? '亮白' : 'Light'}</button>
+    <button onclick="document.body.className='sepia'">${isZh ? '护眼' : 'Sepia'}</button>
+    <button onclick="document.body.className='dark'">${isZh ? '夜间' : 'Dark'}</button>
     <button onclick="document.body.style.fontSize=(parseInt(getComputedStyle(document.body).fontSize)-1)+'px'">A-</button>
     <button onclick="document.body.style.fontSize=(parseInt(getComputedStyle(document.body).fontSize)+1)+'px'">A+</button>
   </div>
@@ -1570,7 +1581,7 @@ export function buildHtmlBlob(book: ParsedEbook): Blob {
 <main class="wrap">
   <h1>${titleHtml}</h1>
   ${authorHtml}
-  ${book.chapters.length > 1 ? `<details class="toc"><summary>目录 (${book.chapters.length} 章)</summary><ul>${tocItems}</ul></details>` : ''}
+  ${book.chapters.length > 1 ? `<details class="toc"><summary>${isZh ? `目录 (${book.chapters.length} 章)` : `Contents (${book.chapters.length} chapters)`}</summary><ul>${tocItems}</ul></details>` : ''}
   ${chapterSections}
 </main>
 </body>
@@ -1597,9 +1608,9 @@ export async function convertEbookFile(
   } else if (options.format === 'mobi') {
     blob = buildMobiBlob(book);
   } else if (options.format === 'txt') {
-    blob = buildTxtBlob(book);
+    blob = buildTxtBlob(book, options.locale);
   } else if (options.format === 'html') {
-    blob = buildHtmlBlob(book);
+    blob = buildHtmlBlob(book, options.locale);
   } else {
     blob = buildMarkdownBlob(book);
   }

@@ -56,19 +56,26 @@ interface CropRect {
   h: number;
 }
 
-const WATERMARK_PRESETS = [
+const WATERMARK_PRESETS_ZH = [
   '仅供办理入职使用，他用无效',
   '仅供银行开户验证，复印无效',
   '仅供租房签约使用，他用无效',
   'FOR VERIFICATION ONLY',
 ];
 
+const WATERMARK_PRESETS_EN = [
+  'FOR VERIFICATION ONLY',
+  'CONFIDENTIAL · DO NOT DISTRIBUTE',
+  'FOR ONBOARDING USE ONLY',
+  'COPY INVALID FOR OTHER USE',
+];
+
 const WATERMARK_COLORS = [
-  { id: 'gray', label: '灰', hex: '#475569' },
-  { id: 'red', label: '红', hex: '#DC2626' },
-  { id: 'blue', label: '蓝', hex: '#2563EB' },
-  { id: 'white', label: '白', hex: '#FFFFFF' },
-  { id: 'black', label: '黑', hex: '#0F1115' },
+  { id: 'gray', zh: '灰', en: 'Gray', hex: '#475569' },
+  { id: 'red', zh: '红', en: 'Red', hex: '#DC2626' },
+  { id: 'blue', zh: '蓝', en: 'Blue', hex: '#2563EB' },
+  { id: 'white', zh: '白', en: 'White', hex: '#FFFFFF' },
+  { id: 'black', zh: '黑', en: 'Black', hex: '#0F1115' },
 ];
 
 async function decodeImageEl(file: File | Blob): Promise<HTMLImageElement> {
@@ -148,6 +155,7 @@ export default function ImageStudioTool({
   const [quality, setQuality] = useState<number>(90);
   const [resizeMode, setResizeMode] = useState<ResizeMode>('keep');
   const [maxSidePx, setMaxSidePx] = useState<number>(1920);
+  const [maxSideDraft, setMaxSideDraft] = useState<string>('1920');
   const [scalePct, setScalePct] = useState<number>(75);
 
   // Shared single-image working canvas (used by Crop, Grid Split, Watermark)
@@ -174,11 +182,14 @@ export default function ImageStudioTool({
   const [stitchGap, setStitchGap] = useState<number>(0);
   const [stitchBg, setStitchBg] = useState<'#FFFFFF' | '#0F1115' | 'transparent'>('#FFFFFF');
   const [gridPreset, setGridPreset] = useState<GridPreset>('3x3');
+  const [gridError, setGridError] = useState<string | null>(null);
   const stitchCanvasRef = useRef<HTMLCanvasElement>(null);
   const gridCanvasRef = useRef<HTMLCanvasElement>(null);
 
   // Tab 4: Anti-Theft Watermark
-  const [wmText, setWmText] = useState<string>(WATERMARK_PRESETS[0]);
+  const [wmText, setWmText] = useState<string>(
+    locale === 'zh' ? WATERMARK_PRESETS_ZH[0] : WATERMARK_PRESETS_EN[0]
+  );
   const [wmColor, setWmColor] = useState<string>('#475569');
   const [wmOpacity, setWmOpacity] = useState<number>(28);
   const [wmSize, setWmSize] = useState<number>(28);
@@ -187,6 +198,9 @@ export default function ImageStudioTool({
   const wmCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const addMoreRef = useRef<HTMLInputElement>(null);
+  const itemsRef = useRef<BatchImageItem[]>([]);
+  itemsRef.current = items;
+  const unmountedRef = useRef(false);
   const thumbUrlsRef = useRef<string[]>([]);
   const cropBaseCacheRef = useRef<{
     img: HTMLImageElement;
@@ -198,6 +212,7 @@ export default function ImageStudioTool({
   const decodedItemCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
     for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
     thumbUrlsRef.current = [];
     if (cropBaseCacheRef.current) {
@@ -208,11 +223,32 @@ export default function ImageStudioTool({
     decodedItemCacheRef.current.clear();
   });
 
+  const removeBatchItem = useCallback((id: string) => {
+    const target = itemsRef.current.find((x) => x.id === id);
+    if (target && target.thumbUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(target.thumbUrl);
+      thumbUrlsRef.current = thumbUrlsRef.current.filter((u) => u !== target.thumbUrl);
+    }
+    decodedItemCacheRef.current.delete(id);
+    setItems((prev) => prev.filter((x) => x.id !== id));
+  }, []);
+
+  const clearBatchItems = useCallback(() => {
+    for (const x of itemsRef.current) {
+      if (x.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(x.thumbUrl);
+    }
+    thumbUrlsRef.current = [];
+    decodedItemCacheRef.current.clear();
+    setItems([]);
+  }, []);
+
   const loadSingleImage = useCallback(async (f: File) => {
     try {
       const img = await decodeImageEl(f);
+      if (unmountedRef.current) return;
       setSingleFile(f);
       setSingleImg(img);
+      setGridError(null);
       setRotation(0);
       setFlipH(false);
       setFlipV(false);
@@ -235,8 +271,10 @@ export default function ImageStudioTool({
 
       const added: BatchImageItem[] = [];
       for (const f of valid) {
+        if (unmountedRef.current) break;
         try {
           const img = await decodeImageEl(f);
+          if (unmountedRef.current) break;
           const thumbUrl = URL.createObjectURL(f);
           thumbUrlsRef.current.push(thumbUrl);
           added.push({
@@ -250,6 +288,12 @@ export default function ImageStudioTool({
         } catch {
           // skip unreadable file
         }
+      }
+      if (unmountedRef.current) {
+        for (const a of added) {
+          URL.revokeObjectURL(a.thumbUrl);
+        }
+        return;
       }
       if (added.length > 0) {
         setItems((prev) => [...prev, ...added]);
@@ -284,21 +328,23 @@ export default function ImageStudioTool({
       const canvas = document.createElement('canvas');
       canvas.width = tw;
       canvas.height = th;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return null;
-      if (targetFmt === 'image/jpeg') {
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, tw, th);
+      try {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return null;
+        if (targetFmt === 'image/jpeg') {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, tw, th);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, tw, th);
+        return await new Promise<Blob | null>((r) =>
+          canvas.toBlob((b) => r(b), targetFmt, targetFmt === 'image/png' ? undefined : quality / 100)
+        );
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
       }
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, tw, th);
-      const blob = await new Promise<Blob | null>((r) =>
-        canvas.toBlob((b) => r(b), targetFmt, targetFmt === 'image/png' ? undefined : quality / 100)
-      );
-      canvas.width = 0;
-      canvas.height = 0;
-      return blob;
     },
     [maxSidePx, quality, resizeMode, scalePct, targetFmt]
   );
@@ -541,33 +587,45 @@ export default function ImageStudioTool({
       return;
     }
 
-    let x1 = o.x;
-    let y1 = o.y;
-    let x2 = o.x + o.w;
-    let y2 = o.y + o.h;
-    if (drag.mode === 'tl' || drag.mode === 'bl') x1 = Math.min(x2 - minS, Math.max(0, nx));
-    if (drag.mode === 'tr' || drag.mode === 'br') x2 = Math.max(x1 + minS, Math.min(1, nx));
-    if (drag.mode === 'tl' || drag.mode === 'tr') y1 = Math.min(y2 - minS, Math.max(0, ny));
-    if (drag.mode === 'bl' || drag.mode === 'br') y2 = Math.max(y1 + minS, Math.min(1, ny));
-
     const ratio = aspectValue(aspectKey);
     if (ratio && singleImg) {
       const swapped = rotation === 90 || rotation === 270;
       const iw = swapped ? singleImg.naturalHeight : singleImg.naturalWidth;
       const ih = swapped ? singleImg.naturalWidth : singleImg.naturalHeight;
       const imgRatio = iw / Math.max(1, ih);
-      let newW = x2 - x1;
-      let newH = (newW * imgRatio) / ratio;
-      if (y1 + newH > 1) {
-        newH = 1 - y1;
-        newW = (newH * ratio) / imgRatio;
-      }
-      if (x1 + newW > 1) {
-        newW = 1 - x1;
-        newH = (newW * imgRatio) / ratio;
-      }
-      setCropRect({ x: x1, y: y1, w: Math.max(minS, newW), h: Math.max(minS, newH) });
+      // Normalized aspect k = w / h = ratio / imgRatio; anchor the opposite corner
+      const k = ratio / imgRatio;
+      const anchorLeft = drag.mode === 'tr' || drag.mode === 'br';
+      const anchorTop = drag.mode === 'bl' || drag.mode === 'br';
+      const ax = anchorLeft ? o.x : o.x + o.w;
+      const ay = anchorTop ? o.y : o.y + o.h;
+      const maxW = anchorLeft ? 1 - ax : ax;
+      const maxH = anchorTop ? 1 - ay : ay;
+      const wantW = Math.max(0, anchorLeft ? nx - ax : ax - nx);
+      const wantH = Math.max(0, anchorTop ? ny - ay : ay - ny);
+
+      const capW = Math.min(maxW, maxH * k);
+      const floorW = Math.min(capW, Math.max(minS, minS * k));
+      const candW = Math.max(wantW, wantH * k);
+      const newW = Math.max(floorW, Math.min(capW, candW));
+      const newH = newW / k;
+      const newX = anchorLeft ? ax : ax - newW;
+      const newY = anchorTop ? ay : ay - newH;
+      setCropRect({
+        x: Math.max(0, Math.min(1 - newW, newX)),
+        y: Math.max(0, Math.min(1 - newH, newY)),
+        w: newW,
+        h: newH,
+      });
     } else {
+      let x1 = o.x;
+      let y1 = o.y;
+      let x2 = o.x + o.w;
+      let y2 = o.y + o.h;
+      if (drag.mode === 'tl' || drag.mode === 'bl') x1 = Math.min(x2 - minS, Math.max(0, nx));
+      if (drag.mode === 'tr' || drag.mode === 'br') x2 = Math.max(x1 + minS, Math.min(1, nx));
+      if (drag.mode === 'tl' || drag.mode === 'tr') y1 = Math.min(y2 - minS, Math.max(0, ny));
+      if (drag.mode === 'bl' || drag.mode === 'br') y2 = Math.max(y1 + minS, Math.min(1, ny));
       setCropRect({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
     }
   };
@@ -575,22 +633,24 @@ export default function ImageStudioTool({
   const exportCroppedBlob = async (): Promise<Blob | null> => {
     if (!singleImg) return null;
     const full = buildTransformedSource(singleImg);
-    const sx = Math.round(cropRect.x * full.width);
-    const sy = Math.round(cropRect.y * full.height);
-    const sw = Math.max(1, Math.round(cropRect.w * full.width));
-    const sh = Math.max(1, Math.round(cropRect.h * full.height));
-
     const out = document.createElement('canvas');
-    out.width = sw;
-    out.height = sh;
-    const ctx = out.getContext('2d', { willReadFrequently: true });
-    if (ctx) ctx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
-    const blob = await new Promise<Blob | null>((r) => out.toBlob((b) => r(b), 'image/png'));
-    full.width = 0;
-    full.height = 0;
-    out.width = 0;
-    out.height = 0;
-    return blob;
+    try {
+      const sx = Math.round(cropRect.x * full.width);
+      const sy = Math.round(cropRect.y * full.height);
+      const sw = Math.max(1, Math.round(cropRect.w * full.width));
+      const sh = Math.max(1, Math.round(cropRect.h * full.height));
+
+      out.width = sw;
+      out.height = sh;
+      const ctx = out.getContext('2d', { willReadFrequently: true });
+      if (ctx) ctx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+      return await new Promise<Blob | null>((r) => out.toBlob((b) => r(b), 'image/png'));
+    } finally {
+      full.width = 0;
+      full.height = 0;
+      out.width = 0;
+      out.height = 0;
+    }
   };
 
   // --- Tab 3: Stitch & Grid Split ---
@@ -754,13 +814,22 @@ export default function ImageStudioTool({
 
   const exportGridZip = async () => {
     if (!singleImg || !singleFile || busy) return;
+    const { cols, rows } = getGridDims(gridPreset);
+    const iw = singleImg.naturalWidth || singleImg.width;
+    const ih = singleImg.naturalHeight || singleImg.height;
+    const tileW = Math.floor(iw / cols);
+    const tileH = Math.floor(ih / rows);
+    if (tileW < 1 || tileH < 1) {
+      setGridError(
+        locale === 'zh'
+          ? `图片尺寸（${iw}×${ih}px）过小，无法切分为 ${cols}×${rows} 网格。`
+          : `Image (${iw}×${ih}px) is too small to split into a ${cols}×${rows} grid.`
+      );
+      return;
+    }
+    setGridError(null);
     setBusy(true);
     try {
-      const { cols, rows } = getGridDims(gridPreset);
-      const iw = singleImg.naturalWidth || singleImg.width;
-      const ih = singleImg.naturalHeight || singleImg.height;
-      const tileW = Math.floor(iw / cols);
-      const tileH = Math.floor(ih / rows);
       const zip = new JSZip();
       let idx = 1;
       for (let r = 0; r < rows; r++) {
@@ -768,14 +837,17 @@ export default function ImageStudioTool({
           const tc = document.createElement('canvas');
           tc.width = tileW;
           tc.height = tileH;
-          const tCtx = tc.getContext('2d', { willReadFrequently: true });
-          if (tCtx) {
-            tCtx.drawImage(singleImg, c * tileW, r * tileH, tileW, tileH, 0, 0, tileW, tileH);
+          try {
+            const tCtx = tc.getContext('2d', { willReadFrequently: true });
+            if (tCtx) {
+              tCtx.drawImage(singleImg, c * tileW, r * tileH, tileW, tileH, 0, 0, tileW, tileH);
+            }
+            const blob = await new Promise<Blob | null>((res) => tc.toBlob((b) => res(b), 'image/png'));
+            if (blob) zip.file(`grid-${String(idx++).padStart(2, '0')}.png`, blob);
+          } finally {
+            tc.width = 0;
+            tc.height = 0;
           }
-          const blob = await new Promise<Blob | null>((res) => tc.toBlob((b) => res(b), 'image/png'));
-          tc.width = 0;
-          tc.height = 0;
-          if (blob) zip.file(`grid-${String(idx++).padStart(2, '0')}.png`, blob);
         }
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
@@ -855,10 +927,12 @@ export default function ImageStudioTool({
   const exportWatermarkedBlob = async (): Promise<Blob | null> => {
     if (!singleImg) return null;
     const full = renderWatermarkedCanvas(singleImg, 4096);
-    const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
-    full.width = 0;
-    full.height = 0;
-    return blob;
+    try {
+      return await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
+    } finally {
+      full.width = 0;
+      full.height = 0;
+    }
   };
 
   const moveItem = (idx: number, delta: -1 | 1) => {
@@ -950,15 +1024,7 @@ export default function ImageStudioTool({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setItems((prev) => {
-                        for (const x of prev) {
-                          if (x.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(x.thumbUrl);
-                        }
-                        return [];
-                      });
-                      decodedItemCacheRef.current.clear();
-                    }}
+                    onClick={clearBatchItems}
                     className="rounded-lg border border-slate-900/10 px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-500 dark:border-white/10"
                   >
                     {locale === 'zh' ? '清空' : 'Clear'}
@@ -986,11 +1052,7 @@ export default function ImageStudioTool({
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        if (it.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(it.thumbUrl);
-                        decodedItemCacheRef.current.delete(it.id);
-                        setItems((prev) => prev.filter((x) => x.id !== it.id));
-                      }}
+                      onClick={() => removeBatchItem(it.id)}
                       className="rounded-lg p-1.5 text-slate-400 hover:text-rose-500"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1080,8 +1142,20 @@ export default function ImageStudioTool({
                       type="number"
                       min={100}
                       max={8000}
-                      value={maxSidePx}
-                      onChange={(e) => setMaxSidePx(Math.max(100, Number(e.target.value) || 1920))}
+                      value={maxSideDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMaxSideDraft(raw);
+                        const parsed = Math.round(Number(raw));
+                        if (Number.isFinite(parsed) && parsed >= 100 && parsed <= 8000) {
+                          setMaxSidePx(parsed);
+                        }
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(100, Math.min(8000, Math.round(Number(maxSideDraft) || 1920)));
+                        setMaxSidePx(clamped);
+                        setMaxSideDraft(String(clamped));
+                      }}
                       className="w-28 rounded-lg border border-slate-900/15 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/15 dark:bg-[#0F1116]"
                     />
                     <span className="text-xs text-slate-500">px</span>
@@ -1125,6 +1199,7 @@ export default function ImageStudioTool({
               </button>
               <MobileSaveToVaultButton
                 sourceToolId="image-studio"
+                resetKey={`conv-${items.map((i) => i.id).join(',')}-${targetFmt}-${quality}-${resizeMode}-${maxSidePx}-${scalePct}`}
                 disabled={busy}
                 labelZh={items.length > 1 ? `转换并保存本地 (${items.length})` : '转换并保存本地'}
                 labelEn={items.length > 1 ? `Save All Local (${items.length})` : 'Save Local'}
@@ -1132,9 +1207,17 @@ export default function ImageStudioTool({
                 getFiles={async () => {
                   const ext = getExtFromMime(targetFmt);
                   const out: Array<{ blob: Blob; filename: string }> = [];
+                  const seen = new Map<string, number>();
                   for (let i = 0; i < items.length; i++) {
                     const blob = await convertOne(items[i]);
-                    if (blob) out.push({ blob, filename: `${getBaseName(items[i].file.name)}.${ext}` });
+                    if (blob) {
+                      const base = getBaseName(items[i].file.name);
+                      const key = `${base}.${ext}`.toLowerCase();
+                      const count = (seen.get(key) ?? 0) + 1;
+                      seen.set(key, count);
+                      const filename = count > 1 ? `${base}-${count}.${ext}` : `${base}.${ext}`;
+                      out.push({ blob, filename });
+                    }
                   }
                   return out;
                 }}
@@ -1204,7 +1287,29 @@ export default function ImageStudioTool({
                 <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setRotation(((rotation + 90) % 360) as 0 | 90 | 180 | 270)}
+                    onClick={() => {
+                      const nextRot = ((rotation + 90) % 360) as 0 | 90 | 180 | 270;
+                      setRotation(nextRot);
+                      const ratio = aspectValue(aspectKey);
+                      if (ratio && singleImg) {
+                        const swapped = nextRot === 90 || nextRot === 270;
+                        const iw = swapped ? singleImg.naturalHeight : singleImg.naturalWidth;
+                        const ih = swapped ? singleImg.naturalWidth : singleImg.naturalHeight;
+                        const imgRatio = iw / Math.max(1, ih);
+                        let w = 0.8;
+                        let h = (w * imgRatio) / ratio;
+                        if (h > 0.85) {
+                          h = 0.85;
+                          w = (h * ratio) / imgRatio;
+                        }
+                        setCropRect({
+                          x: (1 - w) / 2,
+                          y: (1 - h) / 2,
+                          w: Math.min(1, w),
+                          h: Math.min(1, h),
+                        });
+                      }
+                    }}
                     className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light py-2 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-200"
                   >
                     <RotateCw className="h-3.5 w-3.5" />
@@ -1240,17 +1345,26 @@ export default function ImageStudioTool({
               <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={async () => {
-                    const blob = await exportCroppedBlob();
-                    if (blob) downloadBlob(blob, `${getBaseName(singleFile.name)}-cropped.png`);
+                    if (busy) return;
+                    setBusy(true);
+                    try {
+                      const blob = await exportCroppedBlob();
+                      if (blob) downloadBlob(blob, `${getBaseName(singleFile.name)}-cropped.png`);
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  <Download className="h-4 w-4" />
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                   <span>{locale === 'zh' ? '导出裁剪高清 PNG' : 'Export Cropped PNG'}</span>
                 </button>
                 <MobileSaveToVaultButton
                   sourceToolId="image-studio"
+                  disabled={busy}
+                  resetKey={`crop-${singleFile.name}-${rotation}-${flipH}-${flipV}-${cropRect.x.toFixed(3)}-${cropRect.y.toFixed(3)}-${cropRect.w.toFixed(3)}-${cropRect.h.toFixed(3)}`}
                   className="w-full"
                   getFiles={async () => {
                     const blob = await exportCroppedBlob();
@@ -1260,14 +1374,21 @@ export default function ImageStudioTool({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={async () => {
-                      const blob = await exportCroppedBlob();
-                      if (blob && (await copyImageBlobToClipboard(blob))) {
-                        setCopied(true);
-                        setTimeout(() => setCopied(false), 1600);
+                      if (busy) return;
+                      setBusy(true);
+                      try {
+                        const blob = await exportCroppedBlob();
+                        if (blob && (await copyImageBlobToClipboard(blob))) {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1600);
+                        }
+                      } finally {
+                        setBusy(false);
                       }
                     }}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light py-2 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light py-2 text-xs font-medium text-slate-700 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                   >
                     {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
                     <span>{copied ? (locale === 'zh' ? '已复制' : 'Copied') : locale === 'zh' ? '复制' : 'Copy'}</span>
@@ -1401,7 +1522,7 @@ export default function ImageStudioTool({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setItems((prev) => prev.filter((x) => x.id !== it.id))}
+                            onClick={() => removeBatchItem(it.id)}
                             className="rounded p-1 text-slate-400 hover:text-rose-500"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -1484,10 +1605,13 @@ export default function ImageStudioTool({
                       try {
                         const full = await buildStitchedCanvas(2400);
                         if (!full) return;
-                        const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
-                        full.width = 0;
-                        full.height = 0;
-                        if (blob) downloadBlob(blob, `ZeroDrop-LongStitch-${items.length}imgs.png`);
+                        try {
+                          const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
+                          if (blob) downloadBlob(blob, `ZeroDrop-LongStitch-${items.length}imgs.png`);
+                        } finally {
+                          full.width = 0;
+                          full.height = 0;
+                        }
                       } finally {
                         setBusy(false);
                       }
@@ -1499,15 +1623,19 @@ export default function ImageStudioTool({
                   </button>
                   <MobileSaveToVaultButton
                     sourceToolId="image-studio"
+                    resetKey={`stitch-${items.map((i) => i.id).join(',')}-${stitchDir}-${stitchGap}-${stitchBg}`}
                     disabled={busy}
                     className="w-full"
                     getFiles={async () => {
                       const full = await buildStitchedCanvas(2400);
                       if (!full) return [];
-                      const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
-                      full.width = 0;
-                      full.height = 0;
-                      return blob ? [{ blob, filename: `ZeroDrop-LongStitch-${items.length}imgs.png` }] : [];
+                      try {
+                        const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
+                        return blob ? [{ blob, filename: `ZeroDrop-LongStitch-${items.length}imgs.png` }] : [];
+                      } finally {
+                        full.width = 0;
+                        full.height = 0;
+                      }
                     }}
                   />
 
@@ -1516,10 +1644,13 @@ export default function ImageStudioTool({
                     getFiles={async () => {
                       const full = await buildStitchedCanvas(2200);
                       if (!full) return [];
-                      const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
-                      full.width = 0;
-                      full.height = 0;
-                      return blob ? [new File([blob], 'stitched-long.png', { type: 'image/png' })] : [];
+                      try {
+                        const blob = await new Promise<Blob | null>((r) => full.toBlob((b) => r(b), 'image/png'));
+                        return blob ? [new File([blob], 'stitched-long.png', { type: 'image/png' })] : [];
+                      } finally {
+                        full.width = 0;
+                        full.height = 0;
+                      }
                     }}
                     onHandoffToTool={onHandoffToTool}
                   />
@@ -1566,6 +1697,11 @@ export default function ImageStudioTool({
                     </button>
                   ))}
                 </div>
+                {gridError && (
+                  <p className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                    {gridError}
+                  </p>
+                )}
                 <button
                   type="button"
                   disabled={busy}
@@ -1577,6 +1713,7 @@ export default function ImageStudioTool({
                 </button>
                 <MobileSaveToVaultButton
                   sourceToolId="image-studio"
+                  resetKey={`grid-${singleFile.name}-${gridPreset}`}
                   disabled={busy}
                   labelZh="切图并保存本地"
                   labelEn="Slice & Save Local"
@@ -1588,6 +1725,15 @@ export default function ImageStudioTool({
                     const ih = singleImg.naturalHeight || singleImg.height;
                     const tileW = Math.floor(iw / cols);
                     const tileH = Math.floor(ih / rows);
+                    if (tileW < 1 || tileH < 1) {
+                      setGridError(
+                        locale === 'zh'
+                          ? `图片尺寸（${iw}×${ih}px）过小，无法切分为 ${cols}×${rows} 网格。`
+                          : `Image (${iw}×${ih}px) is too small to split into a ${cols}×${rows} grid.`
+                      );
+                      return [];
+                    }
+                    setGridError(null);
                     const out: Array<{ blob: Blob; filename: string }> = [];
                     let idx = 1;
                     for (let r = 0; r < rows; r++) {
@@ -1595,18 +1741,21 @@ export default function ImageStudioTool({
                         const tc = document.createElement('canvas');
                         tc.width = tileW;
                         tc.height = tileH;
-                        const tCtx = tc.getContext('2d', { willReadFrequently: true });
-                        if (tCtx) {
-                          tCtx.drawImage(singleImg, c * tileW, r * tileH, tileW, tileH, 0, 0, tileW, tileH);
-                        }
-                        const blob = await new Promise<Blob | null>((res) => tc.toBlob((b) => res(b), 'image/png'));
-                        tc.width = 0;
-                        tc.height = 0;
-                        if (blob) {
-                          out.push({
-                            blob,
-                            filename: `${getBaseName(singleFile.name)}-grid-${String(idx++).padStart(2, '0')}.png`,
-                          });
+                        try {
+                          const tCtx = tc.getContext('2d', { willReadFrequently: true });
+                          if (tCtx) {
+                            tCtx.drawImage(singleImg, c * tileW, r * tileH, tileW, tileH, 0, 0, tileW, tileH);
+                          }
+                          const blob = await new Promise<Blob | null>((res) => tc.toBlob((b) => res(b), 'image/png'));
+                          if (blob) {
+                            out.push({
+                              blob,
+                              filename: `${getBaseName(singleFile.name)}-grid-${String(idx++).padStart(2, '0')}.png`,
+                            });
+                          }
+                        } finally {
+                          tc.width = 0;
+                          tc.height = 0;
                         }
                       }
                     }
@@ -1659,7 +1808,7 @@ export default function ImageStudioTool({
                   className="w-full rounded-xl border border-slate-900/15 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-white/15 dark:bg-[#0F1116] dark:text-white"
                 />
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  {WATERMARK_PRESETS.map((preset) => (
+                  {(locale === 'zh' ? WATERMARK_PRESETS_ZH : WATERMARK_PRESETS_EN).map((preset) => (
                     <button
                       key={preset}
                       type="button"
@@ -1688,7 +1837,7 @@ export default function ImageStudioTool({
                           : 'border-slate-300 dark:border-white/20'
                       }`}
                       style={{ backgroundColor: c.hex }}
-                      title={c.label}
+                      title={locale === 'zh' ? c.zh : c.en}
                     />
                   ))}
                 </div>
@@ -1756,17 +1905,26 @@ export default function ImageStudioTool({
               <div className="space-y-2 border-t border-slate-900/[0.07] pt-3 dark:border-white/[0.07]">
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={async () => {
-                    const blob = await exportWatermarkedBlob();
-                    if (blob) downloadBlob(blob, `${getBaseName(singleFile.name)}-watermarked.png`);
+                    if (busy) return;
+                    setBusy(true);
+                    try {
+                      const blob = await exportWatermarkedBlob();
+                      if (blob) downloadBlob(blob, `${getBaseName(singleFile.name)}-watermarked.png`);
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  <Download className="h-4 w-4" />
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                   <span>{locale === 'zh' ? '导出防盗水印图 (.png)' : 'Export Watermarked PNG'}</span>
                 </button>
                 <MobileSaveToVaultButton
                   sourceToolId="image-studio"
+                  disabled={busy}
+                  resetKey={`wm-${singleFile.name}-${wmText}-${wmColor}-${wmOpacity}-${wmSize}-${wmAngle}-${wmDensity}`}
                   className="w-full"
                   getFiles={async () => {
                     const blob = await exportWatermarkedBlob();
@@ -1776,14 +1934,21 @@ export default function ImageStudioTool({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={async () => {
-                      const blob = await exportWatermarkedBlob();
-                      if (blob && (await copyImageBlobToClipboard(blob))) {
-                        setCopied(true);
-                        setTimeout(() => setCopied(false), 1600);
+                      if (busy) return;
+                      setBusy(true);
+                      try {
+                        const blob = await exportWatermarkedBlob();
+                        if (blob && (await copyImageBlobToClipboard(blob))) {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1600);
+                        }
+                      } finally {
+                        setBusy(false);
                       }
                     }}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light py-2 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-900/10 bg-well-light py-2 text-xs font-medium text-slate-700 disabled:opacity-50 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                   >
                     {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
                     <span>{copied ? (locale === 'zh' ? '已复制' : 'Copied') : locale === 'zh' ? '复制' : 'Copy'}</span>

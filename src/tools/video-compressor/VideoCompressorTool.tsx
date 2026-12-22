@@ -100,8 +100,8 @@ function buildCompressionPlan(params: {
       ? `scale='if(lte(iw,ih),min(${resolution},iw),-2)':'if(lte(iw,ih),-2,min(${resolution},ih))':flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2`
       : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
 
-  const fpsArgs =
-    maxFps > 0 ? (isNativeDesktop ? ['-fpsmax', String(maxFps)] : ['-r', String(maxFps)]) : [];
+  // Both Desktop ffmpeg-static (5.3) and @ffmpeg/core WASM (5.1.4) support -fpsmax, capping FPS without upsampling <30fps clips
+  const fpsArgs = maxFps > 0 ? ['-fpsmax', String(maxFps)] : [];
 
   const canTryAudioCopy =
     isNativeDesktop && !stripAudio && ['mp4', 'm4v'].includes(inputExt.toLowerCase());
@@ -138,6 +138,8 @@ function buildCompressionPlan(params: {
     cpuPreset,
     '-pix_fmt',
     'yuv420p',
+    '-sn',
+    '-dn',
     '-movflags',
     '+faststart',
     ...audioArgs,
@@ -191,6 +193,8 @@ function buildCompressionPlan(params: {
         '1',
         '-b:v',
         '0',
+        '-sn',
+        '-dn',
         '-movflags',
         '+faststart',
         ...audioPrimary,
@@ -219,6 +223,8 @@ function buildCompressionPlan(params: {
         '0',
         '-pix_fmt',
         'yuv420p',
+        '-sn',
+        '-dn',
         '-movflags',
         '+faststart',
         ...audioPrimary,
@@ -247,6 +253,8 @@ function buildCompressionPlan(params: {
       '0',
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioSafe,
@@ -275,6 +283,8 @@ function buildCompressionPlan(params: {
       String(amfQp),
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -305,6 +315,8 @@ function buildCompressionPlan(params: {
       String(qsvQ),
       '-pix_fmt',
       'nv12',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -336,6 +348,8 @@ function buildCompressionPlan(params: {
       String(mfQuality),
       '-pix_fmt',
       'nv12',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -365,6 +379,8 @@ function buildCompressionPlan(params: {
       '1',
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -381,7 +397,7 @@ function buildCompressionPlan(params: {
   } else {
     // Linux h264_vaapi
     const vaQp = Math.min(40, crf + 2);
-    primaryArgs = [
+    const makeVaapi = (audioArgs: string[]) => [
       '-vaapi_device',
       '/dev/dri/renderD128',
       '-i',
@@ -393,13 +409,21 @@ function buildCompressionPlan(params: {
       'h264_vaapi',
       '-qp',
       String(vaQp),
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
-      ...audioPrimary,
+      ...audioArgs,
       outputName,
     ];
+    primaryArgs = makeVaapi(audioPrimary);
     attemptLabelsZh.push(hwEncoder.labelZh);
     attemptLabelsEn.push(hwEncoder.label);
+    if (canTryAudioCopy) {
+      fallbackArgs.push(makeVaapi(audioSafe));
+      attemptLabelsZh.push(hwEncoder.labelZh);
+      attemptLabelsEn.push(hwEncoder.label);
+    }
   }
 
   // Final guaranteed safety net: universal CPU libx264 + AAC
@@ -610,6 +634,10 @@ export default function VideoCompressorTool({
           }
         );
 
+        if (controller.signal.aborted) {
+          res.release();
+          return;
+        }
         const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
         const unified: UnifiedOutput = {
           url: res.url,
@@ -706,6 +734,10 @@ export default function VideoCompressorTool({
         },
       });
 
+      if (controller.signal.aborted) {
+        result.release();
+        return;
+      }
       const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
       const labels = locale === 'zh' ? plan.attemptLabelsZh : plan.attemptLabelsEn;
       const usedIdx = typeof result.attemptIndex === 'number' ? result.attemptIndex : 0;

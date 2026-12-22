@@ -6,6 +6,7 @@ import android.animation.ObjectAnimator;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,6 +14,7 @@ import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
+import java.util.Locale;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.splashscreen.SplashScreen;
@@ -32,6 +34,8 @@ public class MainActivity extends BridgeActivity {
 
     private volatile boolean jsHasBackTarget = false;
     private volatile boolean keepSplashOnScreen = true;
+    private volatile String uiLocale = null;
+    private WebView bridgedWebView = null;
     private long lastHomeBackPressMs = 0L;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable splashTimeoutRunnable = () -> keepSplashOnScreen = false;
@@ -62,6 +66,7 @@ public class MainActivity extends BridgeActivity {
         mainHandler.postDelayed(splashTimeoutRunnable, SPLASH_TIMEOUT_MS);
 
         registerPlugin(VideoCompressorPlugin.class);
+        registerPlugin(LocalSavePlugin.class);
         super.onCreate(savedInstanceState);
 
         // Unified edge-to-edge across Android 7-16 with explicit native safe-area padding
@@ -87,7 +92,12 @@ public class MainActivity extends BridgeActivity {
                     bars.right,
                     bottomInset
                 );
-                // Zero out already-applied insets instead of returning CONSUMED so:
+                // On Android 7-10 (API < 30), WindowInsetsCompat.Builder.setInsets(Type.ime(), NONE)
+                // is a no-op; consume directly so WebView never double-pads status bar or keyboard.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    return WindowInsetsCompat.CONSUMED;
+                }
+                // Zero out already-applied insets on Android 11+ instead of returning CONSUMED so:
                 // 1) WebView >= 139 does not double-shrink its visual viewport for IME, and
                 // 2) Inset recalculation still fires reliably when keyboard opens/closes.
                 return new WindowInsetsCompat.Builder(windowInsets)
@@ -102,31 +112,6 @@ public class MainActivity extends BridgeActivity {
             ViewCompat.requestApplyInsets(content);
         }
 
-        // Expose lightweight native bridge for theme sync, splash dismissal, and synchronous back-stack state
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            WebView webView = getBridge().getWebView();
-            webView.addJavascriptInterface(new Object() {
-                @JavascriptInterface
-                public void setSystemBarTheme(boolean isDark) {
-                    saveThemePreference(isDark);
-                    runOnUiThread(() -> applySystemBarAppearance(isDark));
-                }
-
-                @JavascriptInterface
-                public void notifyAppReady() {
-                    mainHandler.post(() -> {
-                        mainHandler.removeCallbacks(splashTimeoutRunnable);
-                        keepSplashOnScreen = false;
-                    });
-                }
-
-                @JavascriptInterface
-                public void setHasBackTarget(boolean hasTarget) {
-                    jsHasBackTarget = hasTarget;
-                }
-            }, "ZeroDropAndroid");
-        }
-
         // Synchronous Android back gesture handler:
         // 1. Inside any modal/camera/document/tool -> pop JS back stack (returns step-by-step to home)
         // 2. On homepage -> double-back within 2s to exit (prevents accidental exit)
@@ -136,21 +121,86 @@ public class MainActivity extends BridgeActivity {
                 WebView webView = (getBridge() != null) ? getBridge().getWebView() : null;
                 if (jsHasBackTarget && webView != null) {
                     webView.evaluateJavascript(
-                        "window.__ZERODROP_HANDLE_BACK__ && window.__ZERODROP_HANDLE_BACK__()",
-                        null
+                        "Boolean(window.__ZERODROP_HANDLE_BACK__ && window.__ZERODROP_HANDLE_BACK__())",
+                        value -> {
+                            if (!"true".equals(value)) {
+                                jsHasBackTarget = false;
+                                handleHomeExitBackPress();
+                            }
+                        }
                     );
                     return;
                 }
 
-                long now = System.currentTimeMillis();
-                if (now - lastHomeBackPressMs < 2000L) {
-                    finish();
-                } else {
-                    lastHomeBackPressMs = now;
-                    Toast.makeText(MainActivity.this, "再按一次退出 ZeroDrop", Toast.LENGTH_SHORT).show();
-                }
+                handleHomeExitBackPress();
             }
         });
+    }
+
+    @Override
+    protected void load() {
+        // Attach ZeroDropAndroid BEFORE Capacitor Bridge.loadWebView() calls webView.loadUrl(),
+        // eliminating any race where index.html / React boots before the JS interface is visible.
+        WebView preLoadWebView = findViewById(com.getcapacitor.android.R.id.webview);
+        if (preLoadWebView != null) {
+            attachZeroDropAndroidBridge(preLoadWebView);
+        }
+        super.load();
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            attachZeroDropAndroidBridge(getBridge().getWebView());
+        }
+    }
+
+    private void attachZeroDropAndroidBridge(WebView webView) {
+        if (webView == null || webView == bridgedWebView) return;
+        bridgedWebView = webView;
+        webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void setSystemBarTheme(boolean isDark) {
+                saveThemePreference(isDark);
+                runOnUiThread(() -> applySystemBarAppearance(isDark));
+            }
+
+            @JavascriptInterface
+            public void setLocale(String locale) {
+                if ("en".equalsIgnoreCase(locale) || "zh".equalsIgnoreCase(locale)) {
+                    uiLocale = locale.toLowerCase(Locale.ROOT);
+                }
+            }
+
+            @JavascriptInterface
+            public void notifyAppReady() {
+                mainHandler.post(() -> {
+                    mainHandler.removeCallbacks(splashTimeoutRunnable);
+                    keepSplashOnScreen = false;
+                });
+            }
+
+            @JavascriptInterface
+            public void setHasBackTarget(boolean hasTarget) {
+                jsHasBackTarget = hasTarget;
+            }
+        }, "ZeroDropAndroid");
+    }
+
+    private boolean isChineseLocale() {
+        if ("zh".equals(uiLocale)) return true;
+        if ("en".equals(uiLocale)) return false;
+        String sysLang = Locale.getDefault().getLanguage();
+        return sysLang != null && sysLang.toLowerCase(Locale.ROOT).startsWith("zh");
+    }
+
+    private void handleHomeExitBackPress() {
+        long now = System.currentTimeMillis();
+        if (now - lastHomeBackPressMs < 2000L) {
+            finish();
+        } else {
+            lastHomeBackPressMs = now;
+            String msg = isChineseLocale()
+                ? "再按一次退出 ZeroDrop"
+                : "Press back again to exit ZeroDrop";
+            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -175,6 +225,7 @@ public class MainActivity extends BridgeActivity {
             .apply();
     }
 
+    @SuppressWarnings("deprecation")
     private void applySystemBarAppearance(boolean isDark) {
         int bgColor = isDark ? DARK_BG : LIGHT_BG;
         getWindow().getDecorView().setBackgroundColor(bgColor);
@@ -184,6 +235,13 @@ public class MainActivity extends BridgeActivity {
         }
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().setBackgroundColor(bgColor);
+        }
+        // Android 7.0-7.1 (API 24-25) only supports white navigation bar icons;
+        // apply a dark scrim in Light Mode so nav buttons remain clearly visible.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O && !isDark) {
+            getWindow().setNavigationBarColor(0xB3000000);
+        } else {
+            getWindow().setNavigationBarColor(Color.TRANSPARENT);
         }
         WindowInsetsControllerCompat controller =
             WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());

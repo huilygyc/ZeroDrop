@@ -18,6 +18,7 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
+import { patchJpegDpi300 } from '../../lib/imageConverter';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
@@ -267,13 +268,16 @@ function renderSixInchPrintSheet(
   return { canvas: sheet, count: cols * rows, cols, rows };
 }
 
-async function encodeCanvasUnderKb(canvas: HTMLCanvasElement, maxKb: number): Promise<Blob> {
+async function encodeCanvasUnderKb(
+  canvas: HTMLCanvasElement,
+  maxKb: number
+): Promise<{ blob: Blob; exceededCap: boolean }> {
   const maxBytes = maxKb * 1024;
-  let lo = 0.15;
+  let lo = 0.06;
   let hi = 0.96;
   let bestBlob: Blob | null = null;
 
-  for (let step = 0; step < 8; step++) {
+  for (let step = 0; step < 9; step++) {
     const mid = (lo + hi) * 0.5;
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob((b) => r(b), 'image/jpeg', mid));
     if (!blob) break;
@@ -285,10 +289,13 @@ async function encodeCanvasUnderKb(canvas: HTMLCanvasElement, maxKb: number): Pr
     }
   }
 
-  if (bestBlob) return bestBlob;
-  return new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Encode failed'))), 'image/jpeg', 0.15)
-  );
+  const rawBlob =
+    bestBlob ||
+    (await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Encode failed'))), 'image/jpeg', 0.06)
+    ));
+  const patched = await patchJpegDpi300(rawBlob, 300);
+  return { blob: patched, exceededCap: patched.size > maxBytes };
 }
 
 export default function IdPhotoTool({
@@ -305,6 +312,7 @@ export default function IdPhotoTool({
   const [aiRunning, setAiRunning] = useState(false);
   const [aiProgress, setAiProgress] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [exportWarning, setExportWarning] = useState<string | null>(null);
 
   const [presetId, setPresetId] = useState<string>('1inch');
   const [bgId, setBgId] = useState<string>('blue');
@@ -578,7 +586,12 @@ export default function IdPhotoTool({
     dragRef.current = null;
   };
 
-  const buildSingleExportBlob = async (): Promise<{ blob: Blob; ext: string } | null> => {
+  const buildSingleExportBlob = async (): Promise<{
+    blob: Blob;
+    ext: string;
+    exceededCap?: boolean;
+    maxKb?: number;
+  } | null> => {
     if (!activePortrait) return null;
     const single = renderSingleIdCanvas(
       activePortrait,
@@ -594,11 +607,11 @@ export default function IdPhotoTool({
     try {
       if (exportCap === 'png') {
         const blob = await new Promise<Blob | null>((r) => single.toBlob((b) => r(b), 'image/png'));
-        return blob ? { blob, ext: 'png' } : null;
+        return blob ? { blob, ext: 'png', exceededCap: false } : null;
       }
       const maxKb = exportCap === '50kb' ? 50 : exportCap === '100kb' ? 100 : 200;
-      const blob = await encodeCanvasUnderKb(single, maxKb);
-      return { blob, ext: 'jpg' };
+      const { blob, exceededCap } = await encodeCanvasUnderKb(single, maxKb);
+      return { blob, ext: 'jpg', exceededCap, maxKb };
     } finally {
       single.width = 0;
       single.height = 0;
@@ -608,11 +621,19 @@ export default function IdPhotoTool({
   const handleDownloadSingle = async () => {
     if (!file || exporting) return;
     setExporting(true);
+    setExportWarning(null);
     try {
       const res = await buildSingleExportBlob();
       if (!res) return;
+      if (res.exceededCap && res.maxKb) {
+        setExportWarning(
+          locale === 'zh'
+            ? `最低画质下仍为 ${formatBytes(res.blob.size)}（超出 ${res.maxKb}KB 上限），建议改选更小尺寸规格或换纯色背景。`
+            : `Even at minimum JPEG quality the file is ${formatBytes(res.blob.size)} (above the ${res.maxKb}KB cap). Try a smaller size preset or solid background.`
+        );
+      }
       setLastExportInfo(
-        `${preset.width}×${preset.height}px · ${formatBytes(res.blob.size)}`
+        `${preset.width}×${preset.height}px${res.ext === 'jpg' ? ' · 300 DPI' : ''} · ${formatBytes(res.blob.size)}`
       );
       downloadBlob(res.blob, `${getBaseName(file.name)}-${preset.id}.${res.ext}`);
     } finally {
@@ -623,6 +644,7 @@ export default function IdPhotoTool({
   const handleDownloadSheet = async () => {
     if (!file || !activePortrait || exporting) return;
     setExporting(true);
+    setExportWarning(null);
     try {
       const single = renderSingleIdCanvas(
         activePortrait,
@@ -642,9 +664,10 @@ export default function IdPhotoTool({
         const res = renderSixInchPrintSheet(single, preset, showCutGuides);
         sheet = res.canvas;
         count = res.count;
-        blob = await new Promise<Blob | null>((r) =>
+        const raw = await new Promise<Blob | null>((r) =>
           sheet!.toBlob((b) => r(b), 'image/jpeg', 0.95)
         );
+        blob = raw ? await patchJpegDpi300(raw, 300) : null;
       } finally {
         single.width = 0;
         single.height = 0;
@@ -655,7 +678,9 @@ export default function IdPhotoTool({
       }
       if (blob) {
         setLastExportInfo(
-          `6寸冲印版 (${count}张) · ${PRINT_6INCH_W}×${PRINT_6INCH_H}px · ${formatBytes(blob.size)}`
+          locale === 'zh'
+            ? `6寸冲印版 (${count}张) · ${PRINT_6INCH_W}×${PRINT_6INCH_H}px · 300 DPI · ${formatBytes(blob.size)}`
+            : `4×6" Print Sheet (${count} pcs) · ${PRINT_6INCH_W}×${PRINT_6INCH_H}px · 300 DPI · ${formatBytes(blob.size)}`
         );
         downloadBlob(blob, `${getBaseName(file.name)}-6inch-${count}pcs.jpg`);
       }
@@ -671,6 +696,7 @@ export default function IdPhotoTool({
     setCutoutImg(null);
     setAiRunning(false);
     setAiError(null);
+    setExportWarning(null);
     setLastExportInfo(null);
   };
 
@@ -1045,18 +1071,28 @@ export default function IdPhotoTool({
             <div className="grid grid-cols-2 gap-2 empty:hidden">
               <MobileSaveToVaultButton
                 sourceToolId="id-photo"
+                resetKey={`single-${file.name}-${presetId}-${bgId}-${customColor}-${zoom}-${offsetX}-${offsetY}-${brightness}-${exportCap}-${useCutout}`}
                 disabled={exporting || aiRunning}
                 labelZh="保存单张本地"
                 labelEn="Save Photo"
                 className="w-full"
                 getFiles={async () => {
+                  setExportWarning(null);
                   const res = await buildSingleExportBlob();
                   if (!res) return [];
+                  if (res.exceededCap && res.maxKb) {
+                    setExportWarning(
+                      locale === 'zh'
+                        ? `最低画质下仍为 ${formatBytes(res.blob.size)}（超出 ${res.maxKb}KB 上限），建议改选更小尺寸规格或换纯色背景。`
+                        : `Even at minimum JPEG quality the file is ${formatBytes(res.blob.size)} (above the ${res.maxKb}KB cap). Try a smaller size preset or solid background.`
+                    );
+                  }
                   return [{ blob: res.blob, filename: `${getBaseName(file.name)}-${preset.id}.${res.ext}` }];
                 }}
               />
               <MobileSaveToVaultButton
                 sourceToolId="id-photo"
+                resetKey={`sheet-${file.name}-${presetId}-${bgId}-${customColor}-${zoom}-${offsetX}-${offsetY}-${brightness}-${useCutout}-${showCutGuides}`}
                 disabled={exporting || aiRunning || !activePortrait}
                 labelZh="保存6寸本地"
                 labelEn="Save Sheet"
@@ -1081,9 +1117,10 @@ export default function IdPhotoTool({
                     const res = renderSixInchPrintSheet(single, preset, showCutGuides);
                     sheet = res.canvas;
                     count = res.count;
-                    blob = await new Promise<Blob | null>((r) =>
+                    const raw = await new Promise<Blob | null>((r) =>
                       sheet!.toBlob((b) => r(b), 'image/jpeg', 0.95)
                     );
+                    blob = raw ? await patchJpegDpi300(raw, 300) : null;
                   } finally {
                     single.width = 0;
                     single.height = 0;
@@ -1097,6 +1134,12 @@ export default function IdPhotoTool({
                 }}
               />
             </div>
+
+            {exportWarning && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                {exportWarning}
+              </div>
+            )}
 
             {lastExportInfo && (
               <p className="flex items-center justify-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">

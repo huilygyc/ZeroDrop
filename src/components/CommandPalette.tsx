@@ -15,6 +15,7 @@ export function CommandPalette({ open, onClose, onSelectTool }: CommandPalettePr
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const results = useMemo(() => searchTools(query), [query]);
 
@@ -29,6 +30,11 @@ export function CommandPalette({ open, onClose, onSelectTool }: CommandPalettePr
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, open, results]);
 
   useEffect(() => {
     if (!open) return;
@@ -70,7 +76,12 @@ export function CommandPalette({ open, onClose, onSelectTool }: CommandPalettePr
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-full w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-900/15 bg-white shadow-2xl dark:border-white/12 dark:bg-[#14171E] sm:max-h-[72vh]">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.nav.searchPlaceholder}
+        className="flex max-h-full w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-900/15 bg-white shadow-2xl dark:border-white/12 dark:bg-[#14171E] sm:max-h-[72vh]"
+      >
         {/* Search Input */}
         <div className="flex shrink-0 items-center gap-2.5 border-b border-slate-900/[0.08] px-3.5 py-3 dark:border-white/[0.08] sm:gap-3 sm:px-4 sm:py-3.5">
           <Search className="h-4 w-4 shrink-0 text-slate-400" />
@@ -115,6 +126,9 @@ export function CommandPalette({ open, onClose, onSelectTool }: CommandPalettePr
                 return (
                   <button
                     key={tool.id}
+                    ref={(el) => {
+                      itemRefs.current[index] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setActiveIndex(index)}
                     onClick={() => {

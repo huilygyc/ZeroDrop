@@ -31,6 +31,8 @@ export interface ToolDefinition {
   acceptedExtensions: string[];
   /** Format badges shown on tool cards (e.g., ['PNG', 'JPG', 'WEBP']) */
   formatBadges: string[];
+  /** Optional Simplified Chinese format badges shown when UI locale is 'zh' */
+  formatBadgesZh?: string[];
   /** Priority weight when matched by Smart Universal Dropzone (higher appears first) */
   dropPriority: number;
   name: LocalizedText;

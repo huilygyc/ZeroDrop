@@ -12,6 +12,7 @@
  */
 
 import { buildMultiSizeIcoBlob } from './icoEncoder';
+import { readBlobBytes } from './metadataScrubber';
 
 export type ImageOutputFormat = 'jpg' | 'png' | 'webp' | 'bmp' | 'ico' | 'gif' | 'avif';
 export type ImageResizeMode = 'keep' | 'maxSide' | 'percent';
@@ -135,8 +136,8 @@ export async function detectAvifEncodeSupport(): Promise<boolean> {
     cachedAvifSupport = false;
     return false;
   }
+  const c = document.createElement('canvas');
   try {
-    const c = document.createElement('canvas');
     c.width = 4;
     c.height = 4;
     const ctx = c.getContext('2d');
@@ -152,6 +153,9 @@ export async function detectAvifEncodeSupport(): Promise<boolean> {
     cachedAvifSupport = Boolean(blob && blob.type === 'image/avif' && blob.size > 0);
   } catch {
     cachedAvifSupport = false;
+  } finally {
+    c.width = 0;
+    c.height = 0;
   }
   return cachedAvifSupport;
 }
@@ -215,7 +219,8 @@ export async function decodeImageFile(
   let loadBlob: Blob = typedBlob;
   if (isSvg) {
     // Inspect ONLY the opening <svg ...> tag (never inner <rect width="...">!) and avoid duplicate attributes
-    const raw = await typedBlob.text();
+    const rawBytes = await readBlobBytes(typedBlob);
+    const raw = new TextDecoder('utf-8').decode(rawBytes);
     const patched = raw.replace(/<svg\b([^>]*)>/i, (fullMatch, attrs: string) => {
       const hasW = /\bwidth\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(attrs);
       const hasH = /\bheight\s*=\s*["']\s*[\d.]+(?:px)?\s*["']/i.test(attrs);
@@ -247,12 +252,24 @@ export async function decodeImageFile(
   // Fast & rock-solid createImageBitmap path for raster images (handles AVIF/WebP/PNG/JPG even when
   // OS reports application/octet-stream and never stalls on <img> event loops)
   if (!isSvg && typeof createImageBitmap === 'function') {
+    let timedOut = false;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
+      const bitmapPromise = createImageBitmap(loadBlob).then((bmp) => {
+        if (timedOut) {
+          bmp.close();
+          throw new Error('ImageBitmap decode timeout');
+        }
+        return bmp;
+      });
       const bitmap = await Promise.race([
-        createImageBitmap(loadBlob),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('ImageBitmap decode timeout')), 12000)
-        ),
+        bitmapPromise,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('ImageBitmap decode timeout'));
+          }, 12000);
+        }),
       ]);
       if (bitmap.width > 0 && bitmap.height > 0) {
         const clamped = clampUniform8192(bitmap.width, bitmap.height);
@@ -267,6 +284,8 @@ export async function decodeImageFile(
       bitmap.close();
     } catch {
       // Fall through to HTMLImageElement decoder (supports ICO, animated GIF first frame, older browsers)
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
   }
 
@@ -715,9 +734,13 @@ export async function convertImageFile(
               reject(new Error(`Failed to encode ${meta.label}`));
               return;
             }
-            // Guard against silent browser fallback (e.g. AVIF unsupported -> browser emits PNG)
+            // Guard against silent browser fallback (e.g. AVIF / WebP unsupported -> browser emits PNG)
             if (options.format === 'avif' && b.type !== 'image/avif') {
               reject(new Error('AVIF encoding is not supported in this browser runtime'));
+              return;
+            }
+            if (options.format === 'webp' && b.type && b.type !== 'image/webp') {
+              reject(new Error('WebP encoding is not supported in this browser runtime'));
               return;
             }
             resolve(b);
@@ -741,4 +764,71 @@ export async function convertImageFile(
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Patches (or inserts) the JPEG APP0 JFIF density header to exact 300×300 DPI
+ * (units = 1, Xdensity = 300, Ydensity = 300) without re-encoding pixels.
+ * Preserves exact file size when APP0 JFIF is already present.
+ */
+export async function patchJpegDpi300(blob: Blob, dpi = 300): Promise<Blob> {
+  const bytes = await readBlobBytes(blob);
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return blob;
+  }
+
+  const clampedDpi = Math.max(1, Math.min(65535, Math.round(dpi)));
+  const dpiHi = (clampedDpi >> 8) & 0xff;
+  const dpiLo = clampedDpi & 0xff;
+
+  let offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue;
+    if (offset + 2 > bytes.length) break;
+    const segLen = (bytes[offset] << 8) | bytes[offset + 1];
+    if (segLen < 2 || offset + segLen > bytes.length) break;
+
+    if (marker === 0xe0 && segLen >= 16) {
+      const payload = offset + 2;
+      if (
+        bytes[payload] === 0x4a && // 'J'
+        bytes[payload + 1] === 0x46 && // 'F'
+        bytes[payload + 2] === 0x49 && // 'I'
+        bytes[payload + 3] === 0x46 && // 'F'
+        bytes[payload + 4] === 0x00
+      ) {
+        const out = new Uint8Array(bytes);
+        out[payload + 7] = 0x01; // units: pixels per inch (DPI)
+        out[payload + 8] = dpiHi;
+        out[payload + 9] = dpiLo;
+        out[payload + 10] = dpiHi;
+        out[payload + 11] = dpiLo;
+        return new Blob([out], { type: 'image/jpeg' });
+      }
+    }
+    offset += segLen;
+  }
+
+  // No APP0 JFIF marker found: insert a canonical 18-byte JFIF APP0 immediately after SOI (FF D8)
+  const jfifApp0 = new Uint8Array([
+    0xff, 0xe0,
+    0x00, 0x10, // segment length = 16
+    0x4a, 0x46, 0x49, 0x46, 0x00, // "JFIF\0"
+    0x01, 0x01, // version 1.01
+    0x01, // units = DPI
+    dpiHi, dpiLo, // Xdensity
+    dpiHi, dpiLo, // Ydensity
+    0x00, 0x00, // Xthumbnail, Ythumbnail
+  ]);
+  const merged = new Uint8Array(bytes.length + jfifApp0.length);
+  merged[0] = 0xff;
+  merged[1] = 0xd8;
+  merged.set(jfifApp0, 2);
+  merged.set(bytes.subarray(2), 2 + jfifApp0.length);
+  return new Blob([merged], { type: 'image/jpeg' });
 }

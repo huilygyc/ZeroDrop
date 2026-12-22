@@ -17,6 +17,7 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { scrubImageMetadata, type ScrubResult } from '../../lib/metadataScrubber';
+import { safeExifrParse } from '../../lib/aiMetadata';
 import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
@@ -57,38 +58,37 @@ function formatTagValue(val: unknown): string {
   return String(val);
 }
 
+const MAX_CONCURRENT_SCANS = 2;
+const PRESENT_WILL_SCRUB_TOKEN = '__PRESENT_WILL_SCRUB__';
+
 async function inspectPhotoExif(file: File): Promise<ParsedExifSummary> {
   try {
-    const exifr = await import('exifr');
-    const [allTags, gps] = await Promise.all([
-      exifr
-        .parse(file, {
-          ihdr: false,
-          jfif: false,
-          icc: false,
-          tiff: true,
-          exif: true,
-          gps: true,
-          iptc: true,
-          xmp: true,
-        })
-        .catch(() => null),
-      exifr.gps(file).catch(() => null),
-    ]);
+    const allTags = await safeExifrParse(file, {
+      ihdr: false,
+      jfif: false,
+      icc: false,
+      tiff: true,
+      exif: true,
+      gps: true,
+      iptc: true,
+      xmp: true,
+      userComment: true,
+    });
 
     const entries: Array<[string, string]> = [];
-    if (allTags && typeof allTags === 'object') {
-      for (const [k, v] of Object.entries(allTags as Record<string, unknown>)) {
+    if (allTags) {
+      for (const [k, v] of Object.entries(allTags)) {
         if (k === 'errors' || v === undefined || v === null) continue;
-        if (k === 'MakerNote' || k === 'UserComment') {
-          entries.push([k, '[Present — will be scrubbed]']);
+        if (k === 'MakerNote' || k === 'makerNote' || k === 'UserComment' || k === 'userComment') {
+          const displayKey = k === 'userComment' ? 'UserComment' : k === 'makerNote' ? 'MakerNote' : k;
+          entries.push([displayKey, PRESENT_WILL_SCRUB_TOKEN]);
         } else {
           entries.push([k, formatTagValue(v).slice(0, 140)]);
         }
       }
     }
 
-    const record = (allTags || {}) as Record<string, unknown>;
+    const record = allTags || {};
     const make = record.Make ? String(record.Make).trim() : '';
     const model = record.Model ? String(record.Model).trim() : '';
     const camera = [make, model && !model.startsWith(make) ? model : '']
@@ -98,8 +98,8 @@ async function inspectPhotoExif(file: File): Promise<ParsedExifSummary> {
 
     const takenRaw = record.DateTimeOriginal || record.CreateDate || record.ModifyDate;
     const takenAt = takenRaw ? formatTagValue(takenRaw) : undefined;
-    const lat = gps?.latitude ?? (typeof record.latitude === 'number' ? record.latitude : undefined);
-    const lng = gps?.longitude ?? (typeof record.longitude === 'number' ? record.longitude : undefined);
+    const lat = typeof record.latitude === 'number' ? record.latitude : undefined;
+    const lng = typeof record.longitude === 'number' ? record.longitude : undefined;
 
     return {
       hasGps: typeof lat === 'number' && typeof lng === 'number',
@@ -126,71 +126,113 @@ export default function ExifScrubberTool({
   const [items, setItems] = useState<PhotoItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zipping, setZipping] = useState(false);
+  const [batchScrubbing, setBatchScrubbing] = useState(false);
 
   const itemsRef = useRef<PhotoItem[]>([]);
   itemsRef.current = items;
   const addInputRef = useRef<HTMLInputElement>(null);
+  const unmountedRef = useRef(false);
+  const scanEpochRef = useRef(0);
+  const scanQueueRef = useRef<Array<{ id: string; file: File; epoch: number }>>([]);
+  const activeScansRef = useRef(0);
+  const removedIdsRef = useRef<Set<string>>(new Set());
+  const scrubbingIdsRef = useRef<Set<string>>(new Set());
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    scanEpochRef.current++;
+    scanQueueRef.current = [];
     for (const item of itemsRef.current) URL.revokeObjectURL(item.url);
   });
 
-  const addFiles = useCallback((incoming: File[]) => {
-    const valid = incoming.filter(
-      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|avif)$/i.test(f.name)
-    );
-    if (valid.length === 0) return;
-
-    const created: PhotoItem[] = valid.map((file) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      url: URL.createObjectURL(file),
-      scanning: true,
-      exif: null,
-      scrubbing: false,
-    }));
-
-    setItems((prev) => [...prev, ...created]);
-    setSelectedId((prev) => prev ?? created[0].id);
-
-    for (const entry of created) {
-      void inspectPhotoExif(entry.file).then((exif) => {
-        setItems((prev) =>
-          prev.map((i) => (i.id === entry.id ? { ...i, scanning: false, exif } : i))
-        );
-      });
+  const pumpScanQueue = useCallback(() => {
+    while (activeScansRef.current < MAX_CONCURRENT_SCANS && scanQueueRef.current.length > 0) {
+      const task = scanQueueRef.current.shift()!;
+      if (
+        unmountedRef.current ||
+        task.epoch !== scanEpochRef.current ||
+        removedIdsRef.current.has(task.id)
+      ) {
+        continue;
+      }
+      activeScansRef.current++;
+      void inspectPhotoExif(task.file)
+        .then((exif) => {
+          if (
+            unmountedRef.current ||
+            task.epoch !== scanEpochRef.current ||
+            removedIdsRef.current.has(task.id)
+          ) {
+            return;
+          }
+          setItems((prev) =>
+            prev.map((i) => (i.id === task.id ? { ...i, scanning: false, exif } : i))
+          );
+        })
+        .finally(() => {
+          activeScansRef.current = Math.max(0, activeScansRef.current - 1);
+          if (!unmountedRef.current) pumpScanQueue();
+        });
     }
   }, []);
+
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      const valid = incoming.filter(
+        (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|avif)$/i.test(f.name)
+      );
+      if (valid.length === 0) return;
+
+      const epoch = scanEpochRef.current;
+      const created: PhotoItem[] = valid.map((file) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        url: URL.createObjectURL(file),
+        scanning: true,
+        exif: null,
+        scrubbing: false,
+      }));
+
+      setItems((prev) => [...prev, ...created]);
+      setSelectedId((prev) => prev ?? created[0].id);
+
+      for (const entry of created) {
+        scanQueueRef.current.push({ id: entry.id, file: entry.file, epoch });
+      }
+      pumpScanQueue();
+    },
+    [pumpScanQueue]
+  );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, addFiles);
 
   const scrubItem = async (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
-    if (!target) return;
+    if (!target || target.scrubbing || scrubbingIdsRef.current.has(id)) return;
+    scrubbingIdsRef.current.add(id);
     setItems((prev) =>
       prev.map((i) => (i.id === id ? { ...i, scrubbing: true, error: undefined } : i))
     );
 
     try {
       const scrubbed = await scrubImageMetadata(target.file);
-      // Independently re-verify scrubbed bytes with exifr
-      const exifr = await import('exifr');
-      const remaining = await exifr
-        .parse(scrubbed.blob, {
-          ihdr: false,
-          jfif: false,
-          icc: false,
-          tiff: true,
-          exif: true,
-          gps: true,
-          iptc: true,
-          xmp: true,
-        })
-        .catch(() => null);
+      // Independently re-verify scrubbed bytes with safeExifrParse
+      const remaining = await safeExifrParse(scrubbed.blob, {
+        ihdr: false,
+        jfif: false,
+        icc: false,
+        tiff: true,
+        exif: true,
+        gps: true,
+        iptc: true,
+        xmp: true,
+        userComment: true,
+      });
       const remainingCount = remaining
-        ? Object.keys(remaining as Record<string, unknown>).filter((k) => k !== 'errors').length
+        ? Object.keys(remaining).filter((k) => k !== 'errors').length
         : 0;
 
+      if (unmountedRef.current || removedIdsRef.current.has(id)) return;
       setItems((prev) =>
         prev.map((i) =>
           i.id === id
@@ -199,6 +241,7 @@ export default function ExifScrubberTool({
         )
       );
     } catch (err) {
+      if (unmountedRef.current || removedIdsRef.current.has(id)) return;
       const reason = err instanceof Error ? err.message : '';
       const msg =
         reason === 'ANIMATED_IMAGE'
@@ -211,14 +254,24 @@ export default function ExifScrubberTool({
       setItems((prev) =>
         prev.map((i) => (i.id === id ? { ...i, scrubbing: false, error: msg } : i))
       );
+    } finally {
+      scrubbingIdsRef.current.delete(id);
     }
   };
 
   const scrubAll = async () => {
-    for (const item of itemsRef.current) {
-      if (!item.scrubbed) {
-        await scrubItem(item.id);
+    if (batchScrubbing) return;
+    setBatchScrubbing(true);
+    try {
+      const ids = itemsRef.current
+        .filter((item) => !item.scrubbed && !item.scrubbing)
+        .map((item) => item.id);
+      for (const id of ids) {
+        if (unmountedRef.current) break;
+        await scrubItem(id);
       }
+    } finally {
+      if (!unmountedRef.current) setBatchScrubbing(false);
     }
   };
 
@@ -258,16 +311,21 @@ export default function ExifScrubberTool({
   };
 
   const removeItem = (id: string) => {
+    if (batchScrubbing || zipping) return;
     const target = itemsRef.current.find((i) => i.id === id);
-    setItems((prev) => {
-      const next = prev.filter((i) => i.id !== id);
-      if (selectedId === id) setSelectedId(next[0]?.id ?? null);
-      return next;
-    });
+    removedIdsRef.current.add(id);
+    scanQueueRef.current = scanQueueRef.current.filter((task) => task.id !== id);
+    const next = itemsRef.current.filter((i) => i.id !== id);
+    setItems(next);
+    if (selectedId === id) setSelectedId(next[0]?.id ?? null);
     if (target) setTimeout(() => URL.revokeObjectURL(target.url), 200);
   };
 
   const clearAll = () => {
+    if (batchScrubbing || zipping) return;
+    scanEpochRef.current++;
+    scanQueueRef.current = [];
+    removedIdsRef.current.clear();
     for (const i of itemsRef.current) URL.revokeObjectURL(i.url);
     setItems([]);
     setSelectedId(null);
@@ -279,12 +337,13 @@ export default function ExifScrubberTool({
   );
 
   const scrubbedCount = items.filter((i) => i.scrubbed).length;
+  const anyScrubbing = batchScrubbing || items.some((i) => i.scrubbing);
 
   if (items.length === 0) {
     return (
       <div className="mx-auto max-w-3xl">
         <FileDropArea
-          accept="image/jpeg,image/png,image/webp"
+          accept="image/jpeg,image/png,image/webp,image/avif"
           multiple
           onFiles={addFiles}
           title={t.common.dropOrClick}
@@ -383,7 +442,9 @@ export default function ExifScrubberTool({
                     ? locale === 'zh'
                       ? '100% 无损二进制剥离'
                       : '100% Lossless Binary Strip'
-                    : 'Re-encoded'}
+                    : locale === 'zh'
+                      ? '安全重编码'
+                      : 'Re-encoded'}
                 </span>
               </div>
             )}
@@ -465,8 +526,8 @@ export default function ExifScrubberTool({
                     <table className="w-full text-left text-xs">
                       <thead className="sticky top-0 bg-well-light text-[11px] text-slate-500 dark:bg-[#171A21] dark:text-slate-400">
                         <tr>
-                          <th className="px-3 py-2 font-semibold">Tag</th>
-                          <th className="px-3 py-2 font-semibold">Value</th>
+                          <th className="px-3 py-2 font-semibold">{locale === 'zh' ? '字段' : 'Tag'}</th>
+                          <th className="px-3 py-2 font-semibold">{locale === 'zh' ? '值' : 'Value'}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-900/[0.06] font-mono text-[11px] dark:divide-white/[0.06]">
@@ -476,7 +537,11 @@ export default function ExifScrubberTool({
                               {k}
                             </td>
                             <td className="break-all px-3 py-1.5 text-slate-500 dark:text-slate-400">
-                              {v}
+                              {v === PRESENT_WILL_SCRUB_TOKEN
+                                ? locale === 'zh'
+                                  ? '[已存在 — 将被清除]'
+                                  : '[Present — will be scrubbed]'
+                                : v}
                             </td>
                           </tr>
                         ))}
@@ -501,7 +566,7 @@ export default function ExifScrubberTool({
               <input
                 ref={addInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/jpeg,image/png,image/webp,image/avif"
                 multiple
                 onChange={(e) => {
                   const files = Array.from(e.target.files || []);
@@ -520,8 +585,9 @@ export default function ExifScrubberTool({
               </button>
               <button
                 type="button"
+                disabled={anyScrubbing || zipping}
                 onClick={clearAll}
-                className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
+                className="rounded-lg p-1 text-slate-400 hover:text-rose-500 disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -555,22 +621,29 @@ export default function ExifScrubberTool({
                       </span>
                     ) : item.exif?.hasGps ? (
                       <span className="font-semibold text-rose-600 dark:text-rose-400">
-                        GPS! · {item.exif.tagCount} tags
+                        {locale === 'zh'
+                          ? `含 GPS · ${item.exif.tagCount} 项`
+                          : `GPS! · ${item.exif.tagCount} tags`}
                       </span>
                     ) : (
                       <span className="text-slate-500">
-                        {item.exif ? `${item.exif.tagCount} tags` : '...'}
+                        {item.exif
+                          ? locale === 'zh'
+                            ? `${item.exif.tagCount} 项元数据`
+                            : `${item.exif.tagCount} tags`
+                          : '...'}
                       </span>
                     )}
                   </div>
                 </div>
                 <button
                   type="button"
+                  disabled={anyScrubbing || zipping}
                   onClick={(e) => {
                     e.stopPropagation();
                     removeItem(item.id);
                   }}
-                  className="rounded p-1 text-slate-400 hover:text-rose-500"
+                  className="rounded p-1 text-slate-400 hover:text-rose-500 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -581,10 +654,11 @@ export default function ExifScrubberTool({
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
             <button
               type="button"
+              disabled={anyScrubbing}
               onClick={() => void scrubAll()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-700"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
             >
-              <Sparkles className="h-4 w-4" />
+              {anyScrubbing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
               <span>
                 {locale === 'zh'
                   ? `一键全部无损抹除 (${items.length})`
@@ -609,17 +683,29 @@ export default function ExifScrubberTool({
                 </button>
                 <MobileSaveToVaultButton
                   sourceToolId="exif-scrubber"
+                  resetKey={`${scrubbedCount}-${items
+                    .filter((i) => i.scrubbed)
+                    .map((i) => `${i.id}:${i.scrubbed!.blob.size}`)
+                    .join(',')}`}
                   labelZh={scrubbedCount > 1 ? `全部保存本地 (${scrubbedCount})` : '保存本地'}
                   labelEn={scrubbedCount > 1 ? `Save All (${scrubbedCount})` : 'Save Local'}
                   className="w-full"
-                  getFiles={async () =>
-                    items
-                      .filter((i) => i.scrubbed)
-                      .map((i) => ({
+                  getFiles={async () => {
+                    const ready = items.filter((i) => i.scrubbed);
+                    const seen = new Map<string, number>();
+                    return ready.map((i) => {
+                      const ext = getCleanExt(i);
+                      const base = `${getBaseName(i.file.name)}-clean`;
+                      const key = `${base}.${ext}`.toLowerCase();
+                      const count = (seen.get(key) ?? 0) + 1;
+                      seen.set(key, count);
+                      const filename = count > 1 ? `${base}-${count}.${ext}` : `${base}.${ext}`;
+                      return {
                         blob: i.scrubbed!.blob,
-                        filename: `${getBaseName(i.file.name)}-clean.${getFileExtension(i.file.name) || 'jpg'}`,
-                      }))
-                  }
+                        filename,
+                      };
+                    });
+                  }}
                 />
               </>
             )}

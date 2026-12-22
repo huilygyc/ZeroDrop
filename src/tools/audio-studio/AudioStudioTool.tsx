@@ -24,6 +24,7 @@ import {
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
+import { useIsMobilePlatform } from '../../lib/mobilePlatform';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type OutAudioFmt = 'mp3' | 'wav' | 'flac' | 'm4a' | 'ogg';
@@ -41,6 +42,7 @@ export default function AudioStudioTool({
   onConsumeInitialFiles,
 }: ToolComponentProps) {
   const { locale, t } = useLanguage();
+  const isMobile = useIsMobilePlatform();
   const [file, setFile] = useState<File | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [duration, setDuration] = useState(0);
@@ -56,6 +58,7 @@ export default function AudioStudioTool({
 
   const [outBlob, setOutBlob] = useState<Blob | null>(null);
   const [outUrl, setOutUrl] = useState<string | null>(null);
+  const [outputFormat, setOutputFormat] = useState<OutAudioFmt>('mp3');
   const [phase, setPhase] = useState<'idle' | 'loading-core' | 'encoding'>('idle');
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -73,14 +76,22 @@ export default function AudioStudioTool({
     if (urlsRef.current.out) URL.revokeObjectURL(urlsRef.current.out);
   });
 
-  const decodeWaveform = async (f: File, seq: number) => {
-    // Guard against OOM crashes: decoding a 50+ MB audio/video file into float32 PCM explodes >1 GB RAM!
+  const decodeWaveform = useCallback(async (f: File, seq: number) => {
+    // Guard against OOM crashes on mobile WebViews & desktop: decoding large audio into float32 PCM explodes RAM!
     // <audio> metadata still provides accurate duration via zero-copy ObjectURL.
-    if (f.size > 40 * 1024 * 1024) {
+    const maxDecodeBytes = isMobile ? 12 * 1024 * 1024 : 25 * 1024 * 1024;
+    if (f.size > maxDecodeBytes) {
       setPeaks([]);
       return;
     }
-    const ctx = new AudioContext();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      setPeaks([]);
+      return;
+    }
+    const ctx = new AudioCtx();
     try {
       const rawBuf = await f.arrayBuffer();
       if (seq !== decodeSeqRef.current) return;
@@ -111,7 +122,7 @@ export default function AudioStudioTool({
     } finally {
       await ctx.close().catch(() => {});
     }
-  };
+  }, [isMobile]);
 
   const loadFiles = useCallback((incoming: File[]) => {
     const f = incoming[0];
@@ -132,7 +143,7 @@ export default function AudioStudioTool({
     setStartSec(0);
     setEndSec(0);
     void decodeWaveform(f, seq);
-  }, []);
+  }, [decodeWaveform]);
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, loadFiles);
 
@@ -185,8 +196,9 @@ export default function AudioStudioTool({
     abortRef.current = controller;
 
     const ext = getFileExtension(file.name) || 'mp3';
+    const snapFormat = format;
     const inputName = `input.${ext}`;
-    const outputName = `output.${format}`;
+    const outputName = `output.${snapFormat}`;
 
     const args: string[] = [];
     const useTrim = duration > 0 && (startSec > 0 || (endSec > 0 && endSec < duration - 0.1));
@@ -196,7 +208,7 @@ export default function AudioStudioTool({
         args.push('-t', String(Math.max(0.2, Math.round((endSec - startSec) * 10) / 10)));
       }
     }
-    args.push('-i', inputName, '-vn');
+    args.push('-i', inputName, '-vn', '-sn', '-dn');
 
     const filters: string[] = [];
     if (Math.abs(speed - 1) > 0.01) {
@@ -211,14 +223,14 @@ export default function AudioStudioTool({
       args.push('-af', filters.join(','));
     }
 
-    if (format === 'mp3') {
+    if (snapFormat === 'mp3') {
       args.push('-c:a', 'libmp3lame', '-b:a', bitrate);
-    } else if (format === 'wav') {
+    } else if (snapFormat === 'wav') {
       args.push('-c:a', 'pcm_s16le');
-    } else if (format === 'flac') {
+    } else if (snapFormat === 'flac') {
       args.push('-c:a', 'flac');
-    } else if (format === 'm4a') {
-      args.push('-c:a', 'aac', '-b:a', bitrate);
+    } else if (snapFormat === 'm4a') {
+      args.push('-c:a', 'aac', '-b:a', bitrate, '-movflags', '+faststart');
     } else {
       args.push('-c:a', 'libvorbis', '-b:a', bitrate);
     }
@@ -233,7 +245,7 @@ export default function AudioStudioTool({
         inputs: [{ name: inputName, file }],
         args,
         outputName,
-        outputMime: FORMAT_META[format].mime,
+        outputMime: FORMAT_META[snapFormat].mime,
         signal: controller.signal,
         onLoadProgress: (pct) => {
           setPhase('loading-core');
@@ -248,8 +260,10 @@ export default function AudioStudioTool({
           setProgress(pct);
         },
       });
+      if (controller.signal.aborted) return;
       const url = URL.createObjectURL(result);
       urlsRef.current.out = url;
+      setOutputFormat(snapFormat);
       setOutBlob(result);
       setOutUrl(url);
     } catch (err) {
@@ -314,7 +328,11 @@ export default function AudioStudioTool({
                 <p className="font-mono text-xs text-slate-500">
                   {formatBytes(file.size)}
                   {duration > 0 ? ` · ${duration.toFixed(1)}s` : ''}
-                  {isNativeFFmpegAvailable() ? ' · Native Multi-Core FFmpeg' : ''}
+                  {isNativeFFmpegAvailable()
+                    ? locale === 'zh'
+                      ? ' · 桌面原生多核 FFmpeg'
+                      : ' · Native Multi-Core FFmpeg'
+                    : ''}
                 </p>
               </div>
             </div>
@@ -361,11 +379,12 @@ export default function AudioStudioTool({
                   </span>
                   <button
                     type="button"
+                    disabled={isRunning}
                     onClick={() => {
                       const cur = Math.round((audioRef.current?.currentTime || 0) * 10) / 10;
                       setStartSec(Math.min(cur, Math.max(0, endSec - 0.2)));
                     }}
-                    className="text-[10px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    className="text-[10px] font-medium text-blue-600 hover:underline disabled:opacity-40 dark:text-blue-400"
                   >
                     {locale === 'zh' ? '取当前位置' : 'Set current'}
                   </button>
@@ -376,8 +395,14 @@ export default function AudioStudioTool({
                   max={Math.max(0, endSec - 0.2)}
                   step={0.1}
                   value={startSec}
-                  onChange={(e) => setStartSec(Math.max(0, Number(e.target.value)))}
-                  className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 dark:border-white/10 dark:bg-well-dark dark:text-white"
+                  disabled={isRunning}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!Number.isFinite(val)) return;
+                    const maxStart = Math.max(0, endSec - 0.2);
+                    setStartSec(Math.max(0, Math.min(maxStart, val)));
+                  }}
+                  className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 disabled:opacity-50 dark:border-white/10 dark:bg-well-dark dark:text-white"
                 />
               </div>
 
@@ -388,11 +413,12 @@ export default function AudioStudioTool({
                   </span>
                   <button
                     type="button"
+                    disabled={isRunning}
                     onClick={() => {
                       const cur = Math.round((audioRef.current?.currentTime || 0) * 10) / 10;
                       if (cur > startSec + 0.2) setEndSec(cur);
                     }}
-                    className="text-[10px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    className="text-[10px] font-medium text-blue-600 hover:underline disabled:opacity-40 dark:text-blue-400"
                   >
                     {locale === 'zh' ? '取当前位置' : 'Set current'}
                   </button>
@@ -403,8 +429,13 @@ export default function AudioStudioTool({
                   max={duration}
                   step={0.1}
                   value={endSec}
-                  onChange={(e) => setEndSec(Math.min(duration, Math.max(startSec + 0.2, Number(e.target.value))))}
-                  className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 dark:border-white/10 dark:bg-well-dark dark:text-white"
+                  disabled={isRunning}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!Number.isFinite(val)) return;
+                    setEndSec(Math.min(duration, Math.max(startSec + 0.2, val)));
+                  }}
+                  className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 disabled:opacity-50 dark:border-white/10 dark:bg-well-dark dark:text-white"
                 />
               </div>
             </div>
@@ -451,24 +482,24 @@ export default function AudioStudioTool({
                     {locale === 'zh' ? '处理完成 — 试听与下载' : 'Ready — Preview & Download'}
                   </p>
                   <p className="font-mono text-xs text-slate-600 dark:text-slate-300">
-                    {format.toUpperCase()} · {formatBytes(outBlob.size)}
+                    {outputFormat.toUpperCase()} · {formatBytes(outBlob.size)}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => downloadBlob(outBlob, `${getBaseName(file.name)}-edited.${format}`)}
+                    onClick={() => downloadBlob(outBlob, `${getBaseName(file.name)}-edited.${outputFormat}`)}
                     className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
                   >
                     <Download className="h-3.5 w-3.5" />
                     <span>
-                      {t.common.download} .{format.toUpperCase()}
+                      {t.common.download} .{outputFormat.toUpperCase()}
                     </span>
                   </button>
                   <MobileSaveToVaultButton
                     sourceToolId="audio-studio"
                     blob={outBlob}
-                    filename={`${getBaseName(file.name)}-edited.${format}`}
+                    filename={`${getBaseName(file.name)}-edited.${outputFormat}`}
                   />
                 </div>
               </div>

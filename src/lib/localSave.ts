@@ -1,9 +1,31 @@
 import { savePreference } from '../lib/preferences';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import JSZip from 'jszip';
 import { downloadBlob, sanitizeFilename } from './format';
 import { saveFilesToMobileVault } from './mobileFileVault';
 import { isMobilePlatform } from './mobilePlatform';
+
+interface ZeroDropLocalSavePlugin {
+  saveFile(options: {
+    filename: string;
+    subfolder: string;
+    mimeType: string;
+    base64Data: string;
+  }): Promise<{ savedName: string; uri: string; relativeFolder: string }>;
+  beginSave(options: {
+    filename: string;
+    subfolder: string;
+    mimeType: string;
+  }): Promise<{ sessionId: string; displayName: string; relativeFolder: string }>;
+  writeChunk(options: { sessionId: string; base64Chunk: string }): Promise<void>;
+  finishSave(options: {
+    sessionId: string;
+  }): Promise<{ savedName: string; uri: string; relativeFolder: string }>;
+  abortSave(options: { sessionId: string }): Promise<void>;
+}
+
+const NativeAndroidLocalSave = registerPlugin<ZeroDropLocalSavePlugin>('ZeroDropLocalSave');
+const DESKTOP_IPC_BATCH_LIMIT = 24 * 1024 * 1024; // 24 MiB threshold for per-file/streaming Electron saves
 
 const SETTINGS_STORAGE_KEY = 'zerodrop-local-save-settings-v1';
 const SETTINGS_CHANGED_EVENT = 'zerodrop-local-save-settings-changed';
@@ -432,6 +454,56 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function isNativeAndroidLocalSaveAvailable(): boolean {
+  return (
+    Capacitor.isNativePlatform() &&
+    Capacitor.getPlatform() === 'android' &&
+    Capacitor.isPluginAvailable('ZeroDropLocalSave')
+  );
+}
+
+async function writeBlobViaAndroidNativeLocalSave(
+  blob: Blob,
+  filename: string,
+  subfolder: string
+): Promise<{ savedName: string; relativeFolder: string }> {
+  const CHUNK_BYTES = 2 * 1024 * 1024;
+  const mimeType = blob.type || 'application/octet-stream';
+  if (blob.size <= CHUNK_BYTES) {
+    const base64Data = await blobToBase64(blob);
+    const res = await NativeAndroidLocalSave.saveFile({
+      filename,
+      subfolder,
+      mimeType,
+      base64Data,
+    });
+    return { savedName: res.savedName || filename, relativeFolder: res.relativeFolder };
+  }
+
+  const opened = await NativeAndroidLocalSave.beginSave({
+    filename,
+    subfolder,
+    mimeType,
+  });
+  try {
+    let offset = 0;
+    while (offset < blob.size) {
+      const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_BYTES));
+      const base64Chunk = await blobToBase64(slice);
+      await NativeAndroidLocalSave.writeChunk({
+        sessionId: opened.sessionId,
+        base64Chunk,
+      });
+      offset += CHUNK_BYTES;
+    }
+    const done = await NativeAndroidLocalSave.finishSave({ sessionId: opened.sessionId });
+    return { savedName: done.savedName || filename, relativeFolder: done.relativeFolder };
+  } catch (err) {
+    await NativeAndroidLocalSave.abortSave({ sessionId: opened.sessionId }).catch(() => undefined);
+    throw err;
+  }
+}
+
 async function writeBlobToAndroidDocumentsChunked(
   blob: Blob,
   relativePath: string
@@ -590,6 +662,58 @@ export async function saveOutputsToLocal(
       };
     }
 
+    const totalDesktopBytes = rawValidFiles.reduce((sum, item) => sum + item.blob.size, 0);
+    if (
+      totalDesktopBytes > DESKTOP_IPC_BATCH_LIMIT &&
+      window.zeroDropDesktop.prepareSaveDir &&
+      window.zeroDropDesktop.saveSingleFileToLocal
+    ) {
+      const prepared = await window.zeroDropDesktop.prepareSaveDir({
+        subfolder: resolvedSubfolder,
+        filenames: rawValidFiles.map((item) => portableName(item.filename)),
+      });
+      const savedPaths: string[] = [];
+      for (const [i, item] of rawValidFiles.entries()) {
+        const targetName = prepared.plannedNames[i] || portableName(item.filename);
+        if (
+          item.blob.size > DESKTOP_IPC_BATCH_LIMIT &&
+          window.zeroDropDesktop.localServerToken
+        ) {
+          const uploadUrl = `/__save-file/${encodeURIComponent(prepared.batchToken)}/${encodeURIComponent(targetName)}`;
+          const resp = await fetch(uploadUrl, {
+            method: 'PUT',
+            headers: { 'x-zerodrop-token': window.zeroDropDesktop.localServerToken },
+            body: item.blob,
+          });
+          if (!resp.ok) {
+            throw new Error(`Failed to stream file to local folder (HTTP ${resp.status})`);
+          }
+          const json = (await resp.json()) as { savedPath?: string };
+          if (json.savedPath) savedPaths.push(json.savedPath);
+        } else {
+          const ab = await item.blob.arrayBuffer();
+          const single = await window.zeroDropDesktop.saveSingleFileToLocal({
+            batchToken: prepared.batchToken,
+            name: targetName,
+            data: new Uint8Array(ab),
+          });
+          savedPaths.push(single.savedPath);
+        }
+      }
+      await window.zeroDropDesktop.notifyBatchSaveComplete?.({
+        batchToken: prepared.batchToken,
+        savedDir: prepared.targetDir,
+        savedPaths,
+      });
+      return {
+        count: savedPaths.length,
+        mode: 'electron-fs',
+        locationLabel: prepared.targetDir,
+        savedDir: prepared.targetDir,
+        savedPath: savedPaths[0],
+      };
+    }
+
     if (window.zeroDropDesktop.saveFilesToLocal) {
       const payloadFiles: Array<{ name: string; data: Uint8Array }> = [];
       for (const item of rawValidFiles) {
@@ -610,50 +734,71 @@ export async function saveOutputsToLocal(
     }
   }
 
-  // 2. Android Native APK: write to real Documents/<androidSubfolder>/<batchSubfolder?> + optional Vault
+  // 2. Android Native APK: write to real Documents/<androidSubfolder>/<batchSubfolder?> via MediaStore plugin + optional Vault
   if (isAndroidNative()) {
     const baseSub = sanitizeAndroidSubfolderPath(settings.androidSubfolder);
     const targetFolder = resolvedSubfolder ? `${baseSub}/${resolvedSubfolder}` : baseSub;
     let wroteNativeFs = false;
     let resolvedNames = uniqueOutputNames(rawValidFiles.map((item) => item.filename));
 
-    try {
-      const { Filesystem, Directory } = await import('@capacitor/filesystem');
-      let existing: string[] = [];
-      try {
-        const listing = await Filesystem.readdir({
-          path: targetFolder,
-          directory: Directory.Documents,
-        });
-        existing = (listing.files || []).map((entry) => entry.name).filter(Boolean);
-      } catch {
-        // Target directory may not exist yet
+    await serializeWrite(async () => {
+      if (isNativeAndroidLocalSaveAvailable()) {
+        try {
+          const savedNames: string[] = [];
+          for (const [i, item] of rawValidFiles.entries()) {
+            const res = await writeBlobViaAndroidNativeLocalSave(
+              item.blob,
+              resolvedNames[i],
+              targetFolder
+            );
+            savedNames.push(res.savedName);
+          }
+          resolvedNames = savedNames;
+          wroteNativeFs = true;
+          return;
+        } catch (nativeErr) {
+          console.warn('[ZeroDrop] Native MediaStore save fallback:', nativeErr);
+        }
       }
-      resolvedNames = uniqueOutputNames(
-        rawValidFiles.map((item) => item.filename),
-        existing
-      );
 
-      let currentRelPath: string | null = null;
       try {
-        for (const [i, item] of rawValidFiles.entries()) {
-          currentRelPath = `${targetFolder}/${resolvedNames[i]}`;
-          await writeBlobToAndroidDocumentsChunked(item.blob, currentRelPath);
-          currentRelPath = null;
-        }
-        wroteNativeFs = true;
-      } catch (writeErr) {
-        if (currentRelPath) {
-          await Filesystem.deleteFile({
-            path: currentRelPath,
+        const { Filesystem, Directory } = await import('@capacitor/filesystem');
+        let existing: string[] = [];
+        try {
+          const listing = await Filesystem.readdir({
+            path: targetFolder,
             directory: Directory.Documents,
-          }).catch(() => undefined);
+          });
+          existing = (listing.files || []).map((entry) => entry.name).filter(Boolean);
+        } catch {
+          // Target directory may not exist yet
         }
-        throw writeErr;
+        resolvedNames = uniqueOutputNames(
+          rawValidFiles.map((item) => item.filename),
+          existing
+        );
+
+        let currentRelPath: string | null = null;
+        try {
+          for (const [i, item] of rawValidFiles.entries()) {
+            currentRelPath = `${targetFolder}/${resolvedNames[i]}`;
+            await writeBlobToAndroidDocumentsChunked(item.blob, currentRelPath);
+            currentRelPath = null;
+          }
+          wroteNativeFs = true;
+        } catch (writeErr) {
+          if (currentRelPath) {
+            await Filesystem.deleteFile({
+              path: currentRelPath,
+              directory: Directory.Documents,
+            }).catch(() => undefined);
+          }
+          throw writeErr;
+        }
+      } catch (err) {
+        console.warn('[ZeroDrop] Android Documents write fallback to Vault:', err);
       }
-    } catch (err) {
-      console.warn('[ZeroDrop] Android Documents write fallback to Vault:', err);
-    }
+    });
 
     let savedToVault = false;
     if (settings.androidAlsoSaveToVault || !wroteNativeFs) {
@@ -712,10 +857,24 @@ export async function saveOutputsToLocal(
     let dirHandle = await getStoredWebDirHandle();
     if (dirHandle) {
       const ok = await ensureWebDirPermission(dirHandle);
-      if (!ok) dirHandle = null;
+      if (!ok) {
+        await clearWebSaveDirectory();
+        dirHandle = null;
+      }
     }
     if (!dirHandle) {
-      dirHandle = await pickWebSaveDirectory();
+      try {
+        dirHandle = await pickWebSaveDirectory();
+      } catch (pickErr) {
+        if (pickErr instanceof DOMException && pickErr.name === 'SecurityError') {
+          throw new Error(
+            options.locale === 'zh'
+              ? '目录授权已过期，请再次点击「保存本地」重新选择目录'
+              : 'Folder picker gesture expired — click "Save Local" once more to choose a folder'
+          );
+        }
+        throw pickErr;
+      }
       if (!dirHandle) {
         throw new Error('USER_CANCELED');
       }
@@ -747,8 +906,15 @@ export async function saveOutputsToLocal(
           abort: () => Promise<void>;
         } | null = null;
         try {
+          let existedBefore = false;
+          try {
+            await targetDir.getFileHandle(targetName, { create: false });
+            existedBefore = true;
+          } catch {
+            existedBefore = false;
+          }
           const fileHandle = await targetDir.getFileHandle(targetName, { create: true });
-          createdNew = true;
+          createdNew = !existedBefore;
           writable = await fileHandle.createWritable();
           await writable.write(item.blob);
           await writable.close();
@@ -764,10 +930,22 @@ export async function saveOutputsToLocal(
         }
       }
     };
-    await serializeWrite(async () => {
-      if (navigator.locks) await navigator.locks.request('zerodrop-folder-write', saveBatch);
-      else await saveBatch();
-    });
+    try {
+      await serializeWrite(async () => {
+        if (navigator.locks) await navigator.locks.request('zerodrop-folder-write', saveBatch);
+        else await saveBatch();
+      });
+    } catch (fsErr) {
+      if (fsErr instanceof DOMException && fsErr.name === 'NotFoundError') {
+        await clearWebSaveDirectory();
+        throw new Error(
+          options.locale === 'zh'
+            ? '原保存目录已移动或删除，已重置绑定，请再次点击「保存本地」重新选择'
+            : 'Saved folder was moved or deleted — cleared link, click "Save Local" to pick again'
+        );
+      }
+      throw fsErr;
+    }
 
     return {
       count: rawValidFiles.length,

@@ -3,6 +3,8 @@
  * Packs PNG-compressed frames (16, 32, 48, 64, 128, 256) into a valid ICO file.
  */
 
+import { readBlobBytes } from './metadataScrubber';
+
 export interface IconRenderOptions {
   /** Corner radius percentage 0..50 (0 = square, 22 = macOS squircle-like, 50 = circle) */
   radiusPercent: number;
@@ -76,7 +78,7 @@ export async function buildMultiSizeIcoBlob(
     const blob = await renderIconPngBlob(bitmap, s, options);
     pngFrames.push({
       size: s,
-      bytes: new Uint8Array(await blob.arrayBuffer()),
+      bytes: await readBlobBytes(blob),
     });
   }
 

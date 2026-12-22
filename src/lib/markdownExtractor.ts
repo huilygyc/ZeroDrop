@@ -8,6 +8,7 @@ export interface MarkdownExtractOptions {
   includeFrontmatter?: boolean;
   includePageBreaks?: boolean;
   enableOcr?: boolean;
+  locale?: 'zh' | 'en';
   /** Optional 1-based inclusive PDF page range (defaults to all pages, no 15-page cap) */
   pdfPageRange?: { start: number; end: number };
   /** Mutable cancellation flag checked between PDF pages */
@@ -120,6 +121,12 @@ async function extractPdfToMarkdown(
   file: File,
   options: MarkdownExtractOptions
 ): Promise<{ body: string; usedOcr: boolean; warnings: string[] }> {
+  const isEn = options.locale === 'en';
+  const stoppedMsg = (done: number, total: number) =>
+    isEn
+      ? `Extraction stopped manually — kept ${done}/${total} completed page(s).`
+      : `已手动停止提取，保留已完成的前 ${done}/${total} 页。`;
+
   const bytes = new Uint8Array(await file.arrayBuffer());
   const doc = await openPdfForRender(bytes);
   const warnings: string[] = [];
@@ -140,7 +147,7 @@ async function extractPdfToMarkdown(
 
     for (let idx = 0; idx < targetCount; idx++) {
       if (options.signal?.aborted) {
-        warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+        warnings.push(stoppedMsg(completedCount, targetCount));
         break;
       }
       const p = startPage + idx;
@@ -152,6 +159,8 @@ async function extractPdfToMarkdown(
       let pageText = '';
 
       try {
+        // Use visual viewport (scale 1) so rotated PDFs (/Rotate 90/180/270) sort top-to-bottom & left-to-right!
+        const viewport = page.getViewport({ scale: 1 });
         const textContent = await page.getTextContent();
         type LineItem = { x: number; y: number; h: number; w: number; str: string };
         const items: LineItem[] = [];
@@ -162,9 +171,10 @@ async function extractPdfToMarkdown(
           if (!str) continue;
           const tr = raw.transform || [12, 0, 0, 12, 0, 0];
           const h = Math.max(6, Math.hypot(tr[2], tr[3]) || Math.abs(tr[0]) || 12);
+          const [vx, vy] = viewport.convertToViewportPoint(tr[4], tr[5]);
           items.push({
-            x: tr[4],
-            y: tr[5],
+            x: vx,
+            y: vy,
             h,
             w: raw.width || str.length * h * 0.5,
             str,
@@ -176,8 +186,8 @@ async function extractPdfToMarkdown(
           const heights = items.map((i) => i.h).sort((a, b) => a - b);
           const medianH = heights[Math.floor(heights.length / 2)] || 12;
 
-          // Sort purely by descending Y first (strictly transitive!), then group into visual rows
-          items.sort((a, b) => b.y - a.y || a.x - b.x);
+          // Viewport coordinates are top-down: sort ascending by Y (strictly transitive!), then left-to-right X
+          items.sort((a, b) => a.y - b.y || a.x - b.x);
 
           const lines: Array<{ y: number; h: number; items: LineItem[] }> = [];
           for (const it of items) {
@@ -207,7 +217,7 @@ async function extractPdfToMarkdown(
             const clean = joined.replace(/[ \t]+/g, ' ').trim();
             if (!clean) continue;
 
-            if (prevY !== null && prevY - line.y > line.h * 1.65 && mdLines.length > 0) {
+            if (prevY !== null && line.y - prevY > line.h * 1.65 && mdLines.length > 0) {
               mdLines.push('');
             }
             if (line.h >= medianH * 1.45 && clean.length <= 80 && !/[。，；.,;]$/.test(clean)) {
@@ -231,7 +241,7 @@ async function extractPdfToMarkdown(
       // If page appears to be a scanned image and OCR fallback is enabled (no 15-page cap!)
       if (pageText.replace(/\s+/g, '').length < 12 && options.enableOcr) {
         if (options.signal?.aborted) {
-          warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+          warnings.push(stoppedMsg(completedCount, targetCount));
           break;
         }
         usedOcr = true;
@@ -272,7 +282,7 @@ async function extractPdfToMarkdown(
 
       if (options.signal?.aborted) {
         if (completedCount < targetCount) {
-          warnings.push(`已手动停止提取，保留已完成的前 ${completedCount}/${targetCount} 页。`);
+          warnings.push(stoppedMsg(completedCount, targetCount));
         }
         break;
       }
@@ -281,8 +291,12 @@ async function extractPdfToMarkdown(
     if (pageMarkdowns.length === 0) {
       warnings.push(
         options.enableOcr
-          ? '未能从 PDF 提取到文字内容。'
-          : '该 PDF 可能是纯图片扫描件，请勾选「启用本地 OCR 识别图片/扫描 PDF」后重新提取。'
+          ? isEn
+            ? 'No readable text could be extracted from this PDF.'
+            : '未能从 PDF 提取到文字内容。'
+          : isEn
+            ? 'This PDF appears to be scanned images. Enable "Local PaddleOCR for images & scanned PDFs" and re-extract.'
+            : '该 PDF 可能是纯图片扫描件，请勾选「启用本地 OCR 识别图片/扫描 PDF」后重新提取。'
       );
     }
 
@@ -294,11 +308,40 @@ async function extractPdfToMarkdown(
 
 // ── 2. DOCX → Markdown (Headings, Bold/Italic, Lists, Links, Tables) ─
 
-async function extractDocxToMarkdown(file: File): Promise<string> {
+function resolveZipRelativePath(baseDir: string, target: string): string {
+  const cleaned = target.replace(/\\/g, '/').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('/')) return cleaned.slice(1);
+  const baseParts = baseDir ? baseDir.split('/').filter(Boolean) : [];
+  const relParts = cleaned.split('/').filter(Boolean);
+  const stack = [...baseParts];
+  for (const seg of relParts) {
+    if (seg === '.') continue;
+    if (seg === '..') stack.pop();
+    else stack.push(seg);
+  }
+  return stack.join('/');
+}
+
+function isOoxmlToggleEnabled(rPr: Element | undefined, tagName: string): boolean {
+  if (!rPr) return false;
+  const localNameOf = (el: Element) => el.localName || el.tagName.split(':').pop() || '';
+  const el = Array.from(rPr.children).find((c) => localNameOf(c) === tagName);
+  if (!el) return false;
+  const raw = (el.getAttribute('w:val') ?? el.getAttribute('val') ?? '').trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'none') return false;
+  return true;
+}
+
+async function extractDocxToMarkdown(file: File, locale: 'zh' | 'en' = 'zh'): Promise<string> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docXmlFile = zip.file('word/document.xml');
   if (!docXmlFile) {
-    throw new Error('无效的 DOCX 文件（缺少 word/document.xml）');
+    throw new Error(
+      locale === 'en'
+        ? 'Invalid DOCX file (missing word/document.xml).'
+        : '无效的 DOCX 文件（缺少 word/document.xml）'
+    );
   }
 
   const xmlParser = new DOMParser();
@@ -322,9 +365,9 @@ async function extractDocxToMarkdown(file: File): Promise<string> {
 
   const extractRunText = (runEl: Element): string => {
     const rPr = directChild(runEl, 'rPr');
-    const isBold = Boolean(rPr && directChild(rPr, 'b') && directChild(rPr, 'b')?.getAttribute('w:val') !== '0');
-    const isItalic = Boolean(rPr && directChild(rPr, 'i') && directChild(rPr, 'i')?.getAttribute('w:val') !== '0');
-    const isStrike = Boolean(rPr && directChild(rPr, 'strike'));
+    const isBold = isOoxmlToggleEnabled(rPr, 'b');
+    const isItalic = isOoxmlToggleEnabled(rPr, 'i');
+    const isStrike = isOoxmlToggleEnabled(rPr, 'strike') || isOoxmlToggleEnabled(rPr, 'dstrike');
 
     let text = '';
     for (const child of Array.from(runEl.children)) {
@@ -344,6 +387,33 @@ async function extractDocxToMarkdown(file: File): Promise<string> {
     else if (isBold) core = `**${core}**`;
     else if (isItalic) core = `*${core}*`;
     return `${lead}${core}${trail}`;
+  };
+
+  const extractInlineNodes = (container: Element): string => {
+    let out = '';
+    for (const child of Array.from(container.children)) {
+      const ln = getLocalName(child);
+      if (ln === 'r') {
+        out += extractRunText(child);
+      } else if (ln === 'hyperlink') {
+        const rId = child.getAttribute('r:id') || child.getAttribute('id') || '';
+        const href = relMap.get(rId) || '';
+        const linkText = extractInlineNodes(child);
+        const cleanLink = linkText.trim();
+        if (cleanLink && href && /^https?:\/\//i.test(href)) {
+          out += `[${cleanLink}](${href})`;
+        } else {
+          out += linkText;
+        }
+      } else if (ln === 'ins' || ln === 'smartTag') {
+        out += extractInlineNodes(child);
+      } else if (ln === 'sdt') {
+        const sdtContent = directChild(child, 'sdtContent');
+        if (sdtContent) out += extractInlineNodes(sdtContent);
+      }
+      // Skip <w:del> (deleted tracked changes) and property nodes
+    }
+    return out;
   };
 
   const extractParagraph = (pEl: Element, inTable = false): string => {
@@ -369,27 +439,7 @@ async function extractDocxToMarkdown(file: File): Promise<string> {
       }
     }
 
-    let content = '';
-    for (const child of Array.from(pEl.children)) {
-      const ln = getLocalName(child);
-      if (ln === 'r') {
-        content += extractRunText(child);
-      } else if (ln === 'hyperlink') {
-        const rId = child.getAttribute('r:id') || child.getAttribute('id') || '';
-        const href = relMap.get(rId) || '';
-        let linkText = '';
-        for (const r of Array.from(child.children)) {
-          if (getLocalName(r) === 'r') linkText += extractRunText(r);
-        }
-        const cleanLink = linkText.trim();
-        if (cleanLink && href && /^https?:\/\//i.test(href)) {
-          content += `[${cleanLink}](${href})`;
-        } else {
-          content += linkText;
-        }
-      }
-    }
-
+    const content = extractInlineNodes(pEl);
     const trimmed = content.trim();
     if (!trimmed) return '';
     if (headingLevel > 0) {
@@ -403,38 +453,56 @@ async function extractDocxToMarkdown(file: File): Promise<string> {
     return trimmed;
   };
 
+  const collectCellParagraphs = (container: Element, parts: string[]): void => {
+    for (const cp of Array.from(container.children)) {
+      const ln = getLocalName(cp);
+      if (ln === 'p') {
+        const pt = extractParagraph(cp, true);
+        if (pt) parts.push(pt);
+      } else if (ln === 'sdt') {
+        const sdtContent = directChild(cp, 'sdtContent');
+        if (sdtContent) collectCellParagraphs(sdtContent, parts);
+      } else if (ln === 'ins') {
+        collectCellParagraphs(cp, parts);
+      }
+    }
+  };
+
+  const collectBlocks = (container: Element, blocks: string[]): void => {
+    for (const child of Array.from(container.children)) {
+      const ln = getLocalName(child);
+      if (ln === 'p') {
+        const text = extractParagraph(child, false);
+        if (text) blocks.push(text);
+      } else if (ln === 'tbl') {
+        const rows: string[][] = [];
+        for (const tr of Array.from(child.children)) {
+          if (getLocalName(tr) !== 'tr') continue;
+          const rowCells: string[] = [];
+          for (const tc of Array.from(tr.children)) {
+            if (getLocalName(tc) !== 'tc') continue;
+            const cellParts: string[] = [];
+            collectCellParagraphs(tc, cellParts);
+            rowCells.push(cellParts.join(' '));
+          }
+          if (rowCells.length > 0) rows.push(rowCells);
+        }
+        const mdTbl = buildMarkdownTable(rows);
+        if (mdTbl) blocks.push(mdTbl);
+      } else if (ln === 'sdt') {
+        const sdtContent = directChild(child, 'sdtContent');
+        if (sdtContent) collectBlocks(sdtContent, blocks);
+      } else if (ln === 'ins') {
+        collectBlocks(child, blocks);
+      }
+    }
+  };
+
   const body = Array.from(docXml.getElementsByTagName('*')).find((el) => getLocalName(el) === 'body');
   if (!body) return '';
 
   const blocks: string[] = [];
-  for (const child of Array.from(body.children)) {
-    const ln = getLocalName(child);
-    if (ln === 'p') {
-      const text = extractParagraph(child, false);
-      if (text) blocks.push(text);
-    } else if (ln === 'tbl') {
-      const rows: string[][] = [];
-      for (const tr of Array.from(child.children)) {
-        if (getLocalName(tr) !== 'tr') continue;
-        const rowCells: string[] = [];
-        for (const tc of Array.from(tr.children)) {
-          if (getLocalName(tc) !== 'tc') continue;
-          const cellParts: string[] = [];
-          for (const cp of Array.from(tc.children)) {
-            if (getLocalName(cp) === 'p') {
-              const pt = extractParagraph(cp, true);
-              if (pt) cellParts.push(pt);
-            }
-          }
-          rowCells.push(cellParts.join(' '));
-        }
-        if (rowCells.length > 0) rows.push(rowCells);
-      }
-      const mdTbl = buildMarkdownTable(rows);
-      if (mdTbl) blocks.push(mdTbl);
-    }
-  }
-
+  collectBlocks(body, blocks);
   return blocks.join('\n\n');
 }
 
@@ -448,18 +516,45 @@ function colLettersToIndex(letters: string): number {
   return Math.max(0, idx - 1);
 }
 
+/** Collect visible text from an XLSX <si> or <is> node while skipping <rPh> phonetic ruby runs */
+function extractXlsxRichText(container: Element): string {
+  const getLocalName = (el: Element) => el.localName || el.tagName.split(':').pop() || '';
+  let text = '';
+  for (const child of Array.from(container.children)) {
+    const ln = getLocalName(child);
+    if (ln === 't') {
+      text += child.textContent || '';
+    } else if (ln === 'r') {
+      for (const rc of Array.from(child.children)) {
+        if (getLocalName(rc) === 't') {
+          text += rc.textContent || '';
+        }
+      }
+    }
+    // Intentionally ignore <rPh> (phonetic / furigana ruby text) and <phoneticPr>
+  }
+  return text;
+}
+
+export function resolveXlsxSharedStringCell(vText: string, sharedStrings: string[]): string {
+  const trimmed = vText.trim();
+  if (!trimmed) return '';
+  const idx = Number(trimmed);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= sharedStrings.length) return '';
+  return sharedStrings[idx] ?? '';
+}
+
 async function extractXlsxToMarkdown(file: File): Promise<string> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const xmlParser = new DOMParser();
 
-  // Read shared strings table
+  // Read shared strings table (skipping <rPh> ruby annotations)
   const sharedStrings: string[] = [];
   const ssFile = zip.file('xl/sharedStrings.xml');
   if (ssFile) {
     const ssDoc = xmlParser.parseFromString(await ssFile.async('string'), 'application/xml');
     for (const si of Array.from(ssDoc.getElementsByTagName('si'))) {
-      const tNodes = Array.from(si.getElementsByTagName('t'));
-      sharedStrings.push(tNodes.map((t) => t.textContent || '').join(''));
+      sharedStrings.push(extractXlsxRichText(si));
     }
   }
 
@@ -476,7 +571,7 @@ async function extractXlsxToMarkdown(file: File): Promise<string> {
       const id = rel.getAttribute('Id') || '';
       const target = rel.getAttribute('Target') || '';
       if (id && target) {
-        const norm = target.startsWith('/') ? target.slice(1) : target.startsWith('xl/') ? target : `xl/${target}`;
+        const norm = resolveZipRelativePath('xl', target);
         relMap.set(id, norm);
       }
     }
@@ -513,13 +608,18 @@ async function extractXlsxToMarkdown(file: File): Promise<string> {
 
         let val = '';
         if (type === 'inlineStr') {
-          val = Array.from(cEl.getElementsByTagName('t'))
-            .map((t) => t.textContent || '')
-            .join('');
+          const isNode = Array.from(cEl.children).find(
+            (ch) => (ch.localName || ch.tagName.split(':').pop()) === 'is'
+          );
+          val = isNode
+            ? extractXlsxRichText(isNode)
+            : Array.from(cEl.getElementsByTagName('t'))
+                .map((t) => t.textContent || '')
+                .join('');
         } else {
           const vText = cEl.getElementsByTagName('v')[0]?.textContent ?? '';
           if (type === 's') {
-            val = sharedStrings[Number(vText)] ?? vText;
+            val = resolveXlsxSharedStringCell(vText, sharedStrings);
           } else if (type === 'b') {
             val = vText === '1' ? 'TRUE' : 'FALSE';
           } else {
@@ -548,24 +648,96 @@ async function extractXlsxToMarkdown(file: File): Promise<string> {
 
 // ── 4. PPTX → Markdown (Slide Titles, Bullets, Tables, Speaker Notes) ─
 
-async function extractPptxToMarkdown(file: File): Promise<string> {
-  const zip = await JSZip.loadAsync(await file.arrayBuffer());
-  const xmlParser = new DOMParser();
+/**
+ * Resolves true presentation slide order from ppt/presentation.xml (<p:sldIdLst>) + ppt/_rels/presentation.xml.rels,
+ * falling back to numeric slideN.xml order only when presentation relationships are absent.
+ */
+export function resolveOrderedPptxSlides(
+  zipFiles: string[],
+  presentationXml?: string | null,
+  presentationRelsXml?: string | null
+): string[] {
+  const fileSet = new Set(zipFiles);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
 
-  const slidePaths = Object.keys(zip.files)
+  if (presentationXml && presentationRelsXml) {
+    const relMap = new Map<string, string>();
+    const relRe = /<Relationship\b[^>]*>/gi;
+    let relMatch: RegExpExecArray | null;
+    while ((relMatch = relRe.exec(presentationRelsXml)) !== null) {
+      const tag = relMatch[0];
+      const id = tag.match(/\bId\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      const target = tag.match(/\bTarget\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      if (id && target) {
+        relMap.set(id, resolveZipRelativePath('ppt', target));
+      }
+    }
+
+    const sldIdLst = presentationXml.match(/<(?:[a-z0-9_]+:)?sldIdLst\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_]+:)?sldIdLst>/i)?.[1] || presentationXml;
+    const sldIdRe = /<(?:[a-z0-9_]+:)?sldId\b[^>]*>/gi;
+    let sldMatch: RegExpExecArray | null;
+    while ((sldMatch = sldIdRe.exec(sldIdLst)) !== null) {
+      const tag = sldMatch[0];
+      const rId =
+        tag.match(/\b[a-z0-9_]+:id\s*=\s*["']([^"']+)["']/i)?.[1] ||
+        tag.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1] ||
+        '';
+      const resolved = rId ? relMap.get(rId) : undefined;
+      if (resolved && fileSet.has(resolved) && !seen.has(resolved)) {
+        seen.add(resolved);
+        ordered.push(resolved);
+      }
+    }
+  }
+
+  if (ordered.length > 0) return ordered;
+
+  return zipFiles
     .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
     .sort((a, b) => {
       const na = Number(a.match(/slide(\d+)\.xml/i)?.[1] || 0);
       const nb = Number(b.match(/slide(\d+)\.xml/i)?.[1] || 0);
       return na - nb;
     });
+}
+
+export function resolvePptxNotesPath(
+  slidePath: string,
+  slideRelsXml?: string | null
+): string | null {
+  if (slideRelsXml) {
+    const slideDir = slidePath.includes('/') ? slidePath.slice(0, slidePath.lastIndexOf('/')) : '';
+    const relRe = /<Relationship\b[^>]*>/gi;
+    let relMatch: RegExpExecArray | null;
+    while ((relMatch = relRe.exec(slideRelsXml)) !== null) {
+      const tag = relMatch[0];
+      const type = tag.match(/\bType\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      const target = tag.match(/\bTarget\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      if (target && (/notesSlide/i.test(type) || /notesSlides\//i.test(target))) {
+        return resolveZipRelativePath(slideDir, target);
+      }
+    }
+    return null;
+  }
+  const slideNum = slidePath.match(/slide(\d+)\.xml/i)?.[1];
+  return slideNum ? `ppt/notesSlides/notesSlide${slideNum}.xml` : null;
+}
+
+async function extractPptxToMarkdown(file: File): Promise<string> {
+  const zip = await JSZip.loadAsync(await file.arrayBuffer());
+  const xmlParser = new DOMParser();
+
+  const presXml = await zip.file('ppt/presentation.xml')?.async('string');
+  const presRelsXml = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string');
+  const slidePaths = resolveOrderedPptxSlides(Object.keys(zip.files), presXml, presRelsXml);
 
   const getLocalName = (el: Element) => el.localName || el.tagName.split(':').pop() || '';
   const slideBlocks: string[] = [];
 
   for (let i = 0; i < slidePaths.length; i++) {
     const slidePath = slidePaths[i];
-    const slideNum = Number(slidePath.match(/slide(\d+)\.xml/i)?.[1] || i + 1);
+    const displayNum = i + 1;
     const f = zip.file(slidePath);
     if (!f) continue;
 
@@ -614,8 +786,14 @@ async function extractPptxToMarkdown(file: File): Promise<string> {
       if (mdTbl) tables.push(mdTbl);
     }
 
-    // Check matching speaker notes
-    const notesFile = zip.file(`ppt/notesSlides/notesSlide${slideNum}.xml`);
+    // Check matching speaker notes via slide .rels relationship (falls back to slideN heuristic if no .rels)
+    const slashIdx = slidePath.lastIndexOf('/');
+    const slideDir = slashIdx >= 0 ? slidePath.slice(0, slashIdx) : '';
+    const slideBase = slashIdx >= 0 ? slidePath.slice(slashIdx + 1) : slidePath;
+    const slideRelsFile = zip.file(`${slideDir}/_rels/${slideBase}.rels`);
+    const slideRelsXml = slideRelsFile ? await slideRelsFile.async('string') : null;
+    const notesPath = resolvePptxNotesPath(slidePath, slideRelsXml);
+    const notesFile = notesPath ? zip.file(notesPath) : null;
     let notesText = '';
     if (notesFile) {
       const nDoc = xmlParser.parseFromString(await notesFile.async('string'), 'application/xml');
@@ -632,7 +810,7 @@ async function extractPptxToMarkdown(file: File): Promise<string> {
       notesText = noteLines.join(' ');
     }
 
-    const header = slideTitle ? `## Slide ${slideNum}: ${slideTitle}` : `## Slide ${slideNum}`;
+    const header = slideTitle ? `## Slide ${displayNum}: ${slideTitle}` : `## Slide ${displayNum}`;
     const parts = [header];
     if (bullets.length > 0) parts.push(bullets.join('\n'));
     if (tables.length > 0) parts.push(tables.join('\n\n'));
@@ -826,13 +1004,15 @@ async function extractImageToMarkdown(
   file: File,
   options: MarkdownExtractOptions
 ): Promise<string> {
+  const isEn = options.locale === 'en';
   const url = URL.createObjectURL(file);
   const canvas = document.createElement('canvas');
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('无法解码该图片格式'));
+      el.onerror = () =>
+        reject(new Error(isEn ? 'Unable to decode this image format.' : '无法解码该图片格式'));
       el.src = url;
     });
     const maxSide = 1800;
@@ -862,6 +1042,8 @@ export async function extractFileToMarkdown(
   file: File,
   options: MarkdownExtractOptions = {}
 ): Promise<MarkdownExtractResult> {
+  const locale = options.locale ?? 'zh';
+  const isEn = locale === 'en';
   const ext = getFileExtension(file.name);
   const baseTitle = getBaseName(file.name) || 'Untitled';
   const warnings: string[] = [];
@@ -881,15 +1063,23 @@ export async function extractFileToMarkdown(
   } else if (ext === 'docx') {
     sourceFormat = 'DOCX';
     options.onProgress?.(45, 'parsing');
-    body = await extractDocxToMarkdown(file);
+    body = await extractDocxToMarkdown(file, locale);
   } else if (ext === 'doc') {
-    throw new Error('暂不支持旧版二进制 .doc 格式，请先在 Word/WPS 中另存为 .docx 后提取。');
+    throw new Error(
+      isEn
+        ? 'Legacy binary .doc files are not supported. Please save as .docx in Word/WPS first.'
+        : '暂不支持旧版二进制 .doc 格式，请先在 Word/WPS 中另存为 .docx 后提取。'
+    );
   } else if (ext === 'xlsx') {
     sourceFormat = 'XLSX';
     options.onProgress?.(45, 'parsing');
     body = await extractXlsxToMarkdown(file);
   } else if (ext === 'xls') {
-    throw new Error('暂不支持旧版二进制 .xls 格式，请另存为 .xlsx 或 .csv 后提取。');
+    throw new Error(
+      isEn
+        ? 'Legacy binary .xls files are not supported. Please save as .xlsx or .csv first.'
+        : '暂不支持旧版二进制 .xls 格式，请另存为 .xlsx 或 .csv 后提取。'
+    );
   } else if (ext === 'pptx') {
     sourceFormat = 'PPTX';
     options.onProgress?.(45, 'parsing');
@@ -944,7 +1134,11 @@ export async function extractFileToMarkdown(
   } else if (IMAGE_EXTS.has(ext) || file.type.startsWith('image/')) {
     sourceFormat = (ext || 'IMAGE').toUpperCase();
     if (!options.enableOcr) {
-      throw new Error('提取图片中的文字需要开启「启用本地 OCR 识别图片/扫描 PDF」选项。');
+      throw new Error(
+        isEn
+          ? 'Enable "Local PaddleOCR for images & scanned PDFs" to extract text from images.'
+          : '提取图片中的文字需要开启「启用本地 OCR 识别图片/扫描 PDF」选项。'
+      );
     }
     usedOcr = true;
     body = await extractImageToMarkdown(file, options);
@@ -958,7 +1152,11 @@ export async function extractFileToMarkdown(
       if (rawBytes[i] === 0) nulCount++;
     }
     if (sampleLen > 32 && nulCount > sampleLen * 0.08) {
-      throw new Error(`暂不支持直接解析此二进制文件格式 (.${ext || 'bin'})。`);
+      throw new Error(
+        isEn
+          ? `Binary file format (.${ext || 'bin'}) cannot be extracted directly as Markdown.`
+          : `暂不支持直接解析此二进制文件格式 (.${ext || 'bin'})。`
+      );
     }
     const text = decodeTextSmart(rawBytes).replace(/\r\n/g, '\n').trim();
     body = text;

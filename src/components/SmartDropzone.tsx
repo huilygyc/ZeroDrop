@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  FileAudio,
   FileText,
   Film,
   Image as ImageIcon,
@@ -34,6 +35,7 @@ export function SmartDropzone({
   const [previewThumb, setPreviewThumb] = useState<string | null>(null);
   const [pastedNotice, setPastedNotice] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pasteTimerRef = useRef<number | null>(null);
 
   const matchedTools = useMemo(
     () => matchToolsForFiles(droppedFiles, pinnedIds),
@@ -86,8 +88,14 @@ export function SmartDropzone({
   // Global clipboard paste (Ctrl+V / ⌘V) directly on homepage
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
       const files: File[] = [];
       for (const item of Array.from(e.clipboardData?.items || [])) {
         if (item.kind === 'file') {
@@ -98,11 +106,22 @@ export function SmartDropzone({
       if (files.length > 0) {
         setDroppedFiles(files);
         setPastedNotice(true);
-        setTimeout(() => setPastedNotice(false), 2600);
+        if (pasteTimerRef.current !== null) {
+          window.clearTimeout(pasteTimerRef.current);
+        }
+        pasteTimerRef.current = window.setTimeout(() => {
+          pasteTimerRef.current = null;
+          setPastedNotice(false);
+        }, 2600);
       }
     };
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('paste', onPaste);
+      if (pasteTimerRef.current !== null) {
+        window.clearTimeout(pasteTimerRef.current);
+      }
+    };
   }, []);
 
   const handleFiles = (files: File[]) => {
@@ -151,6 +170,16 @@ export function SmartDropzone({
       return (
         <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400">
           <Film className="h-6 w-6" />
+        </div>
+      );
+    }
+    if (
+      primaryFile?.type.startsWith('audio/') ||
+      ['MP3', 'WAV', 'FLAC', 'M4A', 'OGG', 'OPUS', 'AAC', 'WMA', 'AIFF', 'AIF', 'AMR', 'MKA'].includes(primaryExt)
+    ) {
+      return (
+        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-violet-500/12 text-violet-600 dark:text-violet-400">
+          <FileAudio className="h-6 w-6" />
         </div>
       );
     }
@@ -217,7 +246,7 @@ export function SmartDropzone({
         ref={inputRef}
         type="file"
         multiple
-        accept="image/*,.avif,.svg,.ico,video/*,audio/*,application/pdf,.pdf,.txt,.epub,.mobi,.azw3,.docx,.xlsx,.pptx,.html,.htm,.md,.csv,.tsv,.json,.xml"
+        accept="image/*,.avif,.svg,.ico,video/*,.mkv,.flv,.ts,audio/*,application/pdf,.pdf,.txt,.epub,.mobi,.azw,.azw3,.prc,.docx,.xlsx,.pptx,.html,.htm,.md,.markdown,.csv,.tsv,.json,.xml,.rtf,.yaml,.yml,.sql,.log"
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
           handleFiles(files);

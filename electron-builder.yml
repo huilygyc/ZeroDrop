@@ -27,6 +27,8 @@ extraResources:
     to: tesseract/worker.min.js
   - from: node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js
     to: tesseract/tesseract-core-simd-lstm.wasm.js
+  - from: node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js
+    to: tesseract/tesseract-core-lstm.wasm.js
   - from: node_modules/ffmpeg-static
     to: native-ffmpeg
     filter:

@@ -37,6 +37,11 @@ jobs:
       - name: Production Vite build
         run: npm run build
 
+      - name: Verify Electron main & preload syntax
+        run: |
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+
       - name: Verify lean ONNX WASM & Android asset sync script
         run: |
           test -f dist/ort/ort-wasm-simd-threaded.wasm

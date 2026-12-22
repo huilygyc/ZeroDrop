@@ -40,7 +40,7 @@ import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   jpg: 'image/jpeg',
@@ -60,7 +60,7 @@ function ensureImageTypedBlob(file: File): Blob {
   return guessed ? file.slice(0, file.size, guessed) : file;
 }
 
-async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+async function decodeImageFileToCanvas(file: File, locale: 'zh' | 'en'): Promise<HTMLCanvasElement> {
   const typedBlob = ensureImageTypedBlob(file);
   const maxSide =
     typeof window !== 'undefined' && window.innerWidth <= 768 ? 2200 : 3400;
@@ -71,7 +71,11 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     canvas.width = Math.max(1, Math.round(w * scale));
     canvas.height = Math.max(1, Math.round(h * scale));
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas 2D context unavailable');
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      throw new Error('Canvas 2D context unavailable');
+    }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
@@ -102,7 +106,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     const img = new Image();
     const timer = setTimeout(() => {
       URL.revokeObjectURL(url);
-      reject(new Error('图片解码超时，请换一张 JPG/PNG/WebP 图片重试'));
+      reject(
+        new Error(
+          locale === 'zh'
+            ? '图片解码超时，请换一张 JPG/PNG/WebP 图片重试'
+            : 'Image decode timed out. Please try a JPG/PNG/WebP image.'
+        )
+      );
     }, 12000);
     img.onload = () => {
       clearTimeout(timer);
@@ -110,7 +120,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (!w || !h) {
-        reject(new Error('无法读取该图片尺寸，请检查图片是否损坏'));
+        reject(
+          new Error(
+            locale === 'zh'
+              ? '无法读取该图片尺寸，请检查图片是否损坏'
+              : 'Unable to read image dimensions. The file may be corrupted.'
+          )
+        );
         return;
       }
       try {
@@ -122,7 +138,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     img.onerror = () => {
       clearTimeout(timer);
       URL.revokeObjectURL(url);
-      reject(new Error('当前浏览器/系统不支持解码该图片格式，建议先转换为 PNG/JPG 后识别'));
+      reject(
+        new Error(
+          locale === 'zh'
+            ? '当前浏览器/系统不支持解码该图片格式，建议先转换为 PNG/JPG 后识别'
+            : 'This browser cannot decode this image format. Convert to PNG/JPG and try again.'
+        )
+      );
     };
     img.src = url;
   });
@@ -194,6 +216,9 @@ export default function ImageToExcelTool({
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const resultPanelRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const pdfBytesRef = useRef<Uint8Array | null>(null);
+  const abortCtrlRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
   const isDraggingCropRef = useRef(false);
   const cropStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -212,9 +237,19 @@ export default function ImageToExcelTool({
       baseCanvasRef.current.height = 0;
       baseCanvasRef.current = null;
     }
+    if (previewCanvasRef.current) {
+      previewCanvasRef.current.width = 0;
+      previewCanvasRef.current.height = 0;
+    }
   }, [releaseRectifiedCanvas]);
 
-  useEffect(() => () => releaseBaseCanvas(), [releaseBaseCanvas]);
+  useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    loadSeqRef.current++;
+    abortCtrlRef.current?.abort();
+    pdfBytesRef.current = null;
+    releaseBaseCanvas();
+  });
 
   const paintPreview = useCallback(
     (
@@ -340,9 +375,13 @@ export default function ImageToExcelTool({
   }, [snapshot, colGapSensitivity, useDetectedBorders, isManuallyEdited, applyReconstruction]);
 
   const loadSourceCanvas = useCallback(
-    async (f: File, targetPage = 1) => {
+    async (f: File, targetPage = 1, reuseCachedPdfBytes = false) => {
       const seq = ++loadSeqRef.current;
+      abortCtrlRef.current?.abort();
       releaseBaseCanvas();
+      if (!reuseCachedPdfBytes) {
+        pdfBytesRef.current = null;
+      }
       setError(null);
       setSnapshot(null);
       setRows([]);
@@ -367,7 +406,12 @@ export default function ImageToExcelTool({
       try {
         let canvas: HTMLCanvasElement;
         if (pdf) {
-          const bytes = new Uint8Array(await f.arrayBuffer());
+          const bytes =
+            reuseCachedPdfBytes && pdfBytesRef.current
+              ? pdfBytesRef.current
+              : new Uint8Array(await f.arrayBuffer());
+          if (seq !== loadSeqRef.current) return;
+          pdfBytesRef.current = bytes;
           const doc = await openPdfForRender(bytes);
           try {
             const safePage = Math.max(1, Math.min(doc.numPages, targetPage));
@@ -381,7 +425,7 @@ export default function ImageToExcelTool({
         } else {
           setPdfTotalPages(1);
           setPdfPage(1);
-          canvas = await decodeImageFileToCanvas(f);
+          canvas = await decodeImageFileToCanvas(f, locale);
         }
 
         if (seq !== loadSeqRef.current) {
@@ -400,7 +444,7 @@ export default function ImageToExcelTool({
         }
       }
     },
-    [paintPreview, releaseBaseCanvas, showOverlay]
+    [locale, paintPreview, releaseBaseCanvas, showOverlay]
   );
 
   const loadFiles = useCallback(
@@ -482,17 +526,22 @@ export default function ImageToExcelTool({
     if (!cropRect || Math.abs(cropRect.w) < 16 || Math.abs(cropRect.h) < 16) {
       return { canvas: base, offsetX: 0, offsetY: 0 };
     }
-    const rx = Math.max(0, Math.round(cropRect.w < 0 ? cropRect.x + cropRect.w : cropRect.x));
-    const ry = Math.max(0, Math.round(cropRect.h < 0 ? cropRect.y + cropRect.h : cropRect.y));
-    const rw = Math.min(base.width - rx, Math.round(Math.abs(cropRect.w)));
-    const rh = Math.min(base.height - ry, Math.round(Math.abs(cropRect.h)));
+    const x0 = Math.max(0, Math.min(base.width, Math.round(Math.min(cropRect.x, cropRect.x + cropRect.w))));
+    const x1 = Math.max(0, Math.min(base.width, Math.round(Math.max(cropRect.x, cropRect.x + cropRect.w))));
+    const y0 = Math.max(0, Math.min(base.height, Math.round(Math.min(cropRect.y, cropRect.y + cropRect.h))));
+    const y1 = Math.max(0, Math.min(base.height, Math.round(Math.max(cropRect.y, cropRect.y + cropRect.h))));
+    const rw = x1 - x0;
+    const rh = y1 - y0;
+    if (rw < 8 || rh < 8) {
+      return { canvas: base, offsetX: 0, offsetY: 0 };
+    }
 
     const sub = document.createElement('canvas');
-    sub.width = Math.max(1, rw);
-    sub.height = Math.max(1, rh);
+    sub.width = rw;
+    sub.height = rh;
     const ctx = sub.getContext('2d')!;
-    ctx.drawImage(base, rx, ry, rw, rh, 0, 0, rw, rh);
-    return { canvas: sub, offsetX: rx, offsetY: ry };
+    ctx.drawImage(base, x0, y0, rw, rh, 0, 0, rw, rh);
+    return { canvas: sub, offsetX: x0, offsetY: y0 };
   };
 
   const runTableRecognition = async () => {
@@ -506,6 +555,8 @@ export default function ImageToExcelTool({
       return;
     }
 
+    const controller = new AbortController();
+    abortCtrlRef.current = controller;
     setRunning(true);
     setError(null);
     setUsedCompatEngine(false);
@@ -517,6 +568,10 @@ export default function ImageToExcelTool({
       locale === 'zh' ? '正在检测表格倾斜角度与边框线条...' : 'Checking table perspective & grid lines...'
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    if (controller.signal.aborted || unmountedRef.current || !baseCanvasRef.current) {
+      if (!unmountedRef.current) setRunning(false);
+      return;
+    }
 
     const { canvas: activeCanvas, offsetX, offsetY } = getActiveImageCanvas();
     const isTempCrop = activeCanvas !== baseCanvasRef.current;
@@ -585,6 +640,7 @@ export default function ImageToExcelTool({
           ocrCanvas,
           minConfidence / 100,
           (pct, st, detail) => {
+            if (controller.signal.aborted || unmountedRef.current) return;
             setProgress(Math.max(12, Math.min(96, Math.round(12 + pct * 0.84))));
             setStatusLabel(stageText(st, detail));
           },
@@ -593,6 +649,7 @@ export default function ImageToExcelTool({
             maxDetSide: isMobile ? 1280 : isDenseTable ? 1664 : 1408,
             targetMinDetSide: isDenseTable ? (isMobile ? 1152 : 1408) : undefined,
             splitGridLines: useDetectedBorders ? gridLines : undefined,
+            signal: controller.signal,
           }
         );
       } finally {
@@ -606,6 +663,7 @@ export default function ImageToExcelTool({
         }
       }
 
+      if (controller.signal.aborted || unmountedRef.current) return;
       if (res.engine === 'tesseract') setUsedCompatEngine(true);
 
       setStatusLabel(
@@ -637,13 +695,16 @@ export default function ImageToExcelTool({
         }, 120);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!(err instanceof DOMException && err.name === 'AbortError') && !unmountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (isTempCrop) {
         activeCanvas.width = 0;
         activeCanvas.height = 0;
       }
-      setRunning(false);
+      if (abortCtrlRef.current === controller) abortCtrlRef.current = null;
+      if (!unmountedRef.current) setRunning(false);
     }
   };
 
@@ -738,6 +799,8 @@ export default function ImageToExcelTool({
     try {
       const { blob, filename } = await buildCurrentXlsx();
       downloadBlob(blob, filename);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setExportingXlsx(false);
     }
@@ -752,17 +815,41 @@ export default function ImageToExcelTool({
 
   const handleCopyTsv = async () => {
     if (rows.length === 0) return;
-    try {
-      await navigator.clipboard.writeText(buildTsvText(rows));
+    const tsv = buildTsvText(rows);
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(tsv);
+        ok = true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = tsv;
+        ta.setAttribute('readonly', 'true');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopiedTsv(true);
       setTimeout(() => setCopiedTsv(false), 1800);
-    } catch {
-      // ignore clipboard denial
     }
   };
 
   const handleReset = () => {
     loadSeqRef.current++;
+    abortCtrlRef.current?.abort();
+    pdfBytesRef.current = null;
     releaseBaseCanvas();
     setFile(null);
     setIsPdf(false);
@@ -884,7 +971,7 @@ export default function ImageToExcelTool({
               <button
                 type="button"
                 disabled={running || imageLoading || pdfPage <= 1}
-                onClick={() => file && void loadSourceCanvas(file, pdfPage - 1)}
+                onClick={() => file && void loadSourceCanvas(file, pdfPage - 1, true)}
                 className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-slate-700 hover:bg-slate-200/60 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/10"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
@@ -898,7 +985,7 @@ export default function ImageToExcelTool({
               <button
                 type="button"
                 disabled={running || imageLoading || pdfPage >= pdfTotalPages}
-                onClick={() => file && void loadSourceCanvas(file, pdfPage + 1)}
+                onClick={() => file && void loadSourceCanvas(file, pdfPage + 1, true)}
                 className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium text-slate-700 hover:bg-slate-200/60 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/10"
               >
                 <span>{locale === 'zh' ? '下一页' : 'Next'}</span>
@@ -1308,7 +1395,7 @@ export default function ImageToExcelTool({
                                 <button
                                   type="button"
                                   onClick={() => deleteRow(rIdx)}
-                                  className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-600 group-hover:opacity-100"
+                                  className="rounded p-0.5 text-slate-400 opacity-70 transition-opacity hover:bg-rose-500/15 hover:text-rose-600 sm:opacity-0 sm:group-hover:opacity-100"
                                   title={
                                     locale === 'zh'
                                       ? `删除第 ${rIdx + 1} 行`

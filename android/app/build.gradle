@@ -16,8 +16,25 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("ZERODROP_KEYSTORE_PATH")
+            if (ksPath != null && !ksPath.trim().isEmpty()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("ZERODROP_KEYSTORE_PASSWORD") ?: ""
+                keyAlias System.getenv("ZERODROP_KEY_ALIAS") ?: ""
+                keyPassword System.getenv("ZERODROP_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
     buildTypes {
         release {
+            def ksPath = System.getenv("ZERODROP_KEYSTORE_PATH")
+            if (ksPath != null && !ksPath.trim().isEmpty() && file(ksPath).exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

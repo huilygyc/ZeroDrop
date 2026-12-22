@@ -758,28 +758,37 @@ export default function ImageCompressorTool({
             >
               {zipping ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
-              ) : items.length > 1 ? (
+              ) : summary.doneCount > 1 ? (
                 <Archive className="h-4 w-4" />
               ) : (
                 <Download className="h-4 w-4" />
               )}
               <span>
-                {items.length > 1 ? t.common.downloadAllZip : t.common.download}
+                {summary.doneCount > 1 ? t.common.downloadAllZip : t.common.download}
               </span>
             </button>
             <MobileSaveToVaultButton
               sourceToolId="image-compressor"
-              labelZh={items.length > 1 ? `全部保存本地 (${summary.doneCount})` : '保存本地'}
-              labelEn={items.length > 1 ? `Save All Local (${summary.doneCount})` : 'Save Local'}
+              resetKey={`${quality}-${format}-${maxDimension}-${summary.doneCount}-${summary.totalComp}`}
+              labelZh={summary.doneCount > 1 ? `全部保存本地 (${summary.doneCount})` : '保存本地'}
+              labelEn={summary.doneCount > 1 ? `Save All Local (${summary.doneCount})` : 'Save Local'}
               className="w-full"
-              getFiles={async () =>
-                items
-                  .filter((i) => i.result)
-                  .map((i) => ({
+              getFiles={async () => {
+                const ready = items.filter((i) => i.result);
+                const seen = new Map<string, number>();
+                return ready.map((i) => {
+                  const ext = i.result!.extension;
+                  const base = `${getBaseName(i.file.name)}-zerodrop`;
+                  const key = `${base}.${ext}`.toLowerCase();
+                  const count = (seen.get(key) ?? 0) + 1;
+                  seen.set(key, count);
+                  const filename = count > 1 ? `${base}-${count}.${ext}` : `${base}.${ext}`;
+                  return {
                     blob: i.result!.blob,
-                    filename: `${getBaseName(i.file.name)}-zerodrop.${i.result!.extension}`,
-                  }))
-              }
+                    filename,
+                  };
+                });
+              }}
             />
           </div>
         )}

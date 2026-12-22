@@ -4,15 +4,43 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const pkgVersion = (() => {
+function readPkgVersion(pkgPath: string, fallback: string): string {
   try {
-    const raw = fs.readFileSync(path.resolve('package.json'), 'utf8');
+    const raw = fs.readFileSync(path.resolve(pkgPath), 'utf8');
     const parsed = JSON.parse(raw) as { version?: string };
-    return parsed.version || '1.5.0';
+    return parsed.version || fallback;
   } catch {
-    return '1.5.0';
+    return fallback;
   }
-})();
+}
+
+const pkgVersion = readPkgVersion('package.json', '1.5.0');
+const ortVersion = readPkgVersion('node_modules/onnxruntime-web/package.json', '1.21.0');
+const tessCoreVersion = readPkgVersion('node_modules/tesseract.js-core/package.json', '7.0.0');
+
+/**
+ * Prevents Vite's `vite:asset-import-meta-url` from statically emitting the 23.9 MB unused
+ * `ort-wasm-simd-threaded.jsep.wasm` and 3 duplicate `ort.*.bundle.min.mjs` copies into `dist/assets/`.
+ * Both OCR (`src/lib/ocr.ts` -> `/ort/`) and `@imgly/background-removal` explicitly set `env.wasm.wasmPaths`
+ * at runtime and never load from `file:` URLs.
+ */
+function slimOnnxRuntimeAssetsPlugin(): Plugin {
+  const ortBundleRe = /onnxruntime-web[\\/]dist[\\/]ort(?:\.(?:wasm|webgpu))?\.bundle\.min\.mjs$/;
+  const staticUrlRe =
+    /new URL\(\s*"(ort-wasm-simd-threaded\.jsep\.wasm|ort(?:\.(?:wasm|webgpu))?\.bundle\.min\.mjs)"\s*,\s*import\.meta\.url\s*\)/g;
+  return {
+    name: 'zerodrop-slim-ort-assets',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!ortBundleRe.test(id)) return null;
+      const replaced = code.replace(
+        staticUrlRe,
+        (_match, assetName: string) => `new URL(String(${JSON.stringify(assetName)}),import.meta.url)`
+      );
+      return replaced === code ? null : { code: replaced, map: null };
+    },
+  };
+}
 
 function localOcrModelsPlugin(): Plugin {
   const ocrDir = path.resolve('node_modules/@gutenye/ocr-models/assets');
@@ -98,6 +126,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkgVersion),
   },
   plugins: [
+    slimOnnxRuntimeAssetsPlugin(),
     localOcrModelsPlugin(),
     react(),
     VitePWA({
@@ -128,15 +157,37 @@ export default defineConfig({
         ],
       },
       workbox: {
+        cleanupOutdatedCaches: true,
+        navigateFallbackDenylist: [/^\/(?:ort|ocr|ffmpeg|tesseract)\//],
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}'],
-        globIgnores: ['**/node_modules/**/*', 'ort/**'],
+        globIgnores: [
+          '**/node_modules/**/*',
+          'ort/**',
+          'assets/pdf.worker.min-*.mjs',
+          'assets/ort.bundle.min-*.js',
+          'assets/ort.webgpu.bundle.min-*.js',
+        ],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         runtimeCaching: [
+          {
+            urlPattern: /\/assets\/(?:ort\.(?:webgpu\.)?bundle\.min-|pdf\.worker\.min-).*\.(?:js|mjs)$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: `zerodrop-lazy-engines-${pkgVersion}`,
+              expiration: {
+                maxEntries: 8,
+                maxAgeSeconds: 60 * 60 * 24 * 60,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
           {
             urlPattern: /\/ort\/ort-wasm-.*\.(?:wasm|mjs)(?:\?.*)?$/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'zerodrop-ort-wasm',
+              cacheName: `zerodrop-ort-wasm-${ortVersion}`,
               expiration: {
                 maxEntries: 6,
                 maxAgeSeconds: 60 * 60 * 24 * 90,
@@ -179,7 +230,7 @@ export default defineConfig({
             urlPattern: /\/tesseract\/.*\.(?:js|wasm)(?:\?.*)?$/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'zerodrop-tesseract-local',
+              cacheName: `zerodrop-tesseract-local-${tessCoreVersion}`,
               expiration: {
                 maxEntries: 8,
                 maxAgeSeconds: 60 * 60 * 24 * 90,

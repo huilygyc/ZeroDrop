@@ -26,7 +26,7 @@ import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 interface ExtractQueueItem {
   id: string;
@@ -338,6 +338,15 @@ export default function FileToMarkdownTool({
   const extractQueueRef = useRef<ExtractQueueItem[]>([]);
   const extractRunningRef = useRef(false);
   const cancelSignalRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const unmountedRef = useRef(false);
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+
+  useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    cancelSignalRef.current.aborted = true;
+    extractQueueRef.current = [];
+  });
 
   const drainExtractQueue = useCallback(async () => {
     if (extractRunningRef.current) return;
@@ -385,9 +394,11 @@ export default function FileToMarkdownTool({
             includeFrontmatter: opts.includeFrontmatter,
             includePageBreaks: opts.includePageBreaks,
             enableOcr: opts.enableOcr,
+            locale: localeRef.current,
             pdfPageRange,
             signal: cancelSignalRef.current,
             onProgress: (pct, label) => {
+              if (unmountedRef.current) return;
               setItems((prev) =>
                 prev.map((it) =>
                   it.id === item.id ? { ...it, progress: pct, progressLabel: label } : it
@@ -395,6 +406,7 @@ export default function FileToMarkdownTool({
               );
             },
             onPartialMarkdown: (partialMd, donePages, totalP) => {
+              if (unmountedRef.current) return;
               setItems((prev) =>
                 prev.map((it) =>
                   it.id === item.id
@@ -410,6 +422,7 @@ export default function FileToMarkdownTool({
             },
           });
 
+          if (unmountedRef.current) break;
           setItems((prev) =>
             prev.map((it) =>
               it.id === item.id
@@ -430,6 +443,7 @@ export default function FileToMarkdownTool({
             )
           );
         } catch (err) {
+          if (unmountedRef.current) break;
           setItems((prev) =>
             prev.map((it) =>
               it.id === item.id
@@ -446,8 +460,10 @@ export default function FileToMarkdownTool({
       }
     } finally {
       extractRunningRef.current = false;
-      setStopping(false);
-      setProcessing(false);
+      if (!unmountedRef.current) {
+        setStopping(false);
+        setProcessing(false);
+      }
     }
   }, []);
 
@@ -534,12 +550,33 @@ export default function FileToMarkdownTool({
 
   const handleCopyActive = async () => {
     if (!selectedItem?.markdown) return;
-    try {
-      await navigator.clipboard.writeText(selectedItem.markdown);
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(selectedItem.markdown);
+        ok = true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = selectedItem.markdown;
+        ta.setAttribute('readonly', 'true');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
     }
   };
 
@@ -600,7 +637,19 @@ export default function FileToMarkdownTool({
         />
 
         <div className="flex flex-wrap justify-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-          {['PDF', 'DOCX', 'XLSX', 'PPTX', 'EPUB', 'MOBI', 'HTML', 'CSV', 'JSON', 'TXT', 'OCR 图片'].map(
+          {[
+            'PDF',
+            'DOCX',
+            'XLSX',
+            'PPTX',
+            'EPUB',
+            'MOBI',
+            'HTML',
+            'CSV',
+            'JSON',
+            'TXT',
+            locale === 'zh' ? 'OCR 图片' : 'OCR Image',
+          ].map(
             (badge) => (
               <span
                 key={badge}

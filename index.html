@@ -108,6 +108,30 @@
             return this.map(fn, thisArg).flat(1);
           };
         }
+        if (typeof Blob !== 'undefined') {
+          if (!Blob.prototype.arrayBuffer) {
+            Blob.prototype.arrayBuffer = function () {
+              var selfBlob = this;
+              return new Promise(function (resolve, reject) {
+                var reader = new FileReader();
+                reader.onload = function () { resolve(reader.result); };
+                reader.onerror = function () { reject(reader.error || new Error('Blob.arrayBuffer failed')); };
+                reader.readAsArrayBuffer(selfBlob);
+              });
+            };
+          }
+          if (!Blob.prototype.text) {
+            Blob.prototype.text = function () {
+              var selfBlob = this;
+              return new Promise(function (resolve, reject) {
+                var reader = new FileReader();
+                reader.onload = function () { resolve(typeof reader.result === 'string' ? reader.result : ''); };
+                reader.onerror = function () { reject(reader.error || new Error('Blob.text failed')); };
+                reader.readAsText(selfBlob);
+              });
+            };
+          }
+        }
         if (!String.prototype.replaceAll) {
           String.prototype.replaceAll = function (search, replacement) {
             if (search instanceof RegExp) return this.replace(search, replacement);
@@ -163,11 +187,20 @@
           var ua = navigator.userAgent || '';
           var m = ua.match(/Chrome\/(\d+)/);
           var chromeVer = m ? 'Chrome/' + m[1] : 'Unknown WebView';
+          var navLang = (navigator.language || '').toLowerCase();
+          var isZh = navLang.indexOf('zh') === 0;
+          var title = isZh ? 'ZeroDrop 启动兼容性提示' : 'ZeroDrop Startup Compatibility Notice';
+          var body1 = isZh
+            ? '检测到当前设备系统 WebView 内核较旧（<b>' + chromeVer + '</b>），导致页面未能正常启动。'
+            : 'An older system WebView engine (<b>' + chromeVer + '</b>) prevented the app from booting normally.';
+          var body2 = isZh
+            ? '建议在应用商店搜索更新 <b>Android System WebView</b>（升级至 Chrome 80+）后重新打开，或将下方信息截图反馈给开发者：'
+            : 'Please update <b>Android System WebView</b> (Chrome 80+) and reopen ZeroDrop, or share the diagnostic details below:';
           root.innerHTML =
             '<div style="font-family:sans-serif;max-width:440px;margin:48px auto;padding:24px;border-radius:16px;background:#161922;color:#F3F4F6;border:1px solid rgba(255,255,255,0.12);line-height:1.6;">' +
-            '<h2 style="margin:0 0 10px;font-size:18px;color:#60A5FA;">ZeroDrop 启动兼容性提示</h2>' +
-            '<p style="margin:0 0 12px;font-size:13px;color:#CBD5E1;">检测到当前设备系统 WebView 内核较旧（<b>' + chromeVer + '</b>），导致页面未能正常启动。</p>' +
-            '<p style="margin:0 0 12px;font-size:13px;color:#94A3B8;">建议在应用商店搜索更新 <b>Android System WebView</b>（升级至 Chrome 80+）后重新打开，或将下方信息截图反馈给开发者：</p>' +
+            '<h2 style="margin:0 0 10px;font-size:18px;color:#60A5FA;">' + title + '</h2>' +
+            '<p style="margin:0 0 12px;font-size:13px;color:#CBD5E1;">' + body1 + '</p>' +
+            '<p style="margin:0 0 12px;font-size:13px;color:#94A3B8;">' + body2 + '</p>' +
             '<pre style="margin:0;padding:10px;border-radius:8px;background:#0B0C0F;color:#FCA5A5;font-size:11px;white-space:pre-wrap;word-break:break-all;">' +
             String(reason || bootErrors.join('\n') || 'Mount timeout on ' + chromeVer).replace(/</g, '&lt;') +
             '</pre></div>';

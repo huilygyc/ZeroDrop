@@ -50,6 +50,7 @@ export default function VideoToGifTool({
 
   const [gifBlob, setGifBlob] = useState<Blob | null>(null);
   const [gifUrl, setGifUrl] = useState<string | null>(null);
+  const [gifMeta, setGifMeta] = useState<{ fps: number; clipLen: number }>({ fps: 15, clipLen: 5 });
   const [phase, setPhase] = useState<'idle' | 'loading-core' | 'encoding'>('idle');
   const [progress, setProgress] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
@@ -127,17 +128,19 @@ export default function VideoToGifTool({
     abortRef.current = controller;
 
     const ext = getFileExtension(file.name) || 'mp4';
+    const snapFps = fps;
+    const snapClipLen = clipLen;
     const inputName = `input.${ext}`;
     const outputName = 'output.gif';
 
     const scalePart = width > 0 ? `,scale=${width}:-1:flags=lanczos` : '';
-    const vf = `fps=${fps}${scalePart},split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5`;
+    const vf = `fps=${snapFps}${scalePart},split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5`;
 
     const args = [
       '-ss',
       String(Math.max(0, startSec)),
       '-t',
-      String(clipLen),
+      String(snapClipLen),
       '-i',
       inputName,
       '-vf',
@@ -171,8 +174,10 @@ export default function VideoToGifTool({
         },
       });
 
+      if (controller.signal.aborted) return;
       const url = URL.createObjectURL(result);
       urlsRef.current.gif = url;
+      setGifMeta({ fps: snapFps, clipLen: snapClipLen });
       setGifBlob(result);
       setGifUrl(url);
     } catch (err) {
@@ -304,7 +309,7 @@ export default function VideoToGifTool({
                   {locale === 'zh' ? '生成的 GIF 预览' : 'Generated GIF Preview'}
                 </h2>
                 <p className="font-mono text-xs tabular-nums text-emerald-600 dark:text-emerald-400">
-                  {formatBytes(gifBlob.size)} · {fps} FPS · {clipLen}s
+                  {formatBytes(gifBlob.size)} · {gifMeta.fps} FPS · {gifMeta.clipLen}s
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -347,8 +352,9 @@ export default function VideoToGifTool({
                   </label>
                   <button
                     type="button"
+                    disabled={isRunning}
                     onClick={setStartFromPlayer}
-                    className="text-[10px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    className="text-[10px] font-medium text-blue-600 hover:underline disabled:opacity-40 dark:text-blue-400"
                   >
                     {t.tools.videoToGif.setFromPlayer}
                   </button>
@@ -360,7 +366,12 @@ export default function VideoToGifTool({
                   step={0.1}
                   value={startSec}
                   disabled={isRunning}
-                  onChange={(e) => setStartSec(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!Number.isFinite(val)) return;
+                    const maxStart = Math.max(0, endSec - 0.2);
+                    setStartSec(Math.max(0, Math.min(maxStart, val)));
+                  }}
                   className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 dark:border-white/10 dark:bg-well-dark dark:text-white"
                 />
               </div>
@@ -372,8 +383,9 @@ export default function VideoToGifTool({
                   </label>
                   <button
                     type="button"
+                    disabled={isRunning}
                     onClick={setEndFromPlayer}
-                    className="text-[10px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    className="text-[10px] font-medium text-blue-600 hover:underline disabled:opacity-40 dark:text-blue-400"
                   >
                     {t.tools.videoToGif.setFromPlayer}
                   </button>
@@ -385,9 +397,12 @@ export default function VideoToGifTool({
                   step={0.1}
                   value={endSec}
                   disabled={isRunning}
-                  onChange={(e) =>
-                    setEndSec(Math.max(startSec + 0.2, Number(e.target.value)))
-                  }
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!Number.isFinite(val)) return;
+                    const maxEnd = duration > 0 ? duration : 600;
+                    setEndSec(Math.min(maxEnd, Math.max(startSec + 0.2, val)));
+                  }}
                   className="w-full rounded-xl border border-slate-900/10 bg-well-light px-3 py-2 font-mono text-xs text-slate-900 dark:border-white/10 dark:bg-well-dark dark:text-white"
                 />
               </div>

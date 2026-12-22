@@ -64,4 +64,4 @@ git push -u origin feat/xiaoming-new-tool
 1. **不要直接推送 `main` 或 `future`**（GitHub Ruleset 会直接拦截）。
 2. **不要自行修改版本号或推送 `v*` 标签**（`v*` 标签会触发全平台 7 个安装包自动发布，统一由仓库管理员发版）。
 3. **开工前先在群里或 GitHub Issues 认领任务**，尽量错开修改同一个工具目录（`src/tools/<工具名>/`），减少合并冲突。
-4. **坚守 ZeroDrop 核心底线**：100% 本地零上传、桌面端不显示「保存本地」、兼容安卓 7–9 老机型（不破坏 `vite.config.ts` 的 `iife` Worker 与 `ocr.ts`/`ffmpeg.ts` 回退逻辑）。
+4. **坚守 ZeroDrop 核心底线**：100% 本地零上传、桌面端严格隐藏手机端「本地文件库」（工具输出使用通用点击触发的「保存本地」）、兼容安卓 7–9 老机型（不破坏 `vite.config.ts` 的 `iife` Worker 与 `ocr.ts`/`ffmpeg.ts` 回退逻辑）。
