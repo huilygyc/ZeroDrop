@@ -60,7 +60,19 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run build:mac
+      - run: npm run build
+      - name: Package macOS Apple Silicon (arm64) with native arm64 FFmpeg
+        run: |
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=arm64 npm_config_platform=darwin node node_modules/ffmpeg-static/install.js
+          file node_modules/ffmpeg-static/ffmpeg
+          npx electron-builder --mac --arm64 --publish never
+      - name: Package macOS Intel (x64) with native x64 FFmpeg
+        run: |
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=x64 npm_config_platform=darwin node node_modules/ffmpeg-static/install.js
+          file node_modules/ffmpeg-static/ffmpeg
+          npx electron-builder --mac --x64 --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: zerodrop-macos
@@ -112,11 +124,26 @@ jobs:
       - run: npm run build:android
       - name: Build Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ZERODROP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ZERODROP_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ZERODROP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
           VERSION=$(node -p "require('../package.json').version")
-          cp app/build/outputs/apk/debug/app-debug.apk "../ZeroDrop-Android-${VERSION}.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ZERODROP_KEYSTORE_PASSWORD" ] && [ -n "$ZERODROP_KEY_ALIAS" ] && [ -n "$ZERODROP_KEY_PASSWORD" ]; then
+            KS_FILE="${RUNNER_TEMP}/zerodrop-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            export ZERODROP_KEYSTORE_PATH="$KS_FILE"
+            ./gradlew assembleRelease
+            rm -f "$KS_FILE"
+            cp app/build/outputs/apk/release/app-release.apk "../ZeroDrop-Android-${VERSION}.apk"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 / signing secrets not configured — falling back to assembleDebug (in-place upgrades across CI runs require a persistent release keystore)."
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../ZeroDrop-Android-${VERSION}.apk"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: zerodrop-android

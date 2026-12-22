@@ -90,6 +90,20 @@ export default function App() {
     }
   }, [activeToolId, recordToolUse]);
 
+  // Sync UI locale to Android native shell so system back-exit toast matches in-app language
+  useEffect(() => {
+    try {
+      const androidBridge = (
+        window as Window & {
+          ZeroDropAndroid?: { setLocale?: (loc: string) => void };
+        }
+      ).ZeroDropAndroid;
+      androidBridge?.setLocale?.(locale);
+    } catch {
+      // Ignore bridge errors on web/desktop
+    }
+  }, [locale]);
+
   useEffect(() => {
     return subscribeOpenSettings(() => setSettingsOpen(true));
   }, []);
@@ -236,9 +250,13 @@ export default function App() {
       setActiveToolId(null);
       setHandedOffFiles([]);
       setMobileVaultOpen(true);
-      const curState = window.history.state as { mobileVault?: boolean } | null;
+      const curState = window.history.state as { mobileVault?: boolean; zdInternal?: boolean } | null;
       if (window.location.pathname !== '/' || !curState?.mobileVault) {
-        window.history.pushState({ mobileVault: true }, '', '/');
+        if (curState?.zdInternal) {
+          window.history.replaceState({ mobileVault: true, zdInternal: true }, '', '/');
+        } else {
+          window.history.pushState({ mobileVault: true, zdInternal: true }, '', '/');
+        }
       }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     });
@@ -257,7 +275,12 @@ export default function App() {
     setActiveToolId(tool.id);
     const nextPath = `/tool/${tool.id}`;
     if (window.location.pathname !== nextPath) {
-      window.history.pushState({ toolId: tool.id }, '', nextPath);
+      const curState = window.history.state as { zdInternal?: boolean } | null;
+      if (curState?.zdInternal) {
+        window.history.replaceState({ toolId: tool.id, zdInternal: true }, '', nextPath);
+      } else {
+        window.history.pushState({ toolId: tool.id, zdInternal: true }, '', nextPath);
+      }
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
@@ -275,9 +298,11 @@ export default function App() {
     setMobileVaultOpen(false);
     setActiveToolId(null);
     setHandedOffFiles([]);
-    const curState = window.history.state as { mobileVault?: boolean } | null;
-    if (window.location.pathname !== '/' || curState?.mobileVault) {
-      window.history.pushState({}, '', '/');
+    const curState = window.history.state as { mobileVault?: boolean; zdInternal?: boolean } | null;
+    if (curState?.zdInternal) {
+      window.history.back();
+    } else if (window.location.pathname !== '/' || curState?.mobileVault) {
+      window.history.replaceState({}, '', '/');
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
@@ -286,9 +311,13 @@ export default function App() {
     setActiveToolId(null);
     setHandedOffFiles([]);
     setMobileVaultOpen(true);
-    const curState = window.history.state as { mobileVault?: boolean } | null;
+    const curState = window.history.state as { mobileVault?: boolean; zdInternal?: boolean } | null;
     if (window.location.pathname !== '/' || !curState?.mobileVault) {
-      window.history.pushState({ mobileVault: true }, '', '/');
+      if (curState?.zdInternal) {
+        window.history.replaceState({ mobileVault: true, zdInternal: true }, '', '/');
+      } else {
+        window.history.pushState({ mobileVault: true, zdInternal: true }, '', '/');
+      }
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
@@ -364,7 +393,7 @@ export default function App() {
         onGoHome={goHome}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
-        onUpdateInfo={setUpdateInfo}
+        updateInfo={updateInfo}
         onOpenMobileVault={isMobile ? openMobileVault : undefined}
         mobileVaultCount={vaultSummary.count}
         mobileVaultActive={mobileVaultOpen && !activeTool}
@@ -508,7 +537,7 @@ export default function App() {
                         className={`font-mono text-[10px] ${
                           category === tab.id
                             ? 'opacity-75'
-                            : 'text-slate-400 dark:text-slate-500'
+                            : 'text-slate-500 dark:text-slate-400'
                         }`}
                       >
                         {tab.count}
@@ -629,29 +658,40 @@ export default function App() {
 
               {/* Clean 2-col native-app grid on mobile, 3-col Bento on desktop */}
               <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-3">
-                {visibleTools.map((tool, index) => (
-                  <ToolCard
-                    key={tool.id}
-                    tool={tool}
-                    onSelect={(selected) => navigateToTool(selected, stagedDropFiles)}
-                    editMode={editOrderMode}
-                    isPinned={pinnedSet.has(tool.id)}
-                    canMoveUp={index > 0}
-                    canMoveDown={index < visibleTools.length - 1}
-                    onTogglePin={togglePin}
-                    onMoveUp={(id) => moveToolInVisibleList(visibleToolIds, id, -1)}
-                    onMoveDown={(id) => moveToolInVisibleList(visibleToolIds, id, 1)}
-                    onDragStart={(id) => {
-                      draggedToolIdRef.current = id;
-                    }}
-                    onDropOnCard={(targetId) => {
-                      if (draggedToolIdRef.current) {
-                        reorderByDrag(draggedToolIdRef.current, targetId);
+                {visibleTools.map((tool, index) => {
+                  const curPinned = pinnedSet.has(tool.id);
+                  const canMoveUp =
+                    index > 0 && pinnedSet.has(visibleTools[index - 1].id) === curPinned;
+                  const canMoveDown =
+                    index < visibleTools.length - 1 &&
+                    pinnedSet.has(visibleTools[index + 1].id) === curPinned;
+                  return (
+                    <ToolCard
+                      key={tool.id}
+                      tool={tool}
+                      onSelect={(selected) => navigateToTool(selected, stagedDropFiles)}
+                      editMode={editOrderMode}
+                      isPinned={curPinned}
+                      canMoveUp={canMoveUp}
+                      canMoveDown={canMoveDown}
+                      onTogglePin={togglePin}
+                      onMoveUp={(id) => moveToolInVisibleList(visibleToolIds, id, -1)}
+                      onMoveDown={(id) => moveToolInVisibleList(visibleToolIds, id, 1)}
+                      onDragStart={(id) => {
+                        draggedToolIdRef.current = id;
+                      }}
+                      onDragEnd={() => {
                         draggedToolIdRef.current = null;
-                      }
-                    }}
-                  />
-                ))}
+                      }}
+                      onDropOnCard={(targetId) => {
+                        if (draggedToolIdRef.current) {
+                          reorderByDrag(draggedToolIdRef.current, targetId);
+                          draggedToolIdRef.current = null;
+                        }
+                      }}
+                    />
+                  );
+                })}
               </div>
             </section>
           </div>
@@ -727,13 +767,14 @@ export default function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onSelectTool={(tool) => navigateToTool(tool)}
+        onSelectTool={(tool) => navigateToTool(tool, stagedDropFiles)}
       />
 
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         updateInfo={updateInfo}
+        onUpdateInfo={setUpdateInfo}
       />
     </div>
   );

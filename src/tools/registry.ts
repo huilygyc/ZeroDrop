@@ -69,7 +69,7 @@ const LocalOcrTool = lazy(() => import('./local-ocr/LocalOcrTool'));
 const DevAssetsTool = lazy(() => import('./dev-assets/DevAssetsTool'));
 
 export const TOOLS_REGISTRY: ToolDefinition[] = [
-  // A. Image Processing Group (5)
+  // A. Image Processing Group (11)
   {
     id: 'image-compressor',
     category: 'image',
@@ -118,7 +118,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
       'mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma', 'aiff', 'aif', 'amr', 'mka',
       'txt', 'epub', 'mobi', 'azw', 'azw3', 'prc', 'html', 'htm', 'md', 'markdown',
     ],
-    formatBadges: ['图片互转', '音频互转', '电子书'],
+    formatBadges: ['IMG', 'AUDIO', 'E-BOOK'],
+    formatBadgesZh: ['图片互转', '音频互转', '电子书'],
     dropPriority: 97,
     name: { en: 'Universal Format Converter', zh: '全能格式转换（图片/音频/电子书）' },
     shortAction: { en: 'Convert Image / Audio / E-Book', zh: '图片 / 音频 / 电子书互转' },
@@ -170,7 +171,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'rose',
     acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/avif', 'image/bmp'],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp'],
-    formatBadges: ['PATCHMATCH', '去水印'],
+    formatBadges: ['PATCHMATCH', 'ERASER'],
+    formatBadgesZh: ['PATCHMATCH', '去水印'],
     dropPriority: 94,
     name: { en: 'Smart Watermark Remover', zh: '图片智能去水印' },
     shortAction: { en: 'Remove Watermark', zh: '智能去水印' },
@@ -191,7 +193,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'blue',
     acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
-    formatBadges: ['1寸/2寸', '6寸排版'],
+    formatBadges: ['1"/2" ID', '4×6" PRINT'],
+    formatBadgesZh: ['1寸/2寸', '6寸排版'],
     dropPriority: 91,
     name: { en: 'ID Photo & Print Layout', zh: '证件照制作 & 6寸排版' },
     shortAction: { en: 'Make ID Photo', zh: '制作证件照' },
@@ -429,7 +432,7 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: PrivacyBlurTool,
   },
 
-  // B. Video & Audio Group (4)
+  // B. Video & Audio Group (5)
   {
     id: 'video-compressor',
     category: 'video',
@@ -536,7 +539,7 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     component: AudioStudioTool,
   },
 
-  // C. PDF Processing Group (6)
+  // C. PDF & Document Group (9)
   {
     id: 'doc-scanner',
     category: 'pdf',
@@ -565,7 +568,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'emerald',
     acceptedMimeTypes: ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'],
     acceptedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp'],
-    formatBadges: ['2合1', '4合1', 'A4 打印'],
+    formatBadges: ['2-IN-1', '4-IN-1', 'A4 PRINT'],
+    formatBadgesZh: ['2合1', '4合1', 'A4 打印'],
     dropPriority: 94,
     name: { en: 'Invoice PDF A4 Print Layout', zh: '电子发票 PDF 拼版打印' },
     shortAction: { en: 'Arrange Invoices on A4', zh: '发票 2合1 / 4合1 拼版' },
@@ -751,7 +755,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
       'application/pdf',
     ],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'pdf'],
-    formatBadges: ['IMG → XLSX', '表格识别', 'CSV'],
+    formatBadges: ['IMG → XLSX', 'TABLE OCR', 'CSV'],
+    formatBadgesZh: ['IMG → XLSX', '表格识别', 'CSV'],
     dropPriority: 89,
     name: { en: 'Image to Excel (.xlsx)', zh: '图片转 Excel 表格' },
     shortAction: { en: 'Extract Table to .XLSX', zh: '识别表格转 .XLSX' },
@@ -779,7 +784,8 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accent: 'cyan',
     acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
     acceptedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf'],
-    formatBadges: ['OCR', 'EN · 中文'],
+    formatBadges: ['OCR', 'EN · ZH'],
+    formatBadgesZh: ['OCR', 'EN · 中文'],
     dropPriority: 74,
     name: { en: 'Local OCR Text Extractor', zh: '本地截图 OCR 识字' },
     shortAction: { en: 'Extract Text (OCR)', zh: 'OCR 提取文字' },
@@ -908,31 +914,63 @@ function getEffectiveDropPriority(
 export function matchToolsForFiles(files: File[], pinnedIds?: Set<string>): ToolDefinition[] {
   if (files.length === 0) return [];
   const primary = files[0];
-  return TOOLS_REGISTRY.filter((tool) => fileMatchesTool(primary, tool)).sort(
-    (a, b) =>
-      getEffectiveDropPriority(primary, b, pinnedIds, files.length) -
-      getEffectiveDropPriority(primary, a, pinnedIds, files.length)
+  const matchedAll =
+    files.length > 1
+      ? TOOLS_REGISTRY.filter((tool) => files.every((file) => fileMatchesTool(file, tool)))
+      : [];
+  const candidates =
+    matchedAll.length > 0
+      ? matchedAll
+      : TOOLS_REGISTRY.filter((tool) => fileMatchesTool(primary, tool));
+
+  const hasPdf = files.some(
+    (f) => (f.type || '').toLowerCase() === 'application/pdf' || getFileExtension(f.name) === 'pdf'
   );
+  const hasImage = files.some((f) => {
+    const mime = (f.type || '').toLowerCase();
+    const ext = getFileExtension(f.name);
+    return (
+      (mime.startsWith('image/') && mime !== 'image/svg+xml') ||
+      ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'gif', 'ico'].includes(ext)
+    );
+  });
+  const isMixedPdfAndImage = files.length > 1 && hasPdf && hasImage;
+
+  const scoreTool = (tool: ToolDefinition): number => {
+    let score = getEffectiveDropPriority(primary, tool, pinnedIds, files.length);
+    if (isMixedPdfAndImage) {
+      if (tool.id === 'invoice-layout') score += 40;
+      else if (tool.id === 'file-to-markdown') score += 30;
+    }
+    return score;
+  };
+
+  return candidates.sort((a, b) => scoreTool(b) - scoreTool(a));
 }
 
 export function searchTools(query: string): ToolDefinition[] {
   const q = query.trim().toLowerCase();
   if (!q) return TOOLS_REGISTRY;
+  const tokens = q.split(/\s+/).filter(Boolean);
 
   return TOOLS_REGISTRY.filter((tool) => {
     const haystack = [
       tool.id,
       tool.category,
+      ...(tool.secondaryCategories || []),
       tool.name.en,
       tool.name.zh,
+      tool.shortAction.en,
+      tool.shortAction.zh,
       tool.description.en,
       tool.description.zh,
       ...tool.formatBadges,
+      ...(tool.formatBadgesZh || []),
       ...tool.keywords.en,
       ...tool.keywords.zh,
     ]
       .join(' ')
       .toLowerCase();
-    return haystack.includes(q);
+    return tokens.every((tok) => haystack.includes(tok));
   });
 }

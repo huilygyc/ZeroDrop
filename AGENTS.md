@@ -14,7 +14,7 @@ This file is automatically loaded by Antigravity for every collaborator working 
   # or: git checkout -b fix/<your-name>-<short-topic> origin/future
   ```
 - **Always open Pull Requests targeting `future`** (`base: future`), NOT `main`. Only the repository admin merges `future` → `main` for releases.
-- **NEVER bump versions or push `v*` tags** (`package.json`, `package-lock.json`, `android/app/build.gradle`, `src/components/Header.tsx`) unless explicitly instructed by the repository admin during an official release. Pushing a `v*` tag triggers full 4-platform installer releases.
+- **NEVER bump versions or push `v*` tags** (`package.json`, `package-lock.json`, `android/app/build.gradle`) unless explicitly instructed by the repository admin during an official release. Pushing a `v*` tag triggers full 4-platform installer releases.
 - **Never commit build outputs or scratch artifacts** (`dist/`, `release/`, temporary test scripts/images).
 
 ---
@@ -27,9 +27,10 @@ ZeroDrop is a **100% client-side, zero-upload, offline-capable** universal file 
    - Never add backend APIs, cloud uploads, telemetry, analytics, or user tracking.
    - All file processing must happen strictly in-browser (Canvas, WebAssembly, Web Workers) or via the local Electron native FFmpeg bridge.
    - Avoid adding heavy npm dependencies when existing libraries (`JSZip`, `pdf-lib`, `pdfjs-dist`, `upng-js`, `@ffmpeg/ffmpeg`, `onnxruntime-web/wasm`, `tesseract.js`, `lucide-react`) already cover the need.
-2. **Desktop vs. Mobile UI Separation**:
-   - **Desktop MUST strictly hide** the in-app "Local File Vault" (`本地文件库`) and `"保存本地"` (`MobileSaveToVaultButton`). Always use `MobileSaveToVaultButton` (which auto-hides on desktop via `useIsMobilePlatform()`).
-   - **Mobile (390px viewport)** MUST have `0px` horizontal overflow and show `MobileSaveToVaultButton` on tool outputs.
+2. **Desktop vs. Mobile UI & Local Save Separation**:
+   - **Desktop MUST strictly hide** the in-app "Local File Vault" (`本地文件库`, `MobileFileVault`) via `useIsMobilePlatform()`.
+   - Every tool exposes the click-only universal `"保存本地"` (`SaveToLocalButton` / `MobileSaveToVaultButton`): on Electron Desktop it writes to the user's configured local folder (default `Downloads/ZeroDrop`), on Desktop Chrome/Edge via File System Access API, on Android APK to `Documents/<configured folder>` via `LocalSavePlugin` (+ optional Vault), and on Mobile Web into the in-app Local File Vault. Never auto-save without an explicit click.
+   - **Mobile (390px viewport)** MUST have `0px` horizontal overflow and show both the in-app Local File Vault and `"保存本地"` on tool outputs.
 3. **Android 7–9 (Chrome 66–79 WebView) Compatibility**:
    - `vite.config.ts` targets `['es2018', 'chrome66']` and `worker: { format: 'iife' }`. Never change worker output to ESM modules.
    - **FFmpeg** (`src/lib/ffmpeg.ts`): Must preserve `ClassicFFmpegClient` + UMD `ffmpeg-core-umd.js` fallback for WebViews lacking `{ type: 'module' }` DedicatedWorkers.

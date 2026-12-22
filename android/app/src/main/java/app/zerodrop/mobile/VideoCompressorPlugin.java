@@ -389,11 +389,7 @@ public class VideoCompressorPlugin extends Plugin {
     @PluginMethod
     public void cancelCompression(PluginCall call) {
         mainHandler.post(() -> {
-            PluginCall pending = activeCompressCall;
             cancelActiveInternal();
-            if (pending != null) {
-                pending.reject("ABORTED");
-            }
             call.resolve();
         });
     }
@@ -402,24 +398,24 @@ public class VideoCompressorPlugin extends Plugin {
     public void saveToDownloads(PluginCall call) {
         String outputPath = call.getString("outputPath");
         String rawFilename = call.getString("filename", "zerodrop-compressed.mp4");
+        String rawSubfolder = call.getString("subfolder", "ZeroDrop");
         File srcFile = resolveValidatedCacheFile(outputPath);
         if (srcFile == null || !srcFile.exists()) {
             call.reject("Compressed output file not found");
             return;
         }
         String safeName = sanitizeFilename(rawFilename);
+        String safeSubfolder = sanitizeSubfolderPath(rawSubfolder);
 
         new Thread(() -> {
             Uri pendingItemUri = null;
             try {
                 Context ctx = getContext();
-                String savedUriStr = "";
-                boolean openedShareSheet = false;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
                     values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
-                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ZeroDrop");
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/" + safeSubfolder);
                     values.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
                     ContentResolver cr = ctx.getContentResolver();
@@ -437,17 +433,23 @@ public class VideoCompressorPlugin extends Plugin {
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0);
                     cr.update(itemUri, values, null, null);
                     pendingItemUri = null;
-                    savedUriStr = itemUri.toString();
-                } else {
-                    // Android 7-9 (API 24-28): zero-permission FileProvider share/save directly from srcFile (0 duplicate copy!)
-                    Uri contentUri = FileProvider.getUriForFile(
-                        ctx,
-                        ctx.getPackageName() + ".fileprovider",
-                        srcFile
-                    );
-                    savedUriStr = contentUri.toString();
-                    openedShareSheet = true;
-                    mainHandler.post(() -> {
+
+                    JSObject res = new JSObject();
+                    res.put("savedName", safeName);
+                    res.put("uri", itemUri.toString());
+                    res.put("shared", false);
+                    call.resolve(res);
+                    return;
+                }
+
+                // Android 7-9 (API 24-28): zero-permission FileProvider share/save directly from srcFile (0 duplicate copy!)
+                Uri contentUri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".fileprovider",
+                    srcFile
+                );
+                mainHandler.post(() -> {
+                    try {
                         Intent shareIntent = new Intent(Intent.ACTION_SEND);
                         shareIntent.setType("video/mp4");
                         shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
@@ -461,14 +463,15 @@ public class VideoCompressorPlugin extends Plugin {
                             chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                             ctx.startActivity(chooser);
                         }
-                    });
-                }
-
-                JSObject res = new JSObject();
-                res.put("savedName", safeName);
-                res.put("uri", savedUriStr);
-                res.put("shared", openedShareSheet);
-                call.resolve(res);
+                        JSObject res = new JSObject();
+                        res.put("savedName", safeName);
+                        res.put("uri", contentUri.toString());
+                        res.put("shared", true);
+                        call.resolve(res);
+                    } catch (Exception shareErr) {
+                        call.reject("Failed to open video share sheet: " + shareErr.getMessage(), shareErr);
+                    }
+                });
             } catch (Exception e) {
                 if (pendingItemUri != null) {
                     try {
@@ -523,8 +526,16 @@ public class VideoCompressorPlugin extends Plugin {
         }
     }
 
+    @Override
+    protected void handleOnDestroy() {
+        cancelActiveInternal();
+        super.handleOnDestroy();
+    }
+
     private void cancelActiveInternal() {
         stopProgressPoller();
+        PluginCall staleCall = activeCompressCall;
+        activeCompressCall = null;
         if (activeTransformer != null) {
             try {
                 activeTransformer.cancel();
@@ -538,7 +549,9 @@ public class VideoCompressorPlugin extends Plugin {
             activeOutputFile.delete();
         }
         activeOutputFile = null;
-        activeCompressCall = null;
+        if (staleCall != null) {
+            staleCall.reject("ABORTED");
+        }
     }
 
     private File resolveValidatedCacheFile(String filePath) {
@@ -578,6 +591,29 @@ public class VideoCompressorPlugin extends Plugin {
             out.write(buf, 0, read);
         }
         out.flush();
+    }
+
+    private static String sanitizeSubfolderPath(String raw) {
+        String normalized = (raw == null ? "ZeroDrop" : raw).replace('\\', '/');
+        String[] rawParts = normalized.split("/");
+        List<String> clean = new ArrayList<>();
+        for (String part : rawParts) {
+            String seg = part
+                .replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F\\x7F]", "_")
+                .trim()
+                .replaceAll("^\\.+|[. ]+$", "")
+                .trim();
+            if (!seg.isEmpty() && !".".equals(seg) && !"..".equals(seg)) {
+                clean.add(seg.length() > 80 ? seg.substring(0, 80) : seg);
+            }
+        }
+        if (clean.isEmpty()) return "ZeroDrop";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < clean.size(); i++) {
+            if (i > 0) sb.append('/');
+            sb.append(clean.get(i));
+        }
+        return sb.toString();
     }
 
     private static String sanitizeFilename(String name) {

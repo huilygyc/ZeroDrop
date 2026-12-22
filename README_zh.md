@@ -89,7 +89,7 @@ ZeroDrop 100% 在浏览器沙盒内存中运行：
 
 ---
 
-## 本地运行与多端打包（Web / Windows / macOS / Android）
+## 本地运行与多端打包（Web / Windows / macOS / Linux / Android）
 
 ### Web / PWA 网页版
 ```bash
@@ -133,7 +133,7 @@ npm run build:android
 cd android && ./gradlew assembleDebug
 ```
 
-> **一键云端三端发版**：推送版本标签（如 `git tag v1.0.0 && git push --tags`）或在 GitHub Actions 手动运行 `.github/workflows/release.yml`，即可自动编译并发布 **Windows `.exe`**、**macOS `.dmg`（Apple Silicon + Intel）** 与 **Android `.apk`** 安装包到 GitHub Releases。
+> **一键云端四端发版**：推送版本标签（如 `git tag v1.0.0 && git push --tags`）或在 GitHub Actions 手动运行 `.github/workflows/release.yml`，即可自动编译并发布 **Windows `.exe`**、**macOS `.dmg`（Apple Silicon + Intel）**、**Linux `.AppImage`/`.deb`** 与 **Android `.apk`** 安装包到 GitHub Releases。
 
 ---
 

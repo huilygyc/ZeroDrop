@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../i18n/LanguageContext';
 import { registerBackHandler } from '../lib/backHandler';
-import { downloadBlob, formatBytes, sanitizeFilename } from '../lib/format';
+import { downloadBlob, formatBytes, getFileExtension, sanitizeFilename } from '../lib/format';
 import {
   clearMobileVault,
   deleteMobileVaultFiles,
@@ -225,12 +225,57 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
 
   const handleRenameSubmit = async () => {
     if (!renamingItem || !renameDraft.trim()) return;
-    const clean = sanitizeFilename(renameDraft.trim());
-    await renameMobileVaultFile(renamingItem.id, clean);
-    if (previewItem?.id === renamingItem.id) {
-      setPreviewItem({ ...previewItem, name: clean });
+    setVaultError(null);
+    let clean = sanitizeFilename(renameDraft.trim());
+    const origExt = getFileExtension(renamingItem.name);
+    if (origExt && !getFileExtension(clean)) {
+      clean = `${clean}.${origExt}`;
     }
-    setRenamingItem(null);
+    try {
+      await renameMobileVaultFile(renamingItem.id, clean);
+      if (previewItem?.id === renamingItem.id) {
+        setPreviewItem({ ...previewItem, name: clean });
+      }
+      setRenamingItem(null);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '重命名失败'
+            : 'Failed to rename file'
+      );
+    }
+  };
+
+  const handleDeleteSingle = async (id: string) => {
+    setVaultError(null);
+    try {
+      await deleteMobileVaultFiles([id]);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '删除文件失败'
+            : 'Failed to delete file'
+      );
+    }
+  };
+
+  const handleClearAll = async () => {
+    setVaultError(null);
+    try {
+      await clearMobileVault();
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '清空文件库失败'
+            : 'Failed to clear vault'
+      );
+    }
   };
 
   const handleSendToTool = (item: MobileVaultItem, tool: ToolDefinition) => {
@@ -297,7 +342,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                         : `Delete all ${items.length} locally saved files?`
                     )
                   ) {
-                    void clearMobileVault();
+                    void handleClearAll();
                   }
                 }}
                 className="inline-flex items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/[0.07] p-1.5 text-rose-600 dark:text-rose-400"
@@ -549,7 +594,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void deleteMobileVaultFiles([item.id]);
+                          void handleDeleteSingle(item.id);
                         }}
                         className="inline-flex items-center justify-center rounded-lg bg-rose-500/10 p-1 text-rose-600 dark:text-rose-400"
                         aria-label="Delete"
@@ -567,7 +612,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
 
       {/* Fullscreen Preview Lightbox Modal */}
       {previewItem && previewUrl && (
-        <div className="fixed inset-0 z-[90] flex h-[100dvh] w-screen flex-col bg-black/95 text-white">
+        <div className="fixed inset-0 z-[90] flex h-screen w-full flex-col bg-black/95 text-white">
           <div className="flex shrink-0 items-center justify-between gap-2 bg-black/80 px-3.5 py-3">
             <button
               type="button"
@@ -651,7 +696,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
               onClick={async () => {
                 const targetId = previewItem.id;
                 setPreviewItem(null);
-                await deleteMobileVaultFiles([targetId]);
+                await handleDeleteSingle(targetId);
               }}
               className="flex flex-col items-center justify-center gap-1 rounded-xl bg-rose-600/85 py-2.5 text-[11px] font-semibold text-white"
             >
@@ -665,7 +710,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
       {/* Handoff Tool Picker Sheet */}
       {handoffItem && (
         <div
-          className="fixed inset-0 z-[95] flex items-end justify-center bg-black/60 backdrop-blur-xs"
+          className="fixed inset-0 z-[95] flex items-end justify-center bg-black/60 backdrop-blur-sm"
           onClick={() => setHandoffItem(null)}
         >
           <div
@@ -718,7 +763,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
       {/* Rename Modal */}
       {renamingItem && (
         <div
-          className="fixed inset-0 z-[96] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[96] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onClick={() => setRenamingItem(null)}
         >
           <div

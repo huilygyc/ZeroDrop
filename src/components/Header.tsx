@@ -18,39 +18,29 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../i18n/LanguageContext';
-import { getAppVersion, subscribeLocalSaveSettings } from '../lib/localSave';
+import {
+  getAppVersion,
+  loadLocalSaveSettings,
+  subscribeLocalSaveSettings,
+  updateLocalSaveSettings,
+} from '../lib/localSave';
 import { useIsMobilePlatform } from '../lib/mobilePlatform';
 
 interface HeaderProps {
   onGoHome: () => void;
   onOpenCommandPalette: () => void;
   onOpenSettings: () => void;
-  onUpdateInfo?: (info: { tag: string; url: string } | null) => void;
+  updateInfo?: { tag: string; url: string } | null;
   onOpenMobileVault?: () => void;
   mobileVaultCount?: number;
   mobileVaultActive?: boolean;
-}
-
-function compareSemver(remoteTag: string, currentVer: string): boolean {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, '')
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const r = parse(remoteTag);
-  const c = parse(currentVer);
-  for (let i = 0; i < 3; i++) {
-    if ((r[i] || 0) > (c[i] || 0)) return true;
-    if ((r[i] || 0) < (c[i] || 0)) return false;
-  }
-  return false;
 }
 
 export function Header({
   onGoHome,
   onOpenCommandPalette,
   onOpenSettings,
-  onUpdateInfo,
+  updateInfo = null,
   onOpenMobileVault,
   mobileVaultCount = 0,
   mobileVaultActive = false,
@@ -63,7 +53,7 @@ export function Header({
   );
   const [showPrivacyPopover, setShowPrivacyPopover] = useState(false);
   const [quickSave, setQuickSave] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<{ tag: string; url: string } | null>(null);
+  const [saveDirLabel, setSaveDirLabel] = useState('');
   const popoverRef = useRef<HTMLDivElement>(null);
 
   const desktopBridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
@@ -86,50 +76,26 @@ export function Header({
     };
   }, []);
 
-  // Load & stay synced with desktop quick-save preference
+  // Load & stay synced with desktop quick-save & save-dir preferences
   useEffect(() => {
-    if (!desktopBridge?.getSettings) return;
+    if (!isDesktop) return;
+    let alive = true;
     const sync = () => {
-      void desktopBridge
-        .getSettings()
-        .then((s) => setQuickSave(Boolean(s?.quickSave)))
+      void loadLocalSaveSettings()
+        .then((s) => {
+          if (!alive) return;
+          setQuickSave(Boolean(s.quickSave));
+          setSaveDirLabel(s.desktopEffectiveSaveDir || s.desktopDefaultSaveDir || '');
+        })
         .catch(() => {});
     };
     sync();
-    return subscribeLocalSaveSettings(sync);
-  }, [desktopBridge]);
-
-  // Lightweight GitHub Release update check (only when online, once per session)
-  useEffect(() => {
-    if (!isOnline) return;
-    let cancelled = false;
-    const check = async () => {
-      try {
-        const res = await fetch(
-          'https://api.github.com/repos/huilygyc/ZeroDrop/releases/latest',
-          { headers: { Accept: 'application/vnd.github+json' } }
-        );
-        if (!res.ok) return;
-        const data = (await res.json()) as { tag_name?: string; html_url?: string };
-        if (
-          !cancelled &&
-          data.tag_name &&
-          data.html_url &&
-          compareSemver(data.tag_name, currentVersion)
-        ) {
-          const nextInfo = { tag: data.tag_name, url: data.html_url };
-          setUpdateInfo(nextInfo);
-          onUpdateInfo?.(nextInfo);
-        }
-      } catch {
-        // Offline or rate-limited — stay silent
-      }
-    };
-    void check();
+    const unsub = subscribeLocalSaveSettings(sync);
     return () => {
-      cancelled = true;
+      alive = false;
+      unsub();
     };
-  }, [isOnline, currentVersion, onUpdateInfo]);
+  }, [isDesktop]);
 
   useEffect(() => {
     if (!showPrivacyPopover) return;
@@ -143,11 +109,13 @@ export function Header({
   }, [showPrivacyPopover]);
 
   const toggleQuickSave = async () => {
-    if (!desktopBridge?.setQuickSave) return;
+    if (!isDesktop) return;
     const next = !quickSave;
     setQuickSave(next);
     try {
-      await desktopBridge.setQuickSave(next);
+      const updated = await updateLocalSaveSettings({ quickSave: next });
+      setQuickSave(Boolean(updated.quickSave));
+      setSaveDirLabel(updated.desktopEffectiveSaveDir || updated.desktopDefaultSaveDir || '');
     } catch {
       setQuickSave(!next);
     }
@@ -316,8 +284,8 @@ export function Header({
                         <FolderDown className="h-3.5 w-3.5 text-blue-500" />
                         <span>
                           {locale === 'zh'
-                            ? '免弹窗直存下载目录'
-                            : 'Quick Save to Downloads'}
+                            ? '免弹窗直存保存目录'
+                            : 'Quick Save to Save Folder'}
                         </span>
                       </span>
                       <input
@@ -327,10 +295,14 @@ export function Header({
                         className="h-4 w-4 rounded text-blue-600"
                       />
                     </label>
-                    <p className="mt-1 text-[10px] text-slate-400">
-                      {locale === 'zh'
-                        ? '开启后点击下载不再弹另存为框，直接保存至系统下载文件夹。'
-                        : 'Skip Save-As dialog and save files straight into your Downloads folder.'}
+                    <p className="mt-1 break-all text-[10px] text-slate-500 dark:text-slate-400">
+                      {saveDirLabel
+                        ? locale === 'zh'
+                          ? `开启后点击下载不再弹另存为框，直接写入：${saveDirLabel}`
+                          : `Skip Save-As dialog and save directly to: ${saveDirLabel}`
+                        : locale === 'zh'
+                          ? '开启后点击下载不再弹另存为框，直接写入设置中的保存目录。'
+                          : 'Skip Save-As dialog and save straight into your configured save folder.'}
                     </p>
                   </div>
                 )}

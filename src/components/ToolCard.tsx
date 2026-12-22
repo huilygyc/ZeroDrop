@@ -20,6 +20,7 @@ interface ToolCardProps {
   onMoveUp?: (toolId: string) => void;
   onMoveDown?: (toolId: string) => void;
   onDragStart?: (toolId: string) => void;
+  onDragEnd?: () => void;
   onDropOnCard?: (targetId: string) => void;
 }
 
@@ -43,10 +44,12 @@ export const ToolCard = React.memo(function ToolCard({
   onMoveUp,
   onMoveDown,
   onDragStart,
+  onDragEnd,
   onDropOnCard,
 }: ToolCardProps) {
   const { locale } = useLanguage();
   const Icon = tool.icon;
+  const badges = locale === 'zh' && tool.formatBadgesZh ? tool.formatBadgesZh : tool.formatBadges;
 
   const handleDragOver = (e: React.DragEvent) => {
     if (!editMode) return;
@@ -58,6 +61,7 @@ export const ToolCard = React.memo(function ToolCard({
       <div
         draggable
         onDragStart={() => onDragStart?.(tool.id)}
+        onDragEnd={() => onDragEnd?.()}
         onDragOver={handleDragOver}
         onDrop={(e) => {
           e.preventDefault();
@@ -170,7 +174,7 @@ export const ToolCard = React.memo(function ToolCard({
 
       {/* Format badges shown on tablet/desktop only to keep mobile grid clean & calm */}
       <div className="mt-4 hidden flex-wrap items-center gap-1.5 pt-1 sm:flex">
-        {tool.formatBadges.map((badge) => (
+        {badges.map((badge) => (
           <span
             key={badge}
             className="rounded-md border border-slate-900/[0.06] bg-well-light px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:border-white/[0.06] dark:bg-well-dark dark:text-slate-400"
