@@ -180,12 +180,17 @@ export async function compressImageFile(
         // Yield before heavy synchronous UPNG quantization so UI / Android WebView stays responsive
         await new Promise((r) => setTimeout(r, 0));
         const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
-        const rawBlob = await canvasToBlob(canvas, 'image/png');
         if (isCompletePng(encoded, targetW, targetH)) {
           const quantBlob = new Blob([encoded], { type: 'image/png' });
-          producedBlob = quantBlob.size < rawBlob.size ? quantBlob : rawBlob;
+          // Skip redundant canvas.toBlob('image/png') when quantized PNG already achieves substantial savings
+          if (cnum > 0 && quantBlob.size < file.size * 0.72) {
+            producedBlob = quantBlob;
+          } else {
+            const rawBlob = await canvasToBlob(canvas, 'image/png');
+            producedBlob = quantBlob.size < rawBlob.size ? quantBlob : rawBlob;
+          }
         } else {
-          producedBlob = rawBlob;
+          producedBlob = await canvasToBlob(canvas, 'image/png');
         }
       } finally {
         canvas.width = 0;
@@ -208,7 +213,8 @@ export async function compressImageFile(
           const libCompressed = await imageCompression(file, {
             initialQuality: quality / 100,
             maxWidthOrHeight: options.maxDimension || Math.max(origW, origH),
-            useWebWorker: true,
+            // Strictly keep offline: useWebWorker: true triggers external cdn.jsdelivr.net importScripts
+            useWebWorker: false,
             fileType: 'image/jpeg',
             alwaysKeepResolution: !resized,
           });
@@ -233,20 +239,26 @@ export async function compressImageFile(
     close();
   }
 
+  // Detect silent browser fallback (e.g. WebP request silently returning image/png on legacy WebViews)
+  const effectiveMime =
+    producedBlob.type && producedBlob.type.startsWith('image/')
+      ? producedBlob.type
+      : targetMime;
+
   const origExtMatch = file.name.match(/\.([a-z0-9]{2,5})$/i);
   const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
   const sameFormat =
-    file.type === targetMime ||
-    (file.type === 'image/jpg' && targetMime === 'image/jpeg') ||
-    (options.format === 'keep' && (!file.type || file.type === targetMime));
+    file.type === effectiveMime ||
+    (file.type === 'image/jpg' && effectiveMime === 'image/jpeg') ||
+    (options.format === 'keep' && (!file.type || file.type === effectiveMime));
 
   // If output is unexpectedly larger than original and user didn't request format conversion or downscaling,
   // retain the smaller original file while preserving its true extension (never mislabel BMP/AVIF as .jpg!).
   if (sameFormat && !resized && producedBlob.size >= file.size) {
     return {
       blob: file,
-      mimeType: file.type || targetMime,
-      extension: origExt || mimeToExtension(file.type || targetMime),
+      mimeType: file.type || effectiveMime,
+      extension: origExt || mimeToExtension(file.type || effectiveMime),
       width: origW,
       height: origH,
       originalWidth: origW,
@@ -259,8 +271,8 @@ export async function compressImageFile(
 
   return {
     blob: producedBlob,
-    mimeType: targetMime,
-    extension: mimeToExtension(targetMime),
+    mimeType: effectiveMime,
+    extension: mimeToExtension(effectiveMime),
     width: targetW,
     height: targetH,
     originalWidth: origW,

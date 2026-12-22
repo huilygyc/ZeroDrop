@@ -67,28 +67,67 @@ export default function ScreenshotBeautifierTool({
   const [insetFrame, setInsetFrame] = useState<boolean>(true);
   const [windowTitle, setWindowTitle] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const imgUrlRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    loadSeqRef.current++;
     if (imgUrlRef.current) URL.revokeObjectURL(imgUrlRef.current);
   });
 
-  const loadFiles = useCallback((incoming: File[]) => {
-    const f = incoming[0];
-    if (!f) return;
-    if (imgUrlRef.current) URL.revokeObjectURL(imgUrlRef.current);
-    const url = URL.createObjectURL(f);
-    imgUrlRef.current = url;
+  const loadFiles = useCallback(
+    (incoming: File[]) => {
+      const f = incoming.find(
+        (cand) =>
+          cand.type.startsWith('image/') ||
+          /\.(png|jpe?g|webp|bmp|gif|avif|svg)$/i.test(cand.name)
+      );
+      if (!f) {
+        if (incoming.length > 0) {
+          setLoadError(
+            locale === 'zh'
+              ? '请选择有效的图片文件（PNG / JPG / WebP）。'
+              : 'Please select a valid image file (PNG / JPG / WebP).'
+          );
+        }
+        return;
+      }
 
-    const img = new Image();
-    img.onload = () => {
-      setFile(f);
-      setImageEl(img);
-    };
-    img.src = url;
-  }, []);
+      const seq = ++loadSeqRef.current;
+      setLoadError(null);
+      const url = URL.createObjectURL(f);
+
+      const img = new Image();
+      img.onload = () => {
+        if (unmountedRef.current || seq !== loadSeqRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        const prevUrl = imgUrlRef.current;
+        imgUrlRef.current = url;
+        setFile(f);
+        setImageEl(img);
+        if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 200);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        if (unmountedRef.current || seq !== loadSeqRef.current) return;
+        setLoadError(
+          locale === 'zh'
+            ? '图片加载失败，文件可能已损坏或当前浏览器不支持该格式。'
+            : 'Failed to decode image. The file may be corrupted or unsupported.'
+        );
+      };
+      img.src = url;
+    },
+    [locale]
+  );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, loadFiles);
 
@@ -331,31 +370,45 @@ export default function ScreenshotBeautifierTool({
   };
 
   const handleDownload = async () => {
-    const blob = await exportHighResBlob();
-    if (!blob || !file) return;
-    downloadBlob(blob, `${getBaseName(file.name)}-beautified.png`);
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const blob = await exportHighResBlob();
+      if (!blob || !file) return;
+      downloadBlob(blob, `${getBaseName(file.name)}-beautified.png`);
+    } finally {
+      if (!unmountedRef.current) setExporting(false);
+    }
   };
 
   const handleCopy = async () => {
-    const blob = await exportHighResBlob();
-    if (!blob) return;
-    const ok = await copyImageBlobToClipboard(blob);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const blob = await exportHighResBlob();
+      if (!blob) return;
+      const ok = await copyImageBlobToClipboard(blob);
+      if (ok && !unmountedRef.current) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
+    } finally {
+      if (!unmountedRef.current) setExporting(false);
     }
   };
 
   const handleReset = () => {
+    loadSeqRef.current++;
     if (imgUrlRef.current) URL.revokeObjectURL(imgUrlRef.current);
     imgUrlRef.current = null;
     setFile(null);
     setImageEl(null);
+    setLoadError(null);
   };
 
   if (!file || !imageEl) {
     return (
-      <div className="mx-auto max-w-3xl">
+      <div className="mx-auto max-w-3xl space-y-3">
         <FileDropArea
           accept="image/png,image/jpeg,image/webp"
           onFiles={loadFiles}
@@ -366,6 +419,11 @@ export default function ScreenshotBeautifierTool({
               : 'Wrap any screenshot in a studio gradient, rounded corners, realistic shadow, and optional macOS chrome'
           }
         />
+        {loadError && (
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/[0.08] px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300">
+            {loadError}
+          </div>
+        )}
       </div>
     );
   }
@@ -574,22 +632,25 @@ export default function ScreenshotBeautifierTool({
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-4 dark:border-white/[0.07]">
             <button
               type="button"
+              disabled={exporting}
               onClick={() => void handleCopy()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-blue-700 disabled:opacity-50 dark:bg-blue-500 dark:hover:bg-blue-600"
             >
               {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               <span>{copied ? t.common.copied : t.common.copy}</span>
             </button>
             <button
               type="button"
+              disabled={exporting}
               onClick={() => void handleDownload()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:hover:bg-emerald-600"
             >
               <Download className="h-4 w-4" />
               <span>{t.common.exportPng}</span>
             </button>
             <MobileSaveToVaultButton
               sourceToolId="screenshot-beautifier"
+              resetKey={`${file.name}-${file.size}-${bgId}-${padding}-${radius}-${shadow}-${aspect}-${frameStyle}-${insetFrame}-${windowTitle}`}
               className="w-full"
               getFiles={async () => {
                 const blob = await exportHighResBlob();

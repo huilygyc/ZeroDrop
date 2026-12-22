@@ -1,3 +1,5 @@
+// @ts-expect-error pako is a direct runtime dependency of upng-js without bundled .d.ts
+import pako from 'pako';
 import {
   detectImageFormat,
   containerInfo,
@@ -91,14 +93,95 @@ function decodeLatin1(bytes: Uint8Array): string {
 }
 
 async function inflateZlibSafe(data: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === 'undefined') return null;
+  if (typeof DecompressionStream !== 'undefined') {
+    try {
+      const ds = new DecompressionStream('deflate');
+      const writer = ds.writable.getWriter();
+      await writer.write(new Uint8Array(data));
+      await writer.close();
+      const buf = await new Response(ds.readable).arrayBuffer();
+      return new Uint8Array(buf);
+    } catch {
+      // Fall through to pako.inflate (covers Chrome 66-79 WebViews & edge-case zlib headers)
+    }
+  }
   try {
-    const ds = new DecompressionStream('deflate');
-    const writer = ds.writable.getWriter();
-    await writer.write(new Uint8Array(data));
-    await writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
-    return new Uint8Array(buf);
+    const inflated = pako.inflate(data);
+    return inflated instanceof Uint8Array ? inflated : new Uint8Array(inflated);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strictly validates ISO 14496-12 (ISOBMFF: AVIF / HEIC / HEIF / MP4) top-level boxes
+ * and `meta` child boxes before calling `exifr.parse`.
+ * Prevents an infinite microtask loop in `exifr@7.1.3` on EOF-box (`size === 0`),
+ * malformed (`size < 8`), or `meta`-less ISOBMFF containers.
+ */
+function hasValidIsobmffMetaBox(bytes: Uint8Array): boolean {
+  if (bytes.length < 12) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  let iterations = 0;
+
+  while (offset + 8 <= bytes.length && iterations < 256) {
+    iterations++;
+    const size = view.getUint32(offset, false);
+    const kind = readAscii(bytes, offset + 4, 4);
+    // Reject EOF-box (0), 64-bit largesize (1, misread by exifr), invalid (<8), or out-of-bounds
+    if (size < 8 || offset + size > bytes.length) {
+      return false;
+    }
+    if (kind === 'meta') {
+      // ISO 14496-12 MetaBox is a FullBox: 8-byte header + 4-byte version/flags
+      if (size < 12) return false;
+      const metaEnd = offset + size;
+      let childOffset = offset + 12;
+      let childIterations = 0;
+      while (childOffset + 8 <= metaEnd && childIterations < 256) {
+        childIterations++;
+        const childSize = view.getUint32(childOffset, false);
+        if (childSize < 8 || childOffset + childSize > metaEnd) {
+          return false;
+        }
+        childOffset += childSize;
+      }
+      return childIterations < 256;
+    }
+    offset += size;
+  }
+
+  return false;
+}
+
+/**
+ * Safe wrapper around `exifr.parse()` that guards against infinite loops / hangs
+ * on malformed or EOF-box (`size === 0`) AVIF / HEIC ISOBMFF files.
+ */
+export async function safeExifrParse(
+  input: Blob | Uint8Array | ArrayBuffer,
+  options?: Record<string, unknown>
+): Promise<Record<string, unknown> | null> {
+  try {
+    let bytes: Uint8Array;
+    if (input instanceof Uint8Array) {
+      bytes = input;
+    } else if (input instanceof ArrayBuffer) {
+      bytes = new Uint8Array(input);
+    } else {
+      bytes = await readBlobBytes(input);
+    }
+
+    if (bytes.length < 12) return null;
+
+    if (readAscii(bytes, 4, 4) === 'ftyp' && !hasValidIsobmffMetaBox(bytes)) {
+      return null;
+    }
+
+    const exifr = await import('exifr');
+    const parsed = await exifr.parse(bytes, options).catch(() => null);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -284,11 +367,15 @@ function parseComfyPromptJson(rawJson: string): {
     let cfg: string | undefined;
     let seed: string | undefined;
 
+    let validNodeCount = 0;
     for (const nodeVal of entries) {
-      if (!nodeVal || typeof nodeVal !== 'object') continue;
-      const node = nodeVal as { class_type?: string; inputs?: Record<string, unknown> };
-      const cls = String(node.class_type || '');
-      const inputs = node.inputs || {};
+      if (!nodeVal || typeof nodeVal !== 'object' || Array.isArray(nodeVal)) continue;
+      const node = nodeVal as { class_type?: unknown; inputs?: unknown };
+      if (typeof node.class_type !== 'string' || !node.class_type.trim()) continue;
+      if (!node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) continue;
+      validNodeCount++;
+      const cls = node.class_type;
+      const inputs = node.inputs as Record<string, unknown>;
 
       if (/CLIPTextEncode|Prompt|Text/i.test(cls) && typeof inputs.text === 'string') {
         const cleaned = inputs.text.trim();
@@ -309,6 +396,8 @@ function parseComfyPromptJson(rawJson: string): {
       }
     }
 
+    if (validNodeCount === 0) return { params: [] };
+
     if (checkpoint) params.push(['Model', checkpoint]);
     if (steps) params.push(['Steps', steps]);
     if (sampler) params.push(['Sampler', sampler]);
@@ -319,11 +408,42 @@ function parseComfyPromptJson(rawJson: string): {
       positive: textPrompts[0],
       negative: textPrompts.length > 1 ? textPrompts[1] : undefined,
       params,
-      nodeCount: entries.length,
+      nodeCount: validNodeCount,
     };
   } catch {
     return { params: [] };
   }
+}
+
+function isStableDiffusionParamsText(trimmed: string): boolean {
+  if (!trimmed) return false;
+  if (/(?:^|\n)Negative prompt:\s*/i.test(trimmed)) return true;
+  if (
+    /(?:Steps:\s*\d+\s*,\s*(?:Sampler|Schedule type|CFG scale|Seed|Size|Model|Denoising strength)|Sampler:\s*[^,\n]+,\s*(?:Schedule type|CFG scale|Steps|Seed)|CFG scale:\s*[\d.]+\s*,\s*Seed:\s*\d+)/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        obj &&
+        typeof obj === 'object' &&
+        !Array.isArray(obj) &&
+        ('sd-metadata' in obj ||
+          'invokeai_metadata' in obj ||
+          (typeof obj.cfg_scale === 'number' && typeof obj.steps === 'number') ||
+          (typeof obj.positive_prompt === 'string' && typeof obj.steps === 'number'))
+      ) {
+        return true;
+      }
+    } catch {
+      // Not JSON
+    }
+  }
+  return false;
 }
 
 function inspectTextPayload(
@@ -350,10 +470,22 @@ function inspectTextPayload(
   const trimmed = text.trim();
 
   // 1. ComfyUI workflow JSON
-  if (lowerKey === 'workflow' && trimmed.startsWith('{')) {
+  if ((lowerKey === 'workflow' || lowerKey === 'usercomment') && trimmed.startsWith('{')) {
     try {
-      const wf = JSON.parse(trimmed) as { nodes?: unknown[]; version?: unknown };
-      if (Array.isArray(wf.nodes)) {
+      const wf = JSON.parse(trimmed) as { nodes?: unknown[]; last_node_id?: unknown };
+      const looksLikeComfyWorkflow =
+        Array.isArray(wf.nodes) &&
+        (lowerKey === 'workflow' ||
+          (wf.nodes.length > 0 &&
+            (typeof wf.last_node_id === 'number' ||
+              wf.nodes.some(
+                (n) =>
+                  Boolean(n) &&
+                  typeof n === 'object' &&
+                  typeof (n as Record<string, unknown>).type === 'string' &&
+                  ('widgets_values' in (n as object) || 'inputs' in (n as object))
+              ))));
+      if (looksLikeComfyWorkflow && Array.isArray(wf.nodes)) {
         state.generators.add('ComfyUI');
         state.hasWorkflow = true;
         state.comfyNodeCount = wf.nodes.length;
@@ -366,7 +498,7 @@ function inspectTextPayload(
   }
 
   // 2. ComfyUI prompt graph JSON
-  if (lowerKey === 'prompt' && trimmed.startsWith('{')) {
+  if ((lowerKey === 'prompt' || lowerKey === 'usercomment') && trimmed.startsWith('{')) {
     const comfy = parseComfyPromptJson(trimmed);
     if (comfy.nodeCount && comfy.nodeCount > 0) {
       state.generators.add('ComfyUI');
@@ -393,7 +525,7 @@ function inspectTextPayload(
     lowerKey === 'sd-metadata' ||
     lowerKey === 'invokeai_metadata' ||
     lowerKey === 'dream' ||
-    /(?:Negative prompt:|Steps:\s*\d+,\s*Sampler:)/i.test(trimmed)
+    isStableDiffusionParamsText(trimmed)
   ) {
     const sd = parseSdParametersText(trimmed);
     if (sd.generatorHint) state.generators.add(sd.generatorHint);
@@ -458,10 +590,14 @@ function inspectTextPayload(
     }
   }
 
-  if (lowerKey === 'comment' && trimmed.startsWith('{')) {
+  if ((lowerKey === 'comment' || lowerKey === 'usercomment') && trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      if (typeof obj.uc === 'string' || typeof obj.steps === 'number' || typeof obj.prompt === 'string') {
+      const isNovelAi =
+        (typeof obj.prompt === 'string' &&
+          (typeof obj.uc === 'string' || typeof obj.steps === 'number' || typeof obj.sampler === 'string')) ||
+        (typeof obj.uc === 'string' && typeof obj.steps === 'number');
+      if (isNovelAi) {
         state.generators.add('NovelAI');
         if (typeof obj.prompt === 'string' && !state.positivePrompt) {
           state.positivePrompt = obj.prompt;
@@ -511,6 +647,10 @@ function inspectTextPayload(
     if (toolMatch && !state.software) {
       state.software = toolMatch[1].trim();
     }
+    return 'exif';
+  }
+
+  if (lowerKey === 'usercomment') {
     return 'exif';
   }
 
@@ -977,36 +1117,36 @@ export async function inspectAiImageMetadata(
     }
   }
 
-  // --- 2. Deep EXIF/XMP/IPTC scan via exifr (catches JPEG/WebP/PNG-eXIf SD UserComment & ComfyUI EXIF fields!) ---
+  // --- 2. Deep EXIF/XMP/IPTC scan via safeExifrParse (catches JPEG/WebP/PNG-eXIf SD UserComment & ComfyUI EXIF fields!) ---
   if (signal?.aborted) throw new Error('ABORTED');
   let exifTagCount = 0;
   try {
-    const exifr = await import('exifr');
-    const allTags = await exifr
-      .parse(bytes, {
-        ihdr: false,
-        jfif: false,
-        icc: false,
-        tiff: true,
-        exif: true,
-        gps: true,
-        iptc: true,
-        xmp: true,
-      })
-      .catch(() => null);
+    const allTags = await safeExifrParse(bytes, {
+      ihdr: false,
+      jfif: false,
+      icc: false,
+      tiff: true,
+      exif: true,
+      gps: true,
+      iptc: true,
+      xmp: true,
+      userComment: true,
+    });
 
-    if (allTags && typeof allTags === 'object') {
-      const record = allTags as Record<string, unknown>;
+    if (allTags) {
+      const record = allTags;
       const keys = Object.keys(record).filter(
         (k) => k !== 'errors' && record[k] !== undefined && record[k] !== null
       );
       exifTagCount = keys.length;
 
-      // SD WebUI / ComfyUI / Forge frequently store full prompt or JSON inside EXIF UserComment, ImageDescription, Make, Model!
-      const commentText = decodeExifUserComment(record.UserComment);
+      // SD WebUI / ComfyUI / Forge frequently store full prompt or JSON inside EXIF UserComment,
+      // while phone cameras (Xiaomi / Samsung / Huawei) store benign telemetry or copyright text.
+      // Note: exifr@7 exposes EXIF tag 0x9286 as `record.userComment` (lowercase) when `userComment: true`.
+      const commentText = decodeExifUserComment(record.UserComment ?? record.userComment);
       if (commentText) {
-        const cat = inspectTextPayload('parameters', commentText, state);
-        if (cat === 'ai-prompt' || cat === 'ai-workflow' || cat === 'aigc') {
+        const cat = inspectTextPayload('UserComment', commentText, state);
+        if (cat === 'ai-prompt' || cat === 'ai-workflow' || cat === 'aigc' || cat === 'c2pa') {
           rawChunks.push({
             id: `exif-${chunkSeq++}`,
             container: 'EXIF',

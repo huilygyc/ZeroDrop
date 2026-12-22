@@ -1707,8 +1707,9 @@ async function encodeCanvasWithTarget(
       let nextEdge = shortEdge;
       for (let pass = 0; pass < 24 && nextEdge > minShortEdge && bestBlob.size > maxBytes; pass++) {
         await yieldFrame();
-        const factor = 0.78 * Math.pow(0.76, pass);
-        nextEdge = Math.max(minShortEdge, Math.min(nextEdge - 1, Math.round(shortEdge * factor)));
+        const estRatio = Math.sqrt(maxBytes / Math.max(1, bestBlob.size)) * 0.94;
+        const stepScale = Math.min(0.84, Math.max(0.28, estRatio));
+        nextEdge = Math.max(minShortEdge, Math.min(nextEdge - 1, Math.round(nextEdge * stepScale)));
         const scale = nextEdge / shortEdge;
         const sw = Math.max(1, Math.round(targetCanvas.width * scale));
         const sh = Math.max(1, Math.round(targetCanvas.height * scale));
@@ -2100,31 +2101,33 @@ export async function runImageWorkflowOnFile(
             options.locale === 'en' ? 'Sweeping tiled watermarks…' : '正在自动消除平铺水印…',
             45
           );
-          const { processFullImageTiledWatermark } = await import('./watermarkRemoverCore');
+          const { removeFullImageTiledWatermarkAsync } = await import('./watermarkRemover');
+          const MAX_WM_SIDE = 2800;
+          const longest = Math.max(current.width, current.height);
+          const wmScale = longest > MAX_WM_SIDE ? MAX_WM_SIDE / longest : 1;
           const outC = document.createElement('canvas');
-          outC.width = current.width;
-          outC.height = current.height;
-          const octx = outC.getContext('2d', { willReadFrequently: true });
-          if (octx) {
-            octx.drawImage(current, 0, 0);
-            const imgData = octx.getImageData(0, 0, outC.width, outC.height);
-            processFullImageTiledWatermark(
-              imgData.data,
-              outC.width,
-              outC.height,
-              step.polarity,
-              step.sensitivity
-            );
-            octx.putImageData(imgData, 0, 0);
-          }
-          if (cacheKey && options.heavyCache) {
-            if (options.heavyCache.size >= 24) {
-              const oldest = options.heavyCache.keys().next().value;
-              if (oldest !== undefined) options.heavyCache.delete(oldest);
+          outC.width = Math.max(1, Math.round(current.width * wmScale));
+          outC.height = Math.max(1, Math.round(current.height * wmScale));
+          try {
+            const octx = outC.getContext('2d', { willReadFrequently: true });
+            if (octx) {
+              octx.imageSmoothingEnabled = true;
+              octx.imageSmoothingQuality = 'high';
+              octx.drawImage(current, 0, 0, outC.width, outC.height);
+              await removeFullImageTiledWatermarkAsync(outC, step.polarity, step.sensitivity);
             }
-            options.heavyCache.set(cacheKey, await canvasToBlob(outC, 'image/png'));
+            if (cacheKey && options.heavyCache) {
+              if (options.heavyCache.size >= 24) {
+                const oldest = options.heavyCache.keys().next().value;
+                if (oldest !== undefined) options.heavyCache.delete(oldest);
+              }
+              options.heavyCache.set(cacheKey, await canvasToBlob(outC, 'image/png'));
+            }
+            next = outC;
+          } catch (err) {
+            releaseCanvas(outC);
+            throw err;
           }
-          next = outC;
         }
       }
 

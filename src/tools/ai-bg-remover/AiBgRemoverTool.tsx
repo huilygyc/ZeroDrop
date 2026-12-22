@@ -164,14 +164,17 @@ export default function AiBgRemoverTool({
   const [preloading, setPreloading] = useState(false);
   const [preloadPct, setPreloadPct] = useState(0);
   const [preloadedReady, setPreloadedReady] = useState(false);
+  const [preloadError, setPreloadError] = useState<string | null>(null);
 
   const itemsRef = useRef<CutoutItem[]>([]);
   itemsRef.current = items;
+  const unmountedRef = useRef(false);
   const composedUrlRef = useRef<string | null>(null);
   const processingLockRef = useRef(false);
   const addInputRef = useRef<HTMLInputElement>(null);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
     for (const item of itemsRef.current) {
       URL.revokeObjectURL(item.sourceUrl);
     }
@@ -183,14 +186,21 @@ export default function AiBgRemoverTool({
       if (processingLockRef.current) return;
       processingLockRef.current = true;
 
+      const updateItemsSync = (updater: (prev: CutoutItem[]) => CutoutItem[]) => {
+        const nextList = updater(itemsRef.current);
+        itemsRef.current = nextList;
+        if (!unmountedRef.current) setItems(nextList);
+      };
+
       try {
         const { removeBackground } = await import('@imgly/background-removal');
 
-        while (true) {
+        while (!unmountedRef.current) {
           const next = itemsRef.current.find((i) => i.status === 'queued');
           if (!next) break;
 
-          setItems((prev) =>
+          // Update itemsRef synchronously before dispatching async inference so fast rejections never re-pick the same item
+          updateItemsSync((prev) =>
             prev.map((i) =>
               i.id === next.id
                 ? { ...i, status: 'processing', progress: 5, stageText: t.common.aiModelLoading, error: undefined }
@@ -203,18 +213,21 @@ export default function AiBgRemoverTool({
               model,
               output: { format: 'image/png', quality: 1 },
               progress: (key: string, current: number, total: number) => {
+                if (unmountedRef.current) return;
                 const pct = total > 0 ? Math.max(6, Math.min(99, Math.round((current / total) * 100))) : 50;
                 const stage = key.includes('fetch')
                   ? t.common.aiModelLoading
                   : t.tools.aiBgRemover.rerunning;
-                setItems((prev) =>
+                updateItemsSync((prev) =>
                   prev.map((i) => (i.id === next.id ? { ...i, progress: pct, stageText: stage } : i))
                 );
               },
             });
 
+            if (unmountedRef.current) break;
             setPreloadedReady(true);
-            setItems((prev) =>
+            setPreloadError(null);
+            updateItemsSync((prev) =>
               prev.map((i) =>
                 i.id === next.id
                   ? { ...i, status: 'done', progress: 100, cutoutBlob: resultBlob }
@@ -222,7 +235,8 @@ export default function AiBgRemoverTool({
               )
             );
           } catch (err) {
-            setItems((prev) =>
+            if (unmountedRef.current) break;
+            updateItemsSync((prev) =>
               prev.map((i) =>
                 i.id === next.id
                   ? {
@@ -335,22 +349,32 @@ export default function AiBgRemoverTool({
   const handlePreloadModel = async () => {
     setPreloading(true);
     setPreloadPct(5);
+    setPreloadError(null);
     try {
       const { preload } = await import('@imgly/background-removal');
       await preload({
         model: modelVariant,
         progress: (_key: string, current: number, total: number) => {
-          if (total > 0) {
+          if (total > 0 && !unmountedRef.current) {
             setPreloadPct(Math.max(5, Math.min(99, Math.round((current / total) * 100))));
           }
         },
       });
-      setPreloadPct(100);
-      setPreloadedReady(true);
-    } catch {
-      // ignore error silently or let user retry
+      if (!unmountedRef.current) {
+        setPreloadPct(100);
+        setPreloadedReady(true);
+      }
+    } catch (err) {
+      if (!unmountedRef.current) {
+        const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+        setPreloadError(
+          locale === 'zh'
+            ? `模型缓存失败，请检查网络连接后重试${detail}`
+            : `Failed to cache AI model. Please check your connection and retry${detail}`
+        );
+      }
     } finally {
-      setPreloading(false);
+      if (!unmountedRef.current) setPreloading(false);
     }
   };
 
@@ -466,6 +490,11 @@ export default function AiBgRemoverTool({
               <div className="mt-2.5">
                 <ProgressBar percent={preloadPct} label={t.common.aiModelLoading} />
               </div>
+            )}
+            {preloadError && !preloading && (
+              <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                {preloadError}
+              </p>
             )}
           </div>
           <button
@@ -841,6 +870,7 @@ export default function AiBgRemoverTool({
 
             <MobileSaveToVaultButton
               sourceToolId="ai-bg-remover"
+              resetKey={`${selectedItem?.id ?? ''}-${bgMode}-${solidColor}-${gradientId}-${doneCount}-${modelVariant}`}
               disabled={items.length > 1 ? doneCount === 0 : !composedBlob}
               labelZh={items.length > 1 ? `全部保存本地 (${doneCount})` : '保存本地'}
               labelEn={items.length > 1 ? `Save All Local (${doneCount})` : 'Save Local'}
@@ -853,11 +883,17 @@ export default function AiBgRemoverTool({
                 }
                 const doneItems = items.filter((i) => i.status === 'done' && i.cutoutBlob);
                 const out: Array<{ blob: Blob; filename: string }> = [];
+                const seen = new Map<string, number>();
                 for (let i = 0; i < doneItems.length; i++) {
                   const it = doneItems[i];
                   if (!it.cutoutBlob) continue;
                   const blob = await compositeCutout(it.cutoutBlob, bgMode, solidColor, gradientId);
-                  out.push({ blob, filename: `${getBaseName(it.file.name)}-${suffix}.png` });
+                  const base = `${getBaseName(it.file.name)}-${suffix}`;
+                  const key = `${base}.png`.toLowerCase();
+                  const count = (seen.get(key) ?? 0) + 1;
+                  seen.set(key, count);
+                  const filename = count > 1 ? `${base}-${count}.png` : `${base}.png`;
+                  out.push({ blob, filename });
                 }
                 return out;
               }}

@@ -355,18 +355,21 @@ function buildFilteredCanvas(
     const smallH = Math.max(1, Math.ceil(h / blockSize));
 
     const temp = document.createElement('canvas');
-    temp.width = smallW;
-    temp.height = smallH;
-    const tCtx = getSafe2dContext(temp);
-    if (tCtx) {
-      tCtx.imageSmoothingEnabled = true;
-      tCtx.drawImage(sourceCanvas, 0, 0, smallW, smallH);
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(temp, 0, 0, smallW, smallH, 0, 0, w, h);
-    } else {
-      ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    try {
+      temp.width = smallW;
+      temp.height = smallH;
+      const tCtx = getSafe2dContext(temp);
+      if (tCtx) {
+        tCtx.imageSmoothingEnabled = true;
+        tCtx.drawImage(sourceCanvas, 0, 0, smallW, smallH);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(temp, 0, 0, smallW, smallH, 0, 0, w, h);
+      } else {
+        ctx.drawImage(sourceCanvas, 0, 0, w, h);
+      }
+    } finally {
+      releaseCanvas(temp);
     }
-    releaseCanvas(temp);
     return out;
   }
 
@@ -377,29 +380,32 @@ function buildFilteredCanvas(
   const sh = Math.max(2, Math.round(h * downScale));
 
   const temp = document.createElement('canvas');
-  temp.width = sw;
-  temp.height = sh;
-  const tCtx = getSafe2dContext(temp);
-  if (tCtx) {
-    tCtx.imageSmoothingEnabled = true;
-    tCtx.imageSmoothingQuality = 'medium';
-    tCtx.drawImage(sourceCanvas, 0, 0, sw, sh);
+  try {
+    temp.width = sw;
+    temp.height = sh;
+    const tCtx = getSafe2dContext(temp);
+    if (tCtx) {
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.imageSmoothingQuality = 'medium';
+      tCtx.drawImage(sourceCanvas, 0, 0, sw, sh);
 
-    const imgData = tCtx.getImageData(0, 0, sw, sh);
-    const radius = Math.max(
-      1,
-      Math.min(48, Math.round((strength / 700) * Math.min(sw, sh) * 1.15))
-    );
-    applySeparableBoxBlur(imgData.data, sw, sh, radius, 3);
-    tCtx.putImageData(imgData, 0, 0);
+      const imgData = tCtx.getImageData(0, 0, sw, sh);
+      const radius = Math.max(
+        1,
+        Math.min(48, Math.round((strength / 700) * Math.min(sw, sh) * 1.15))
+      );
+      applySeparableBoxBlur(imgData.data, sw, sh, radius, 3);
+      tCtx.putImageData(imgData, 0, 0);
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(temp, 0, 0, sw, sh, 0, 0, w, h);
-  } else {
-    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(temp, 0, 0, sw, sh, 0, 0, w, h);
+    } else {
+      ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    }
+  } finally {
+    releaseCanvas(temp);
   }
-  releaseCanvas(temp);
   return out;
 }
 
@@ -1027,11 +1033,13 @@ export default function PrivacyBlurTool({
 
   const handleDownload = async () => {
     if (!loaded || exporting) return;
+    const seq = loadSeqRef.current;
+    const fileName = loaded.file.name;
     setExporting(true);
     try {
       const blob = await exportBlob();
-      if (!blob) return;
-      downloadBlob(blob, `${getBaseName(loaded.file.name)}-redacted.png`);
+      if (!blob || seq !== loadSeqRef.current) return;
+      downloadBlob(blob, `${getBaseName(fileName)}-redacted.png`);
     } finally {
       setExporting(false);
     }
@@ -1039,12 +1047,13 @@ export default function PrivacyBlurTool({
 
   const handleCopy = async () => {
     if (!loaded || exporting) return;
+    const seq = loadSeqRef.current;
     setExporting(true);
     try {
       const blob = await exportBlob();
-      if (!blob) return;
+      if (!blob || seq !== loadSeqRef.current) return;
       const ok = await copyImageBlobToClipboard(blob);
-      if (ok) {
+      if (ok && seq === loadSeqRef.current) {
         setCopied(true);
         setTimeout(() => setCopied(false), 1800);
       }
@@ -1340,6 +1349,7 @@ export default function PrivacyBlurTool({
             </button>
             <MobileSaveToVaultButton
               sourceToolId="privacy-blur"
+              resetKey={`${loaded.file.name}-${loaded.file.size}-${history.past.length}`}
               disabled={exporting}
               className="w-full"
               getFiles={async () => {
