@@ -1,5 +1,6 @@
 import imageCompression from 'browser-image-compression';
-import UPNG from 'upng-js';
+import { encodeUpngCore } from './compute.worker';
+import { toOwnedArrayBuffer, upngEncodeAsync, WORKER_UNAVAILABLE_ERR } from './computeWorkerClient';
 import { isCompletePng } from './pngIntegrity';
 
 export type OutputImageFormat = 'keep' | 'image/webp' | 'image/jpeg' | 'image/png';
@@ -177,9 +178,18 @@ export async function compressImageFile(
             ? 0
             : Math.max(16, Math.min(256, Math.round(16 + ((quality - 10) / 89) * 240)));
 
-        // Yield before heavy synchronous UPNG quantization so UI / Android WebView stays responsive
-        await new Promise((r) => setTimeout(r, 0));
-        const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
+        let encoded: ArrayBuffer;
+        try {
+          encoded = await upngEncodeAsync(imgData.data, targetW, targetH, cnum);
+        } catch (err) {
+          if (err instanceof Error && err.message === WORKER_UNAVAILABLE_ERR) {
+            await new Promise((r) => setTimeout(r, 0));
+            const retryData = ctx.getImageData(0, 0, targetW, targetH).data;
+            encoded = encodeUpngCore(toOwnedArrayBuffer(retryData), targetW, targetH, cnum);
+          } else {
+            throw err;
+          }
+        }
         if (isCompletePng(encoded, targetW, targetH)) {
           const quantBlob = new Blob([encoded], { type: 'image/png' });
           // Skip redundant canvas.toBlob('image/png') when quantized PNG already achieves substantial savings

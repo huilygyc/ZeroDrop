@@ -1512,55 +1512,133 @@ function patchMatchInpaintFloat(
   }
 }
 
-function morphChannel2D(
+export function morphChannel2D(
   src: Float32Array,
   w: number,
   h: number,
   radius: number,
   isDilate: boolean
 ): Float32Array {
-  const tmp = new Float32Array(w * h);
-  const dst = new Float32Array(w * h);
+  if (w <= 0 || h <= 0) return new Float32Array(0);
+  const r = Math.floor(radius);
+  const n = w * h;
+  if (r <= 0) {
+    return src.length === n ? new Float32Array(src) : new Float32Array(src.subarray(0, n));
+  }
 
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const x0 = x > radius ? x - radius : 0;
-      const x1 = x + radius < w ? x + radius : w - 1;
-      let best = src[row + x0];
-      if (isDilate) {
-        for (let k = x0 + 1; k <= x1; k++) {
-          if (src[row + k] > best) best = src[row + k];
-        }
-      } else {
-        for (let k = x0 + 1; k <= x1; k++) {
-          if (src[row + k] < best) best = src[row + k];
-        }
+  const tmp = new Float32Array(n);
+  const dst = new Float32Array(n);
+  const maxDim = w > h ? w : h;
+  // Reusable monotonic deque buffers (O(N) sliding window, zero per-row/col GC allocations)
+  const dqIdx = new Int32Array(maxDim);
+  const dqVal = new Float32Array(maxDim);
+  const hInit = r < w ? r : w;
+  const vInit = r < h ? r : h;
+
+  if (isDilate) {
+    // Horizontal max pass: window [max(0, x - r), min(w - 1, x + r)]
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let head = 0;
+      let tail = 0;
+      for (let k = 0; k < hInit; k++) {
+        const v = src[row + k];
+        while (tail > head && dqVal[tail - 1] <= v) tail--;
+        dqIdx[tail] = k;
+        dqVal[tail] = v;
+        tail++;
       }
-      tmp[row + x] = best;
+      for (let x = 0; x < w; x++) {
+        const add = x + r;
+        if (add < w) {
+          const v = src[row + add];
+          while (tail > head && dqVal[tail - 1] <= v) tail--;
+          dqIdx[tail] = add;
+          dqVal[tail] = v;
+          tail++;
+        }
+        if (dqIdx[head] < x - r) head++;
+        tmp[row + x] = dqVal[head];
+      }
+    }
+
+    // Vertical max pass: window [max(0, y - r), min(h - 1, y + r)]
+    for (let x = 0; x < w; x++) {
+      let head = 0;
+      let tail = 0;
+      for (let k = 0; k < vInit; k++) {
+        const v = tmp[k * w + x];
+        while (tail > head && dqVal[tail - 1] <= v) tail--;
+        dqIdx[tail] = k;
+        dqVal[tail] = v;
+        tail++;
+      }
+      for (let y = 0; y < h; y++) {
+        const add = y + r;
+        if (add < h) {
+          const v = tmp[add * w + x];
+          while (tail > head && dqVal[tail - 1] <= v) tail--;
+          dqIdx[tail] = add;
+          dqVal[tail] = v;
+          tail++;
+        }
+        if (dqIdx[head] < y - r) head++;
+        dst[y * w + x] = dqVal[head];
+      }
+    }
+  } else {
+    // Horizontal min pass: window [max(0, x - r), min(w - 1, x + r)]
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let head = 0;
+      let tail = 0;
+      for (let k = 0; k < hInit; k++) {
+        const v = src[row + k];
+        while (tail > head && dqVal[tail - 1] >= v) tail--;
+        dqIdx[tail] = k;
+        dqVal[tail] = v;
+        tail++;
+      }
+      for (let x = 0; x < w; x++) {
+        const add = x + r;
+        if (add < w) {
+          const v = src[row + add];
+          while (tail > head && dqVal[tail - 1] >= v) tail--;
+          dqIdx[tail] = add;
+          dqVal[tail] = v;
+          tail++;
+        }
+        if (dqIdx[head] < x - r) head++;
+        tmp[row + x] = dqVal[head];
+      }
+    }
+
+    // Vertical min pass: window [max(0, y - r), min(h - 1, y + r)]
+    for (let x = 0; x < w; x++) {
+      let head = 0;
+      let tail = 0;
+      for (let k = 0; k < vInit; k++) {
+        const v = tmp[k * w + x];
+        while (tail > head && dqVal[tail - 1] >= v) tail--;
+        dqIdx[tail] = k;
+        dqVal[tail] = v;
+        tail++;
+      }
+      for (let y = 0; y < h; y++) {
+        const add = y + r;
+        if (add < h) {
+          const v = tmp[add * w + x];
+          while (tail > head && dqVal[tail - 1] >= v) tail--;
+          dqIdx[tail] = add;
+          dqVal[tail] = v;
+          tail++;
+        }
+        if (dqIdx[head] < y - r) head++;
+        dst[y * w + x] = dqVal[head];
+      }
     }
   }
 
-  for (let y = 0; y < h; y++) {
-    const y0 = y > radius ? y - radius : 0;
-    const y1 = y + radius < h ? y + radius : h - 1;
-    const outRow = y * w;
-    for (let x = 0; x < w; x++) {
-      let best = tmp[y0 * w + x];
-      if (isDilate) {
-        for (let ky = y0 + 1; ky <= y1; ky++) {
-          const v = tmp[ky * w + x];
-          if (v > best) best = v;
-        }
-      } else {
-        for (let ky = y0 + 1; ky <= y1; ky++) {
-          const v = tmp[ky * w + x];
-          if (v < best) best = v;
-        }
-      }
-      dst[outRow + x] = best;
-    }
-  }
   return dst;
 }
 

@@ -41,7 +41,7 @@ import {
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import {
-  applyScanFilter,
+  applyScanFilterAsync,
   computeThumbMotion,
   detectDocumentCorners,
   detectDocumentCornersDetailed,
@@ -53,7 +53,7 @@ import {
   refineQuadOnImageData,
   rotateCanvas90,
   rotateCorners90CW,
-  warpPerspectiveDocument,
+  warpPerspectiveDocumentAsync,
   type QuadCorners,
   type ScanFilterId,
 } from '../../lib/documentScanner';
@@ -785,6 +785,7 @@ export default function DocScannerTool({
   const [sliderStrength, setSliderStrength] = useState<number>(65);
   const [processingPage, setProcessingPage] = useState<boolean>(false);
   const strengthDebounceRef = useRef<number | null>(null);
+  const enhanceSeqRef = useRef<number>(0);
   const dragSessionRef = useRef<{
     pageId: string;
     pointerId: number;
@@ -995,29 +996,43 @@ export default function DocScannerTool({
     probeCanvasRef.current = null;
   });
 
-  const getFlat = useCallback((raw: HTMLCanvasElement, corners: QuadCorners) => {
+  const getFlatAsync = useCallback(async (raw: HTMLCanvasElement, corners: QuadCorners) => {
     const cached = flatCache.current;
     if (cached?.raw === raw && cached.corners === corners) return cached.flat;
-    if (cached?.flat && cached.flat !== cached.raw) {
-      releaseCanvas(cached.flat);
+    const flat = await warpPerspectiveDocumentAsync(raw, corners);
+    if (!mountedRef.current) {
+      if (flat !== raw) releaseCanvas(flat);
+      return flat;
     }
-    const flat = warpPerspectiveDocument(raw, corners);
+    const latest = flatCache.current;
+    if (latest?.flat && latest.flat !== latest.raw && latest.flat !== flat) {
+      releaseCanvas(latest.flat);
+    }
     flatCache.current = { raw, corners, flat };
     return flat;
   }, []);
 
   const ensurePageProcessed = useCallback(
-    (page: ScannedPage, overrideCorners?: QuadCorners): ScannedPage => {
+    async (page: ScannedPage, overrideCorners?: QuadCorners): Promise<ScannedPage> => {
       if (!page.needsEnhance && !overrideCorners) return page;
       const corners = overrideCorners ?? page.corners;
       const tableAxes = corners === page.corners ? page.tableAxes : undefined;
-      const flatCanvas = getFlat(page.rawCanvas, corners);
-      const enhancedCanvas = applyScanFilter(
+      const flatCanvas = await getFlatAsync(page.rawCanvas, corners);
+      if (!mountedRef.current) {
+        return page;
+      }
+      const enhancedCanvas = await applyScanFilterAsync(
         flatCanvas,
         page.filter,
         page.strength,
         page.straightenRules ? tableAxes : undefined
       );
+      if (!mountedRef.current) {
+        if (enhancedCanvas !== page.rawCanvas && enhancedCanvas !== page.enhancedCanvas) {
+          releaseCanvas(enhancedCanvas);
+        }
+        return page;
+      }
       return {
         ...page,
         corners,
@@ -1027,12 +1042,12 @@ export default function DocScannerTool({
         needsEnhance: false,
       };
     },
-    [getFlat]
+    [getFlatAsync]
   );
 
   const withProcessedPage = useCallback(
     async <T,>(rawPage: ScannedPage, fn: (page: ScannedPage) => Promise<T> | T): Promise<T> => {
-      const processed = rawPage.needsEnhance ? ensurePageProcessed(rawPage) : rawPage;
+      const processed = rawPage.needsEnhance ? await ensurePageProcessed(rawPage) : rawPage;
       try {
         return await fn(processed);
       } finally {
@@ -1051,18 +1066,22 @@ export default function DocScannerTool({
   const withProcessedPages = useCallback(
     async <T,>(rawPages: ScannedPage[], fn: (pages: ScannedPage[]) => Promise<T> | T): Promise<T> => {
       const transient: HTMLCanvasElement[] = [];
-      const processed = rawPages.map((rawPage) => {
-        if (!rawPage.needsEnhance) return rawPage;
-        const next = ensurePageProcessed(rawPage);
-        if (
-          next.enhancedCanvas !== rawPage.rawCanvas &&
-          next.enhancedCanvas !== rawPage.enhancedCanvas
-        ) {
-          transient.push(next.enhancedCanvas);
-        }
-        return next;
-      });
       try {
+        const processed: ScannedPage[] = [];
+        for (const rawPage of rawPages) {
+          if (!rawPage.needsEnhance) {
+            processed.push(rawPage);
+            continue;
+          }
+          const next = await ensurePageProcessed(rawPage);
+          if (
+            next.enhancedCanvas !== rawPage.rawCanvas &&
+            next.enhancedCanvas !== rawPage.enhancedCanvas
+          ) {
+            transient.push(next.enhancedCanvas);
+          }
+          processed.push(next);
+        }
         return await fn(processed);
       } finally {
         for (const c of transient) {
@@ -1074,13 +1093,13 @@ export default function DocScannerTool({
   );
 
   const ingestCanvas = useCallback(
-    (
+    async (
       rawCanvas: HTMLCanvasElement,
       name: string,
       openCrop: boolean,
       filterOverride?: ScanFilterId,
       explicitCorners?: QuadCorners
-    ): ScannedPage => {
+    ): Promise<ScannedPage> => {
       if (pagesLenRef.current === 0) {
         setActiveDocTitle(defaultDocTitle(locale));
       }
@@ -1100,8 +1119,41 @@ export default function DocScannerTool({
         previewUrl = scanThumbnail(rawCanvas, 240);
         needsEnhance = true;
       } else {
-        const flatCanvas = getFlat(rawCanvas, detected);
-        enhancedCanvas = applyScanFilter(flatCanvas, chosenFilter, defaultStrength, tableAxes);
+        const flatCanvas = await getFlatAsync(rawCanvas, detected);
+        if (!mountedRef.current) {
+          releaseCanvas(rawCanvas);
+          return {
+            id: '',
+            name,
+            rawCanvas,
+            corners: detected,
+            tableAxes,
+            straightenRules: !!tableAxes,
+            filter: chosenFilter,
+            strength: defaultStrength,
+            enhancedCanvas: rawCanvas,
+            previewUrl: '',
+            needsEnhance: true,
+          };
+        }
+        enhancedCanvas = await applyScanFilterAsync(flatCanvas, chosenFilter, defaultStrength, tableAxes);
+        if (!mountedRef.current) {
+          if (enhancedCanvas !== rawCanvas) releaseCanvas(enhancedCanvas);
+          releaseCanvas(rawCanvas);
+          return {
+            id: '',
+            name,
+            rawCanvas,
+            corners: detected,
+            tableAxes,
+            straightenRules: !!tableAxes,
+            filter: chosenFilter,
+            strength: defaultStrength,
+            enhancedCanvas: rawCanvas,
+            previewUrl: '',
+            needsEnhance: true,
+          };
+        }
         previewUrl = scanThumbnail(enhancedCanvas);
       }
 
@@ -1131,7 +1183,7 @@ export default function DocScannerTool({
       }
       return newPage;
     },
-    [locale, getFlat]
+    [locale, getFlatAsync]
   );
 
   const addFiles = useCallback(
@@ -1147,7 +1199,11 @@ export default function DocScannerTool({
         for (let i = 0; i < valid.length; i++) {
           const f = valid[i];
           const rawCanvas = await blobOrFileToCanvas(f);
-          ingestCanvas(
+          if (!mountedRef.current) {
+            releaseCanvas(rawCanvas);
+            return;
+          }
+          await ingestCanvas(
             rawCanvas,
             f.name,
             !skipCrop && valid.length === 1,
@@ -1158,7 +1214,7 @@ export default function DocScannerTool({
       } catch (err) {
         console.error('[DocScanner] Failed to load image:', err);
       } finally {
-        setProcessingPage(false);
+        if (mountedRef.current) setProcessingPage(false);
       }
     },
     [ingestCanvas]
@@ -1185,6 +1241,7 @@ export default function DocScannerTool({
   }, [addFiles]);
 
   const clearCurrentSession = useCallback(() => {
+    enhanceSeqRef.current++;
     cancelBgStillUpgrade();
     releaseAllSessionCanvases();
     mergedPageIdRef.current = null;
@@ -1283,25 +1340,32 @@ export default function DocScannerTool({
    * Merges the active pages into ONE combined page (replacing the current page list instead of appending a 3rd page!),
    * while keeping the original separate pages safely backed up so the user can tap「拆分还原」anytime!
    */
-  const handleConfirmMerge = useCallback(() => {
+  const handleConfirmMerge = useCallback(async () => {
     if (stitchActivePages.length === 0) return;
+    setProcessingPage(true);
     const transient: HTMLCanvasElement[] = [];
-    const processed = stitchActivePages.map((rawPage) => {
-      if (!rawPage.needsEnhance) return rawPage;
-      const next = ensurePageProcessed(rawPage);
-      if (
-        next.enhancedCanvas !== rawPage.rawCanvas &&
-        next.enhancedCanvas !== rawPage.enhancedCanvas
-      ) {
-        transient.push(next.enhancedCanvas);
-      }
-      return next;
-    });
     let c: HTMLCanvasElement;
     try {
+      const processed: ScannedPage[] = [];
+      for (const rawPage of stitchActivePages) {
+        if (!rawPage.needsEnhance) {
+          processed.push(rawPage);
+          continue;
+        }
+        const next = await ensurePageProcessed(rawPage);
+        if (
+          next.enhancedCanvas !== rawPage.rawCanvas &&
+          next.enhancedCanvas !== rawPage.enhancedCanvas
+        ) {
+          transient.push(next.enhancedCanvas);
+        }
+        processed.push(next);
+      }
+      if (!mountedRef.current) return;
       c = renderStitchedScanCanvas(processed, stitchRenderOpts);
     } finally {
       for (const tc of transient) releaseCanvas(tc);
+      if (mountedRef.current) setProcessingPage(false);
     }
     const mergedPage: ScannedPage = {
       id: `scan-merged-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1630,7 +1694,7 @@ export default function DocScannerTool({
 
           stableStartMsRef.current = null;
           setLockProgress(0);
-          const page = ingestCanvas(
+          const page = await ingestCanvas(
             frame,
             `scan-${pagesLenRef.current + 1}.jpg`,
             true,
@@ -1798,7 +1862,7 @@ export default function DocScannerTool({
 
         // Yield 1 paint frame so the shutter flash displays cleanly before warp+filter runs
         await nextFrame();
-        const page = ingestCanvas(
+        const page = await ingestCanvas(
           fullCanvas,
           `scan-${pagesLenRef.current + 1}.jpg`,
           false,
@@ -2486,6 +2550,7 @@ export default function DocScannerTool({
   const applyDraftCrop = async () => {
     if (!selectedPage) return;
     cancelBgStillUpgrade();
+    const seq = ++enhanceSeqRef.current;
     const targetPage = selectedPage;
     const oldEnhanced = targetPage.enhancedCanvas;
     const finalCorners = draftCornersRef.current;
@@ -2495,13 +2560,20 @@ export default function DocScannerTool({
       const tableAxes = isFullFrameQuad(finalCorners)
         ? targetPage.tableAxes ?? estimateTableAxes(targetPage.rawCanvas)
         : undefined;
-      const flatCanvas = getFlat(targetPage.rawCanvas, finalCorners);
-      const enhancedCanvas = applyScanFilter(
+      const flatCanvas = await getFlatAsync(targetPage.rawCanvas, finalCorners);
+      if (!mountedRef.current || enhanceSeqRef.current !== seq) return;
+      const enhancedCanvas = await applyScanFilterAsync(
         flatCanvas,
         targetPage.filter,
         targetPage.strength,
         targetPage.straightenRules ? tableAxes : undefined
       );
+      if (!mountedRef.current || enhanceSeqRef.current !== seq) {
+        if (enhancedCanvas !== targetPage.rawCanvas && enhancedCanvas !== oldEnhanced) {
+          releaseCanvas(enhancedCanvas);
+        }
+        return;
+      }
       const previewUrl = scanThumbnail(enhancedCanvas);
 
       setPages((prev) =>
@@ -2516,12 +2588,15 @@ export default function DocScannerTool({
         releaseIfUnusedSoon([oldEnhanced]);
       }
     } finally {
-      setProcessingPage(false);
+      if (mountedRef.current && enhanceSeqRef.current === seq) {
+        setProcessingPage(false);
+      }
     }
   };
 
   const rotateSelectedPage = () => {
     if (!selectedPage) return;
+    enhanceSeqRef.current++;
     if (strengthDebounceRef.current !== null) {
       window.clearTimeout(strengthDebounceRef.current);
       strengthDebounceRef.current = null;
@@ -2593,6 +2668,7 @@ export default function DocScannerTool({
         window.clearTimeout(strengthDebounceRef.current);
         strengthDebounceRef.current = null;
       }
+      const seq = ++enhanceSeqRef.current;
       const targetPage = selectedPage;
       const oldEnhanced = targetPage.enhancedCanvas;
       setPreferredPreset(nextFilter);
@@ -2602,13 +2678,20 @@ export default function DocScannerTool({
       try {
         const activeCorners = commitCrop ? draftCornersRef.current : targetPage.corners;
         const tableAxes = activeCorners === targetPage.corners ? targetPage.tableAxes : undefined;
-        const flatCanvas = getFlat(targetPage.rawCanvas, activeCorners);
-        const enhancedCanvas = applyScanFilter(
+        const flatCanvas = await getFlatAsync(targetPage.rawCanvas, activeCorners);
+        if (!mountedRef.current || enhanceSeqRef.current !== seq) return;
+        const enhancedCanvas = await applyScanFilterAsync(
           flatCanvas,
           nextFilter,
           nextStrength,
           straightenRules ? tableAxes : undefined
         );
+        if (!mountedRef.current || enhanceSeqRef.current !== seq) {
+          if (enhancedCanvas !== targetPage.rawCanvas && enhancedCanvas !== oldEnhanced) {
+            releaseCanvas(enhancedCanvas);
+          }
+          return;
+        }
         const previewUrl = scanThumbnail(enhancedCanvas);
         setPages((prev) =>
           prev.map((p) =>
@@ -2634,10 +2717,12 @@ export default function DocScannerTool({
           releaseIfUnusedSoon([oldEnhanced]);
         }
       } finally {
-        setProcessingPage(false);
+        if (mountedRef.current && enhanceSeqRef.current === seq) {
+          setProcessingPage(false);
+        }
       }
     },
-    [selectedPage, getFlat, releaseIfUnusedSoon]
+    [selectedPage, getFlatAsync, releaseIfUnusedSoon]
   );
 
   const handleStrengthSliderChange = (nextVal: number) => {
@@ -2665,6 +2750,7 @@ export default function DocScannerTool({
   };
 
   const removePage = (id: string) => {
+    enhanceSeqRef.current++;
     const removed = pagesStateRef.current.find((p) => p.id === id);
     clearFlatCache();
     setPages((prev) => {
@@ -3303,7 +3389,7 @@ export default function DocScannerTool({
               )}
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (mode === 'stitch') {
                     setMode('view');
                     return;
@@ -3318,7 +3404,34 @@ export default function DocScannerTool({
                     setPages(restored);
                     setSelectedId(restored[0]?.id ?? null);
                   } else if (pages.some((p) => p.needsEnhance)) {
-                    setPages((prev) => prev.map((p) => (p.needsEnhance ? ensurePageProcessed(p) : p)));
+                    setProcessingPage(true);
+                    const created: HTMLCanvasElement[] = [];
+                    let committed = false;
+                    try {
+                      const updated: ScannedPage[] = [];
+                      for (const p of pages) {
+                        if (!p.needsEnhance) {
+                          updated.push(p);
+                          continue;
+                        }
+                        const next = await ensurePageProcessed(p);
+                        if (
+                          next.enhancedCanvas !== p.rawCanvas &&
+                          next.enhancedCanvas !== p.enhancedCanvas
+                        ) {
+                          created.push(next.enhancedCanvas);
+                        }
+                        updated.push(next);
+                      }
+                      if (!mountedRef.current) return;
+                      committed = true;
+                      setPages(updated);
+                    } finally {
+                      if (!committed) {
+                        for (const c of created) releaseCanvas(c);
+                      }
+                      if (mountedRef.current) setProcessingPage(false);
+                    }
                   }
                   setMode('stitch');
                 }}
