@@ -34,12 +34,27 @@ export interface AndroidCompressResult {
   height: number;
 }
 
+export interface AndroidSaveVideoOptions {
+  outputPath: string;
+  filename: string;
+  subfolder?: string;
+  directory?: 'movies' | 'documents';
+}
+
+export interface AndroidSaveVideoResult {
+  savedName: string;
+  uri: string;
+  relativeFolder?: string;
+  shared?: boolean;
+}
+
 interface ZeroDropVideoCompressorPlugin {
   isAvailable(): Promise<{ available: boolean; engine: string; sdkInt: number }>;
   pickVideo(): Promise<AndroidPickedVideo>;
   compressVideo(options: AndroidCompressOptions): Promise<AndroidCompressResult>;
   cancelCompression(): Promise<void>;
-  saveToDownloads(options: { outputPath: string; filename: string }): Promise<{ savedName: string; uri: string; shared?: boolean }>;
+  saveToDownloads(options: AndroidSaveVideoOptions): Promise<AndroidSaveVideoResult>;
+  saveToLocalFile(options: AndroidSaveVideoOptions): Promise<AndroidSaveVideoResult>;
   cleanup(options: { outputPath: string }): Promise<void>;
   addListener(
     eventName: 'progress',
@@ -63,6 +78,12 @@ export async function pickAndroidNativeVideo(): Promise<AndroidPickedVideo> {
   return NativeAndroidVideoCompressor.pickVideo();
 }
 
+export async function saveAndroidCompressedVideo(
+  options: AndroidSaveVideoOptions
+): Promise<AndroidSaveVideoResult> {
+  return NativeAndroidVideoCompressor.saveToDownloads(options);
+}
+
 export async function compressAndroidNativeVideo(
   options: AndroidCompressOptions,
   callbacks: {
@@ -74,7 +95,8 @@ export async function compressAndroidNativeVideo(
   url: string;
   size: number;
   durationMs: number;
-  saveToGallery: (filename: string) => Promise<{ savedName: string; uri: string; shared?: boolean }>;
+  saveToGallery: (filename: string, subfolder?: string) => Promise<AndroidSaveVideoResult>;
+  saveToDocuments: (filename: string, subfolder?: string) => Promise<AndroidSaveVideoResult>;
   toBlob: () => Promise<Blob>;
   release: () => void;
 }> {
@@ -108,10 +130,19 @@ export async function compressAndroidNativeVideo(
       url,
       size: result.size,
       durationMs: result.durationMs,
-      saveToGallery: (filename: string) =>
-        NativeAndroidVideoCompressor.saveToDownloads({
+      saveToGallery: (filename: string, subfolder?: string) =>
+        saveAndroidCompressedVideo({
           outputPath: result.outputPath,
           filename,
+          subfolder,
+          directory: 'movies',
+        }),
+      saveToDocuments: (filename: string, subfolder?: string) =>
+        saveAndroidCompressedVideo({
+          outputPath: result.outputPath,
+          filename,
+          subfolder,
+          directory: 'documents',
         }),
       toBlob: async () => {
         const resp = await fetch(url);

@@ -673,38 +673,45 @@ export async function saveOutputsToLocal(
         filenames: rawValidFiles.map((item) => portableName(item.filename)),
       });
       const savedPaths: string[] = [];
-      for (const [i, item] of rawValidFiles.entries()) {
-        const targetName = prepared.plannedNames[i] || portableName(item.filename);
-        if (
-          item.blob.size > DESKTOP_IPC_BATCH_LIMIT &&
-          window.zeroDropDesktop.localServerToken
-        ) {
-          const uploadUrl = `/__save-file/${encodeURIComponent(prepared.batchToken)}/${encodeURIComponent(targetName)}`;
-          const resp = await fetch(uploadUrl, {
-            method: 'PUT',
-            headers: { 'x-zerodrop-token': window.zeroDropDesktop.localServerToken },
-            body: item.blob,
-          });
-          if (!resp.ok) {
-            throw new Error(`Failed to stream file to local folder (HTTP ${resp.status})`);
+      let batchSucceeded = false;
+      try {
+        for (const [i, item] of rawValidFiles.entries()) {
+          const targetName = prepared.plannedNames[i] || portableName(item.filename);
+          if (
+            item.blob.size > DESKTOP_IPC_BATCH_LIMIT &&
+            window.zeroDropDesktop.localServerToken
+          ) {
+            const uploadUrl = `/__save-file/${encodeURIComponent(prepared.batchToken)}/${encodeURIComponent(targetName)}`;
+            const resp = await fetch(uploadUrl, {
+              method: 'PUT',
+              headers: { 'x-zerodrop-token': window.zeroDropDesktop.localServerToken },
+              body: item.blob,
+            });
+            if (!resp.ok) {
+              throw new Error(`Failed to stream file to local folder (HTTP ${resp.status})`);
+            }
+            const json = (await resp.json()) as { savedPath?: string };
+            if (json.savedPath) savedPaths.push(json.savedPath);
+          } else {
+            const ab = await item.blob.arrayBuffer();
+            const single = await window.zeroDropDesktop.saveSingleFileToLocal({
+              batchToken: prepared.batchToken,
+              name: targetName,
+              data: new Uint8Array(ab),
+            });
+            savedPaths.push(single.savedPath);
           }
-          const json = (await resp.json()) as { savedPath?: string };
-          if (json.savedPath) savedPaths.push(json.savedPath);
-        } else {
-          const ab = await item.blob.arrayBuffer();
-          const single = await window.zeroDropDesktop.saveSingleFileToLocal({
-            batchToken: prepared.batchToken,
-            name: targetName,
-            data: new Uint8Array(ab),
-          });
-          savedPaths.push(single.savedPath);
         }
+        batchSucceeded = true;
+      } finally {
+        await window.zeroDropDesktop.notifyBatchSaveComplete
+          ?.({
+            batchToken: prepared.batchToken,
+            savedDir: prepared.targetDir,
+            savedPaths: batchSucceeded ? savedPaths : [],
+          })
+          .catch(() => undefined);
       }
-      await window.zeroDropDesktop.notifyBatchSaveComplete?.({
-        batchToken: prepared.batchToken,
-        savedDir: prepared.targetDir,
-        savedPaths,
-      });
       return {
         count: savedPaths.length,
         mode: 'electron-fs',
@@ -738,28 +745,34 @@ export async function saveOutputsToLocal(
   if (isAndroidNative()) {
     const baseSub = sanitizeAndroidSubfolderPath(settings.androidSubfolder);
     const targetFolder = resolvedSubfolder ? `${baseSub}/${resolvedSubfolder}` : baseSub;
-    let wroteNativeFs = false;
-    let resolvedNames = uniqueOutputNames(rawValidFiles.map((item) => item.filename));
+    const plannedNames = uniqueOutputNames(rawValidFiles.map((item) => item.filename));
+    const savedNames: string[] = new Array(rawValidFiles.length);
+    const savedRelativeFolders = new Set<string>();
+    let savedCount = 0;
 
     await serializeWrite(async () => {
       if (isNativeAndroidLocalSaveAvailable()) {
         try {
-          const savedNames: string[] = [];
-          for (const [i, item] of rawValidFiles.entries()) {
+          for (let i = 0; i < rawValidFiles.length; i++) {
             const res = await writeBlobViaAndroidNativeLocalSave(
-              item.blob,
-              resolvedNames[i],
+              rawValidFiles[i].blob,
+              plannedNames[i],
               targetFolder
             );
-            savedNames.push(res.savedName);
+            savedNames[i] = res.savedName || plannedNames[i];
+            if (res.relativeFolder) savedRelativeFolders.add(res.relativeFolder);
+            savedCount = i + 1;
           }
-          resolvedNames = savedNames;
-          wroteNativeFs = true;
           return;
         } catch (nativeErr) {
-          console.warn('[ZeroDrop] Native MediaStore save fallback:', nativeErr);
+          console.warn(
+            `[ZeroDrop] Native MediaStore save fallback after ${savedCount}/${rawValidFiles.length} saved:`,
+            nativeErr
+          );
         }
       }
+
+      if (savedCount >= rawValidFiles.length) return;
 
       try {
         const { Filesystem, Directory } = await import('@capacitor/filesystem');
@@ -773,19 +786,26 @@ export async function saveOutputsToLocal(
         } catch {
           // Target directory may not exist yet
         }
-        resolvedNames = uniqueOutputNames(
-          rawValidFiles.map((item) => item.filename),
-          existing
+
+        const remainingStart = savedCount;
+        const remainingItems = rawValidFiles.slice(remainingStart);
+        const alreadySavedNames = savedNames.slice(0, remainingStart).filter(Boolean);
+        const remainingNames = uniqueOutputNames(
+          remainingItems.map((item) => item.filename),
+          [...existing, ...alreadySavedNames]
         );
 
         let currentRelPath: string | null = null;
         try {
-          for (const [i, item] of rawValidFiles.entries()) {
-            currentRelPath = `${targetFolder}/${resolvedNames[i]}`;
-            await writeBlobToAndroidDocumentsChunked(item.blob, currentRelPath);
+          for (let j = 0; j < remainingItems.length; j++) {
+            const targetName = remainingNames[j];
+            currentRelPath = `${targetFolder}/${targetName}`;
+            await writeBlobToAndroidDocumentsChunked(remainingItems[j].blob, currentRelPath);
             currentRelPath = null;
+            savedNames[remainingStart + j] = targetName;
+            savedRelativeFolders.add(`Documents/${targetFolder}`);
+            savedCount = remainingStart + j + 1;
           }
-          wroteNativeFs = true;
         } catch (writeErr) {
           if (currentRelPath) {
             await Filesystem.deleteFile({
@@ -800,31 +820,45 @@ export async function saveOutputsToLocal(
       }
     });
 
+    const resolvedNames = plannedNames.map((fallbackName, i) => savedNames[i] || fallbackName);
+    const wroteAllNativeFs = savedCount === rawValidFiles.length;
+    const wroteAnyNativeFs = savedCount > 0;
+
     let savedToVault = false;
-    if (settings.androidAlsoSaveToVault || !wroteNativeFs) {
-      try {
-        await saveFilesToMobileVault(
-          rawValidFiles.map((item, i) => ({
-            blob: item.blob,
-            filename: resolvedSubfolder
-              ? `${resolvedSubfolder}_${resolvedNames[i]}`
-              : resolvedNames[i],
-            sourceToolId: options.sourceToolId,
-            sourceToolNameZh: options.sourceToolNameZh,
-            sourceToolNameEn: options.sourceToolNameEn,
-          }))
-        );
-        savedToVault = true;
-      } catch (err) {
-        if (!wroteNativeFs) throw err;
+    if (settings.androidAlsoSaveToVault || !wroteAllNativeFs) {
+      const vaultStart = settings.androidAlsoSaveToVault ? 0 : savedCount;
+      const itemsForVault = rawValidFiles.slice(vaultStart);
+      if (itemsForVault.length > 0) {
+        try {
+          await saveFilesToMobileVault(
+            itemsForVault.map((item, offset) => {
+              const idx = vaultStart + offset;
+              return {
+                blob: item.blob,
+                filename: resolvedSubfolder
+                  ? `${resolvedSubfolder}_${resolvedNames[idx]}`
+                  : resolvedNames[idx],
+                sourceToolId: options.sourceToolId,
+                sourceToolNameZh: options.sourceToolNameZh,
+                sourceToolNameEn: options.sourceToolNameEn,
+              };
+            })
+          );
+          savedToVault = true;
+        } catch (err) {
+          if (!wroteAnyNativeFs) throw err;
+        }
       }
     }
 
+    const singleFolder =
+      savedRelativeFolders.size === 1 ? Array.from(savedRelativeFolders)[0] : `Documents/${targetFolder}`;
+
     return {
       count: rawValidFiles.length,
-      mode: wroteNativeFs ? 'android-fs' : 'mobile-vault',
-      locationLabel: wroteNativeFs
-        ? `Documents/${targetFolder}`
+      mode: wroteAnyNativeFs ? 'android-fs' : 'mobile-vault',
+      locationLabel: wroteAnyNativeFs
+        ? singleFolder
         : options.locale === 'zh'
           ? '本地文件库'
           : 'Local Vault',

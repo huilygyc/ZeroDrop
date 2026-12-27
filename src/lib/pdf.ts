@@ -1,22 +1,39 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-import pdfjsLegacyWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { PDFDocument, degrees, type PDFImage, type PDFPage } from 'pdf-lib';
 import PdfWorker from './pdf.worker?worker';
 
-// Always keep workerSrc set as a safe fallback if custom Worker construction is unavailable
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsLegacyWorkerUrl;
-
 let sharedPdfWorker: pdfjsLib.PDFWorker | null = null;
+let sharedWorkerPort: Worker | null = null;
 
 function getSharedPdfWorker(): pdfjsLib.PDFWorker | undefined {
   if (typeof Worker === 'undefined') return undefined;
   if (sharedPdfWorker && !sharedPdfWorker.destroyed) {
     return sharedPdfWorker;
   }
+  if (sharedWorkerPort) {
+    try {
+      sharedWorkerPort.terminate();
+    } catch {
+      // ignore
+    }
+    sharedWorkerPort = null;
+  }
   try {
-    sharedPdfWorker = new pdfjsLib.PDFWorker({ port: new PdfWorker() as unknown as null });
+    const port = new PdfWorker();
+    sharedWorkerPort = port;
+    pdfjsLib.GlobalWorkerOptions.workerPort = port;
+    sharedPdfWorker = new pdfjsLib.PDFWorker({ port: port as unknown as null });
     return sharedPdfWorker;
   } catch {
+    if (sharedWorkerPort) {
+      try {
+        sharedWorkerPort.terminate();
+      } catch {
+        // ignore
+      }
+      sharedWorkerPort = null;
+    }
+    pdfjsLib.GlobalWorkerOptions.workerPort = null;
     sharedPdfWorker = null;
     return undefined;
   }

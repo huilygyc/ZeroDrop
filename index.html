@@ -174,7 +174,7 @@
             metaTheme.setAttribute('content', isDark ? '#0B0C0F' : '#FAFAFB');
           }
           if (window.ZeroDropAndroid && typeof window.ZeroDropAndroid.setSystemBarTheme === 'function') {
-            window.ZeroDropAndroid.setSystemBarTheme(isDark);
+            window.ZeroDropAndroid.setSystemBarTheme(isDark, false);
           }
         } catch (e) {}
 

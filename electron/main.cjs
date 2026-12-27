@@ -864,6 +864,36 @@ function hasValidServerToken(req) {
   }
 }
 
+function destroyAndUnlinkPartialFile(ws, targetPath) {
+  let unlinked = false;
+  let fallbackTimer = null;
+  const unlinkNow = () => {
+    if (unlinked) return;
+    unlinked = true;
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (!targetPath) return;
+    fs.unlink(targetPath, (err) => {
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM')) {
+        setTimeout(() => {
+          fs.unlink(targetPath, () => {});
+        }, 150);
+      }
+    });
+  };
+  if (!ws || ws.closed) {
+    if (ws && !ws.destroyed) ws.destroy();
+    unlinkNow();
+    return;
+  }
+  ws.once('close', unlinkNow);
+  fallbackTimer = setTimeout(unlinkNow, 500);
+  if (typeof fallbackTimer.unref === 'function') fallbackTimer.unref();
+  ws.destroy();
+}
+
 function streamFileResponse(req, res, filePath, headers) {
   res.writeHead(200, headers);
   if (req.method === 'HEAD') {
@@ -952,12 +982,7 @@ function startLocalServer() {
             if (finished) return;
             finished = true;
             req.unpipe(ws);
-            ws.destroy();
-            try {
-              if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-            } catch {
-              // ignore
-            }
+            destroyAndUnlinkPartialFile(ws, targetPath);
             if (!res.headersSent) res.writeHead(statusCode);
             if (!res.writableEnded) res.end(String(err || 'Upload failed'));
           };
@@ -1023,12 +1048,7 @@ function startLocalServer() {
             if (finished) return;
             finished = true;
             req.unpipe(ws);
-            ws.destroy();
-            try {
-              if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-            } catch {
-              // ignore
-            }
+            destroyAndUnlinkPartialFile(ws, targetPath);
             if (!res.headersSent) res.writeHead(statusCode);
             if (!res.writableEnded) res.end(String(err || 'Save stream failed'));
           };

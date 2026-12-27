@@ -6,6 +6,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -14,30 +15,50 @@ import android.provider.OpenableColumns;
 import android.util.Base64;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Native Scoped-Storage-safe local file writer for Android (API 24-36).
- * - Android 10-16 (API 29+): writes directly into public Documents/<subfolder> via MediaStore.Files
+ * - Android 11-16 (API 30+): writes directly into public Documents/<subfolder> via MediaStore.Files
  *   with IS_PENDING atomicity and zero storage permissions.
- * - Android 7-9 (API 24-28): writes directly into Environment.DIRECTORY_DOCUMENTS/<subfolder> when
- *   WRITE_EXTERNAL_STORAGE is granted, rejecting cleanly otherwise so JS falls back to the in-app Vault.
- * Supports single-shot small files and OOM-safe chunked streaming for large files (50-200 MB+).
+ * - Android 10 (API 29): writes directly into Environment.DIRECTORY_DOCUMENTS/<subfolder> when
+ *   requestLegacyExternalStorage is active and WRITE_EXTERNAL_STORAGE is granted; otherwise routes
+ *   image/video/audio cleanly to MediaStore.Images/Video/Audio (Pictures/Movies/Music/<subfolder>)
+ *   and non-media to MediaStore.Files Documents/<subfolder> with zero storage permissions.
+ * - Android 7-9 (API 24-28): requests WRITE_EXTERNAL_STORAGE cleanly via Capacitor permission callback
+ *   before writing into Environment.DIRECTORY_DOCUMENTS/<subfolder>, rejecting cleanly if denied.
+ * Supports single-shot small files, OOM-safe chunked streaming, and idle session TTL reaping.
  */
-@CapacitorPlugin(name = "ZeroDropLocalSave")
+@CapacitorPlugin(
+    name = "ZeroDropLocalSave",
+    permissions = {
+        @Permission(
+            alias = "storage",
+            strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE }
+        )
+    }
+)
 public class LocalSavePlugin extends Plugin {
+
+    private static final long SESSION_TTL_MS = 5L * 60L * 1000L;
 
     private static final class SaveSession {
         final OutputStream out;
@@ -45,6 +66,9 @@ public class LocalSavePlugin extends Plugin {
         final File legacyFile;
         final String displayName;
         final String relativeFolder;
+        final AtomicBoolean aborted = new AtomicBoolean(false);
+        volatile boolean finalized = false;
+        volatile long lastActivityMs;
 
         SaveSession(OutputStream out, Uri mediaUri, File legacyFile, String displayName, String relativeFolder) {
             this.out = out;
@@ -52,6 +76,11 @@ public class LocalSavePlugin extends Plugin {
             this.legacyFile = legacyFile;
             this.displayName = displayName;
             this.relativeFolder = relativeFolder;
+            this.lastActivityMs = System.currentTimeMillis();
+        }
+
+        void touch() {
+            this.lastActivityMs = System.currentTimeMillis();
         }
     }
 
@@ -61,9 +90,90 @@ public class LocalSavePlugin extends Plugin {
         return t;
     });
     private final ConcurrentHashMap<String, SaveSession> sessions = new ConcurrentHashMap<>();
+    private volatile boolean storageDeniedOnQ = false;
 
     @PluginMethod
     public void saveFile(PluginCall call) {
+        String rawFilename = call.getString("filename");
+        String base64Data = call.getString("base64Data");
+        if (rawFilename == null || rawFilename.trim().isEmpty()) {
+            call.reject("Missing filename");
+            return;
+        }
+        if (base64Data == null) {
+            call.reject("Missing file data");
+            return;
+        }
+        if (maybeRequestStoragePermission(call, rawFilename, call.getString("mimeType", "application/octet-stream"))) {
+            return;
+        }
+        executeSaveFile(call);
+    }
+
+    @PluginMethod
+    public void beginSave(PluginCall call) {
+        String rawFilename = call.getString("filename");
+        if (rawFilename == null || rawFilename.trim().isEmpty()) {
+            call.reject("Missing filename");
+            return;
+        }
+        if (maybeRequestStoragePermission(call, rawFilename, call.getString("mimeType", "application/octet-stream"))) {
+            return;
+        }
+        executeBeginSave(call);
+    }
+
+    @PermissionCallback
+    private void handleStoragePermission(PluginCall call) {
+        if (call == null) return;
+        boolean granted =
+            getPermissionState("storage") == PermissionState.GRANTED ||
+            hasWriteStoragePermission(getContext());
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !granted) {
+            call.reject("WRITE_EXTERNAL_STORAGE permission not granted");
+            return;
+        }
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && !granted) {
+            storageDeniedOnQ = true;
+        }
+
+        if ("beginSave".equals(call.getMethodName())) {
+            executeBeginSave(call);
+        } else {
+            executeSaveFile(call);
+        }
+    }
+
+    private boolean maybeRequestStoragePermission(PluginCall call, String rawFilename, String rawMime) {
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (!hasWriteStoragePermission(ctx)) {
+                requestPermissionForAlias("storage", call, "handleStoragePermission");
+                return true;
+            }
+            return false;
+        }
+        if (
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+            Environment.isExternalStorageLegacy() &&
+            !storageDeniedOnQ &&
+            !hasWriteStoragePermission(ctx) &&
+            !"other".equals(detectMediaKind(sanitizeFilename(rawFilename), rawMime))
+        ) {
+            requestPermissionForAlias("storage", call, "handleStoragePermission");
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean hasWriteStoragePermission(Context ctx) {
+        return ctx != null &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void executeSaveFile(PluginCall call) {
         String rawFilename = call.getString("filename");
         String rawSubfolder = call.getString("subfolder", "ZeroDrop");
         String rawMime = call.getString("mimeType", "application/octet-stream");
@@ -84,6 +194,7 @@ public class LocalSavePlugin extends Plugin {
             : rawMime.trim();
 
         ioExecutor.execute(() -> {
+            reapStaleSessions(getContext());
             SaveSession session = null;
             try {
                 session = openSessionInternal(getContext(), safeName, safeSubfolder, safeMime);
@@ -102,8 +213,7 @@ public class LocalSavePlugin extends Plugin {
         });
     }
 
-    @PluginMethod
-    public void beginSave(PluginCall call) {
+    private void executeBeginSave(PluginCall call) {
         String rawFilename = call.getString("filename");
         String rawSubfolder = call.getString("subfolder", "ZeroDrop");
         String rawMime = call.getString("mimeType", "application/octet-stream");
@@ -119,6 +229,7 @@ public class LocalSavePlugin extends Plugin {
             : rawMime.trim();
 
         ioExecutor.execute(() -> {
+            reapStaleSessions(getContext());
             try {
                 SaveSession session = openSessionInternal(getContext(), safeName, safeSubfolder, safeMime);
                 String sessionId = UUID.randomUUID().toString();
@@ -150,11 +261,13 @@ public class LocalSavePlugin extends Plugin {
                 return;
             }
             try {
+                session.touch();
                 byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
                 session.out.write(bytes);
+                session.touch();
                 call.resolve();
             } catch (Exception e) {
-                sessions.remove(sessionId);
+                sessions.remove(sessionId, session);
                 abortSessionInternal(getContext(), session);
                 call.reject("Failed to write local save chunk: " + e.getMessage(), e);
             }
@@ -203,13 +316,28 @@ public class LocalSavePlugin extends Plugin {
         });
     }
 
+    private void reapStaleSessions(Context ctx) {
+        long cutoff = System.currentTimeMillis() - SESSION_TTL_MS;
+        for (Map.Entry<String, SaveSession> entry : sessions.entrySet()) {
+            SaveSession session = entry.getValue();
+            if (session != null && session.lastActivityMs < cutoff) {
+                if (sessions.remove(entry.getKey(), session)) {
+                    abortSessionInternal(ctx, session);
+                }
+            }
+        }
+    }
+
     @Override
     protected void handleOnDestroy() {
-        for (SaveSession session : sessions.values()) {
-            abortSessionInternal(getContext(), session);
+        ioExecutor.shutdownNow();
+        for (String key : new ArrayList<>(sessions.keySet())) {
+            SaveSession session = sessions.remove(key);
+            if (session != null) {
+                abortSessionInternal(getContext(), session);
+            }
         }
         sessions.clear();
-        ioExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 
@@ -220,45 +348,89 @@ public class LocalSavePlugin extends Plugin {
         String safeSubfolder,
         String safeMime
     ) throws Exception {
-        String relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, relFolder);
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        // Android 11+ (API 30+): MediaStore.Files writes all MIME types cleanly to Documents/<subpath> with zero permissions.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            String relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
+            return openMediaStoreSession(
+                ctx,
+                MediaStore.Files.getContentUri("external"),
+                safeName,
+                safeMime,
+                relFolder
+            );
+        }
 
-            ContentResolver cr = ctx.getContentResolver();
-            Uri collection = MediaStore.Files.getContentUri("external");
-            Uri itemUri = cr.insert(collection, values);
-            if (itemUri == null) {
-                throw new RuntimeException("MediaStore insert returned null");
+        // Android 10 (API 29):
+        // 1) If requestLegacyExternalStorage is active & WRITE_EXTERNAL_STORAGE is granted, write straight to Documents/<subpath>.
+        // 2) Otherwise (scoped storage or permission denied), route media to Images/Video/Audio MediaStore collections so API 29 never rejects Documents/.
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            if (Environment.isExternalStorageLegacy() && hasWriteStoragePermission(ctx)) {
+                return openLegacyDocumentsSession(safeName, safeSubfolder);
             }
-            try {
-                OutputStream out = cr.openOutputStream(itemUri, "w");
-                if (out == null) {
-                    throw new RuntimeException("Cannot open MediaStore output stream");
-                }
-                String resolvedName = queryDisplayName(cr, itemUri, safeName);
-                return new SaveSession(out, itemUri, null, resolvedName, relFolder);
-            } catch (Exception e) {
-                try {
-                    cr.delete(itemUri, null, null);
-                } catch (Exception ignored) {
-                    // ignore cleanup error
-                }
-                throw e;
+            String mediaKind = detectMediaKind(safeName, safeMime);
+            Uri collection;
+            String relFolder;
+            if ("image".equals(mediaKind)) {
+                collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                relFolder = Environment.DIRECTORY_PICTURES + "/" + safeSubfolder;
+            } else if ("video".equals(mediaKind)) {
+                collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                relFolder = Environment.DIRECTORY_MOVIES + "/" + safeSubfolder;
+            } else if ("audio".equals(mediaKind)) {
+                collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                relFolder = Environment.DIRECTORY_MUSIC + "/" + safeSubfolder;
+            } else {
+                collection = MediaStore.Files.getContentUri("external");
+                relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
             }
+            return openMediaStoreSession(ctx, collection, safeName, safeMime, relFolder);
         }
 
         // Android 7-9 (API 24-28): require WRITE_EXTERNAL_STORAGE before touching public Documents
-        if (
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasWriteStoragePermission(ctx)) {
             throw new SecurityException("WRITE_EXTERNAL_STORAGE permission not granted");
         }
+        return openLegacyDocumentsSession(safeName, safeSubfolder);
+    }
 
+    private SaveSession openMediaStoreSession(
+        Context ctx,
+        Uri collection,
+        String safeName,
+        String safeMime,
+        String relFolder
+    ) throws Exception {
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, relFolder);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+        ContentResolver cr = ctx.getContentResolver();
+        Uri itemUri = cr.insert(collection, values);
+        if (itemUri == null) {
+            throw new RuntimeException("MediaStore insert returned null");
+        }
+        try {
+            OutputStream out = cr.openOutputStream(itemUri, "w");
+            if (out == null) {
+                throw new RuntimeException("Cannot open MediaStore output stream");
+            }
+            String resolvedName = queryDisplayName(cr, itemUri, safeName);
+            return new SaveSession(out, itemUri, null, resolvedName, relFolder);
+        } catch (Exception e) {
+            try {
+                cr.delete(itemUri, null, null);
+            } catch (Exception ignored) {
+                // ignore cleanup error
+            }
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private SaveSession openLegacyDocumentsSession(String safeName, String safeSubfolder) throws Exception {
+        String relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
         File docsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
         File targetDir = new File(docsRoot, safeSubfolder);
         if (!targetDir.exists() && !targetDir.mkdirs()) {
@@ -271,11 +443,7 @@ public class LocalSavePlugin extends Plugin {
     }
 
     private JSObject finalizeSessionInternal(Context ctx, SaveSession session) throws Exception {
-        try {
-            session.out.close();
-        } catch (Exception e) {
-            throw e;
-        }
+        session.out.close();
         String uriStr = "";
         String finalName = session.displayName;
         if (session.mediaUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -283,10 +451,26 @@ public class LocalSavePlugin extends Plugin {
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             cr.update(session.mediaUri, done, null, null);
+            session.finalized = true;
             finalName = queryDisplayName(cr, session.mediaUri, session.displayName);
             uriStr = session.mediaUri.toString();
         } else if (session.legacyFile != null) {
+            session.finalized = true;
             uriStr = Uri.fromFile(session.legacyFile).toString();
+            if (ctx != null) {
+                try {
+                    MediaScannerConnection.scanFile(
+                        ctx,
+                        new String[]{session.legacyFile.getAbsolutePath()},
+                        null,
+                        null
+                    );
+                } catch (Exception ignored) {
+                    // ignore media scan error
+                }
+            }
+        } else {
+            session.finalized = true;
         }
 
         JSObject res = new JSObject();
@@ -297,6 +481,9 @@ public class LocalSavePlugin extends Plugin {
     }
 
     private void abortSessionInternal(Context ctx, SaveSession session) {
+        if (session.finalized || !session.aborted.compareAndSet(false, true)) {
+            return;
+        }
         try {
             session.out.close();
         } catch (Exception ignored) {
@@ -313,6 +500,55 @@ public class LocalSavePlugin extends Plugin {
             //noinspection ResultOfMethodCallIgnored
             session.legacyFile.delete();
         }
+    }
+
+    private static String detectMediaKind(String safeName, String safeMime) {
+        String mime = safeMime == null ? "" : safeMime.toLowerCase(Locale.ROOT);
+        if (mime.startsWith("image/")) return "image";
+        if (mime.startsWith("video/")) return "video";
+        if (mime.startsWith("audio/")) return "audio";
+        if (safeName != null) {
+            String lower = safeName.toLowerCase(Locale.ROOT);
+            int dot = lower.lastIndexOf('.');
+            if (dot >= 0 && dot < lower.length() - 1) {
+                String ext = lower.substring(dot + 1);
+                switch (ext) {
+                    case "jpg":
+                    case "jpeg":
+                    case "png":
+                    case "webp":
+                    case "gif":
+                    case "bmp":
+                    case "heic":
+                    case "heif":
+                    case "avif":
+                    case "dng":
+                    case "wbmp":
+                        return "image";
+                    case "mp4":
+                    case "m4v":
+                    case "webm":
+                    case "mov":
+                    case "mkv":
+                    case "avi":
+                    case "3gp":
+                    case "ts":
+                        return "video";
+                    case "mp3":
+                    case "wav":
+                    case "m4a":
+                    case "aac":
+                    case "ogg":
+                    case "opus":
+                    case "flac":
+                    case "amr":
+                        return "audio";
+                    default:
+                        break;
+                }
+            }
+        }
+        return "other";
     }
 
     private static String queryDisplayName(ContentResolver cr, Uri uri, String fallback) {
