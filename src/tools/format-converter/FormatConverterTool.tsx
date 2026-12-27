@@ -55,6 +55,8 @@ import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumb, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 
 type ConverterTab = 'image' | 'audio' | 'ebook';
 
@@ -202,9 +204,11 @@ export default function FormatConverterTool({
   const imgInputRef = useRef<HTMLInputElement>(null);
   const audInputRef = useRef<HTMLInputElement>(null);
   const ebookInputRef = useRef<HTMLInputElement>(null);
+  const imgAbortRef = useRef<AbortController | null>(null);
   const audAbortRef = useRef<AbortController | null>(null);
   const imgItemsRef = useRef<ImageQueueItem[]>([]);
   const audItemsRef = useRef<AudioQueueItem[]>([]);
+  const removedImgIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
   const imgClearSeqRef = useRef(0);
   const audClearSeqRef = useRef(0);
@@ -221,9 +225,10 @@ export default function FormatConverterTool({
     imgClearSeqRef.current += 1;
     audClearSeqRef.current += 1;
     ebookClearSeqRef.current += 1;
+    imgAbortRef.current?.abort();
     audAbortRef.current?.abort();
     for (const item of imgItemsRef.current) {
-      URL.revokeObjectURL(item.thumbUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
     for (const item of audItemsRef.current) {
       URL.revokeObjectURL(item.srcUrl);
@@ -235,54 +240,86 @@ export default function FormatConverterTool({
   const addImageFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
     const seq = imgClearSeqRef.current;
-    const created: ImageQueueItem[] = [];
-    for (const file of files) {
-      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-        return;
-      }
-      const id = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const srcExt = (getFileExtension(file.name) || file.type.split('/')[1] || 'img').toUpperCase();
-      let width = 0;
-      let height = 0;
-      let isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
-      try {
-        const meta = await decodeImageFile(file, 1);
-        try {
-          width = meta.width;
-          height = meta.height;
-          isSvg = meta.isSvg;
-        } finally {
-          meta.cleanup();
-        }
-      } catch {
-        // Keep 0x0 if preview metadata decode fails
-      }
-      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-        return;
-      }
-      const thumbUrl = URL.createObjectURL(file);
-      created.push({
-        id,
-        file,
-        srcExt,
-        thumbUrl,
-        width,
-        height,
-        isSvg,
-        status: 'idle',
-        outBlob: null,
-        outExt: '',
-        outWidth: 0,
-        outHeight: 0,
-      });
-    }
-    if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-      for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-      return;
-    }
+    const created: ImageQueueItem[] = files.map((file, idx) => ({
+      id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      srcExt: (getFileExtension(file.name) || file.type.split('/')[1] || 'img').toUpperCase(),
+      thumbUrl: '',
+      width: 0,
+      height: 0,
+      isSvg: file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg'),
+      status: 'idle',
+      outBlob: null,
+      outExt: '',
+      outWidth: 0,
+      outHeight: 0,
+    }));
+
     setImgItems((prev) => [...prev, ...created]);
+
+    // Populate compact 192px thumbnails & natural dimensions in small yielded chunks
+    const CHUNK_SIZE = 4;
+    for (let start = 0; start < created.length; start += CHUNK_SIZE) {
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) return;
+      const slice = created.slice(start, start + CHUNK_SIZE);
+      const updates = new Map<string, { thumbUrl: string; width: number; height: number; isSvg: boolean }>();
+
+      for (const item of slice) {
+        if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+          for (const u of updates.values()) revokeThumbUrl(u.thumbUrl);
+          return;
+        }
+        if (removedImgIdsRef.current.has(item.id)) continue;
+
+        let width = 0;
+        let height = 0;
+        let isSvg = item.isSvg;
+        const thumb = await createDownscaledThumb(item.file, 192);
+        width = thumb.width;
+        height = thumb.height;
+
+        if (isSvg && (width === 0 || height === 0)) {
+          try {
+            const meta = await decodeImageFile(item.file, 1);
+            try {
+              width = meta.width;
+              height = meta.height;
+              isSvg = meta.isSvg;
+            } finally {
+              meta.cleanup();
+            }
+          } catch {
+            // Keep 0x0 if SVG intrinsic size unavailable
+          }
+        }
+
+        if (
+          unmountedRef.current ||
+          seq !== imgClearSeqRef.current ||
+          removedImgIdsRef.current.has(item.id)
+        ) {
+          revokeThumbUrl(thumb.thumbUrl);
+          continue;
+        }
+        updates.set(item.id, { thumbUrl: thumb.thumbUrl, width, height, isSvg });
+      }
+
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+        for (const u of updates.values()) revokeThumbUrl(u.thumbUrl);
+        return;
+      }
+      if (updates.size > 0) {
+        setImgItems((prev) =>
+          prev.map((it) => {
+            const u = updates.get(it.id);
+            return u ? { ...it, ...u } : it;
+          })
+        );
+      }
+      if (start + CHUNK_SIZE < created.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
   }, []);
 
   const addAudioFiles = useCallback(async (files: File[]) => {
@@ -445,72 +482,108 @@ export default function FormatConverterTool({
   const handleConvertImages = async () => {
     if (imgItems.length === 0 || imgConverting) return;
     const seq = imgClearSeqRef.current;
+    imgAbortRef.current?.abort();
+    const controller = new AbortController();
+    imgAbortRef.current = controller;
     setImgConverting(true);
     const snapshot = [...imgItems];
 
     try {
-      for (const item of snapshot) {
-        if (unmountedRef.current || seq !== imgClearSeqRef.current) break;
-        setImgItems((prev) =>
-          prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
-        );
-        try {
-          const res = await convertImageFile(item.file, {
-            format: imgFormat,
-            quality: imgQuality / 100,
-            matteColor,
-            resizeMode,
-            maxSide,
-            scalePercent,
-            svgScale,
-            icoSize,
-          });
-          if (unmountedRef.current || seq !== imgClearSeqRef.current) break;
+      await runBoundedPool(
+        snapshot,
+        getBatchConcurrency(false),
+        async (item) => {
+          if (
+            unmountedRef.current ||
+            seq !== imgClearSeqRef.current ||
+            removedImgIdsRef.current.has(item.id)
+          ) {
+            return;
+          }
           setImgItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id
-                ? {
-                    ...it,
-                    status: 'done',
-                    outBlob: res.blob,
-                    outExt: res.ext,
-                    outWidth: res.width,
-                    outHeight: res.height,
-                    error: undefined,
-                  }
-                : it
-            )
+            prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
           );
-        } catch (err) {
-          if (unmountedRef.current || seq !== imgClearSeqRef.current) break;
-          setImgItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id
-                ? {
-                    ...it,
-                    status: 'error',
-                    outBlob: null,
-                    error: err instanceof Error ? err.message : String(err),
-                  }
-                : it
-            )
-          );
-        }
+          try {
+            const res = await convertImageFile(item.file, {
+              format: imgFormat,
+              quality: imgQuality / 100,
+              matteColor,
+              resizeMode,
+              maxSide,
+              scalePercent,
+              svgScale,
+              icoSize,
+            });
+            if (
+              unmountedRef.current ||
+              seq !== imgClearSeqRef.current ||
+              removedImgIdsRef.current.has(item.id)
+            ) {
+              return;
+            }
+            setImgItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      status: 'done',
+                      outBlob: res.blob,
+                      outExt: res.ext,
+                      outWidth: res.width,
+                      outHeight: res.height,
+                      error: undefined,
+                    }
+                  : it
+              )
+            );
+          } catch (err) {
+            if (
+              unmountedRef.current ||
+              seq !== imgClearSeqRef.current ||
+              removedImgIdsRef.current.has(item.id)
+            ) {
+              return;
+            }
+            setImgItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      status: 'error',
+                      outBlob: null,
+                      error: err instanceof Error ? err.message : String(err),
+                    }
+                  : it
+              )
+            );
+          }
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
       }
     } finally {
+      if (imgAbortRef.current === controller) {
+        imgAbortRef.current = null;
+      }
       if (!unmountedRef.current) setImgConverting(false);
     }
   };
 
   const removeImgItem = (id: string) => {
+    removedImgIdsRef.current.add(id);
     const target = imgItemsRef.current.find((it) => it.id === id);
-    if (target) URL.revokeObjectURL(target.thumbUrl);
+    if (target) revokeThumbUrl(target.thumbUrl);
     setImgItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const clearImgItems = () => {
     imgClearSeqRef.current += 1;
-    for (const it of imgItemsRef.current) URL.revokeObjectURL(it.thumbUrl);
+    imgAbortRef.current?.abort();
+    removedImgIdsRef.current.clear();
+    for (const it of imgItemsRef.current) revokeThumbUrl(it.thumbUrl);
     setImgItems([]);
   };
 
@@ -1049,11 +1122,15 @@ export default function FormatConverterTool({
                         <div
                           className="h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-slate-900/[0.08] bg-[length:12px_12px] bg-[linear-gradient(45deg,#e2e8f0_25%,transparent_25%,transparent_75%,#e2e8f0_75%),linear-gradient(45deg,#e2e8f0_25%,transparent_25%,transparent_75%,#e2e8f0_75%)] bg-[position:0_0,6px_6px] dark:border-white/10 dark:bg-[linear-gradient(45deg,#262b36_25%,transparent_25%,transparent_75%,#262b36_75%),linear-gradient(45deg,#262b36_25%,transparent_25%,transparent_75%,#262b36_75%)]"
                         >
-                          <img
-                            src={item.thumbUrl}
-                            alt={item.file.name}
-                            className="h-full w-full object-contain"
-                          />
+                          {item.thumbUrl ? (
+                            <img
+                              src={item.thumbUrl}
+                              alt={item.file.name}
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <div className="h-full w-full bg-slate-200/50 dark:bg-white/5" />
+                          )}
                         </div>
 
                         {/* Metadata */}

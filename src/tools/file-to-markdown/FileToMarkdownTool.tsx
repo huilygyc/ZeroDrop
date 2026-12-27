@@ -337,31 +337,33 @@ export default function FileToMarkdownTool({
   };
   const extractQueueRef = useRef<ExtractQueueItem[]>([]);
   const extractRunningRef = useRef(false);
-  const cancelSignalRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const activeRunControllerRef = useRef<AbortController | null>(null);
+  const sessionEpochRef = useRef(0);
   const unmountedRef = useRef(false);
   const localeRef = useRef(locale);
   localeRef.current = locale;
 
   useUnmountCleanup(() => {
     unmountedRef.current = true;
-    cancelSignalRef.current.aborted = true;
+    sessionEpochRef.current += 1;
     extractQueueRef.current = [];
+    activeRunControllerRef.current?.abort();
+    activeRunControllerRef.current = null;
   });
 
   const drainExtractQueue = useCallback(async () => {
     if (extractRunningRef.current) return;
     extractRunningRef.current = true;
-    cancelSignalRef.current = { aborted: false };
     setStopping(false);
     setProcessing(true);
 
     try {
-      while (extractQueueRef.current.length > 0) {
-        if (cancelSignalRef.current.aborted) {
-          extractQueueRef.current = [];
-          break;
-        }
+      while (extractQueueRef.current.length > 0 && !unmountedRef.current) {
         const item = extractQueueRef.current.shift()!;
+        const runController = new AbortController();
+        activeRunControllerRef.current = runController;
+        const runEpoch = sessionEpochRef.current;
+
         setItems((prev) =>
           prev.map((it) =>
             it.id === item.id
@@ -396,9 +398,15 @@ export default function FileToMarkdownTool({
             enableOcr: opts.enableOcr,
             locale: localeRef.current,
             pdfPageRange,
-            signal: cancelSignalRef.current,
+            signal: runController.signal,
             onProgress: (pct, label) => {
-              if (unmountedRef.current) return;
+              if (
+                unmountedRef.current ||
+                runEpoch !== sessionEpochRef.current ||
+                runController.signal.aborted
+              ) {
+                return;
+              }
               setItems((prev) =>
                 prev.map((it) =>
                   it.id === item.id ? { ...it, progress: pct, progressLabel: label } : it
@@ -406,7 +414,13 @@ export default function FileToMarkdownTool({
               );
             },
             onPartialMarkdown: (partialMd, donePages, totalP) => {
-              if (unmountedRef.current) return;
+              if (
+                unmountedRef.current ||
+                runEpoch !== sessionEpochRef.current ||
+                runController.signal.aborted
+              ) {
+                return;
+              }
               setItems((prev) =>
                 prev.map((it) =>
                   it.id === item.id
@@ -423,46 +437,85 @@ export default function FileToMarkdownTool({
           });
 
           if (unmountedRef.current) break;
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id
-                ? {
-                    ...it,
-                    status: 'done',
-                    progress: 100,
-                    progressLabel: 'done',
-                    markdown: res.markdown,
-                    title: res.title,
-                    charCount: res.charCount,
-                    wordCount: res.wordCount,
-                    usedOcr: res.usedOcr,
-                    warnings: res.warnings,
-                    error: undefined,
-                  }
-                : it
-            )
-          );
+          if (runEpoch === sessionEpochRef.current) {
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      status: 'done',
+                      progress: 100,
+                      progressLabel: 'done',
+                      markdown: res.markdown,
+                      title: res.title,
+                      charCount: res.charCount,
+                      wordCount: res.wordCount,
+                      usedOcr: res.usedOcr,
+                      warnings: res.warnings,
+                      error: undefined,
+                    }
+                  : it
+              )
+            );
+          }
         } catch (err) {
           if (unmountedRef.current) break;
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id
-                ? {
-                    ...it,
-                    status: 'error',
-                    progress: 0,
-                    error: err instanceof Error ? err.message : String(err),
-                  }
-                : it
-            )
-          );
+          if (runEpoch === sessionEpochRef.current) {
+            const isAbort = err instanceof DOMException && err.name === 'AbortError';
+            if (isAbort) {
+              const stopNote =
+                localeRef.current === 'en'
+                  ? 'Extraction stopped manually.'
+                  : '已手动停止提取。';
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === item.id
+                    ? {
+                        ...it,
+                        status: it.markdown ? 'done' : 'idle',
+                        progress: it.markdown ? 100 : 0,
+                        progressLabel: it.markdown ? 'stopped' : '',
+                        warnings: it.markdown ? [...it.warnings, stopNote] : it.warnings,
+                        error: undefined,
+                      }
+                    : it
+                )
+              );
+            } else {
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === item.id
+                    ? {
+                        ...it,
+                        status: 'error',
+                        progress: 0,
+                        error: err instanceof Error ? err.message : String(err),
+                      }
+                    : it
+                )
+              );
+            }
+          }
+        } finally {
+          if (activeRunControllerRef.current === runController) {
+            activeRunControllerRef.current = null;
+          }
+        }
+
+        // If user dropped new files after clicking Stop, continue cleanly without wiping them
+        if (!unmountedRef.current && extractQueueRef.current.length > 0) {
+          setStopping(false);
         }
       }
     } finally {
+      activeRunControllerRef.current = null;
       extractRunningRef.current = false;
       if (!unmountedRef.current) {
         setStopping(false);
         setProcessing(false);
+        if (extractQueueRef.current.length > 0) {
+          void drainExtractQueue();
+        }
       }
     }
   }, []);
@@ -471,6 +524,7 @@ export default function FileToMarkdownTool({
     (targets: ExtractQueueItem[]) => {
       if (targets.length === 0) return;
       extractQueueRef.current.push(...targets);
+      setStopping(false);
       void drainExtractQueue();
     },
     [drainExtractQueue]
@@ -536,14 +590,15 @@ export default function FileToMarkdownTool({
 
   const handleStopExtraction = () => {
     if (!processing) return;
-    cancelSignalRef.current.aborted = true;
     extractQueueRef.current = [];
+    activeRunControllerRef.current?.abort();
     setStopping(true);
   };
 
   const handleClear = () => {
-    cancelSignalRef.current.aborted = true;
+    sessionEpochRef.current += 1;
     extractQueueRef.current = [];
+    activeRunControllerRef.current?.abort();
     setItems([]);
     setSelectedId(null);
   };

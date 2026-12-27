@@ -30,11 +30,13 @@ import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumbsChunked, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 
 interface AiImageItem {
   id: string;
   file: File;
-  url: string;
+  thumbUrl: string;
   scanning: boolean;
   report: AiMetadataReport | null;
   scrubbing: boolean;
@@ -127,7 +129,9 @@ export default function AiMetadataCleanerTool({
   const scanQueueRef = useRef<Array<{ id: string; file: File; epoch: number }>>([]);
   const activeScansRef = useRef(0);
   const scanEpochRef = useRef(0);
+  const unmountedRef = useRef(false);
   const removedIdsRef = useRef<Set<string>>(new Set());
+  const scrubbingIdsRef = useRef<Set<string>>(new Set());
 
   const pumpScanQueue = useCallback(() => {
     const MAX_CONCURRENT_SCANS = 2;
@@ -158,10 +162,11 @@ export default function AiMetadataCleanerTool({
   }, []);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
     scanEpochRef.current++;
     scanQueueRef.current = [];
     scanAbortRef.current.abort();
-    for (const item of itemsRef.current) URL.revokeObjectURL(item.url);
+    for (const item of itemsRef.current) revokeThumbUrl(item.thumbUrl);
   });
 
   const addFiles = useCallback(
@@ -171,10 +176,11 @@ export default function AiMetadataCleanerTool({
       );
       if (valid.length === 0) return;
 
+      const epoch = scanEpochRef.current;
       const created: AiImageItem[] = valid.map((file) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
-        url: URL.createObjectURL(file),
+        thumbUrl: '',
         scanning: true,
         report: null,
         scrubbing: false,
@@ -183,7 +189,36 @@ export default function AiMetadataCleanerTool({
       setItems((prev) => [...prev, ...created]);
       setSelectedId((prev) => prev ?? created[0].id);
 
-      const epoch = scanEpochRef.current;
+      void createDownscaledThumbsChunked(
+        created.map((c) => ({ id: c.id, file: c.file })),
+        (chunk) => {
+          if (unmountedRef.current || epoch !== scanEpochRef.current) {
+            for (const r of chunk) revokeThumbUrl(r.thumbUrl);
+            return;
+          }
+          const byId = new Map<string, string>();
+          for (const r of chunk) {
+            if (removedIdsRef.current.has(r.id)) {
+              revokeThumbUrl(r.thumbUrl);
+            } else {
+              byId.set(r.id, r.thumbUrl);
+            }
+          }
+          if (byId.size === 0) return;
+          setItems((prev) =>
+            prev.map((i) => {
+              const u = byId.get(i.id);
+              return u !== undefined ? { ...i, thumbUrl: u } : i;
+            })
+          );
+        },
+        {
+          maxSide: 192,
+          chunkSize: 4,
+          isCancelled: () => unmountedRef.current || epoch !== scanEpochRef.current,
+        }
+      );
+
       for (const entry of created) {
         scanQueueRef.current.push({ id: entry.id, file: entry.file, epoch });
       }
@@ -217,9 +252,11 @@ export default function AiMetadataCleanerTool({
 
   const scrubItem = async (id: string) => {
     const target = itemsRef.current.find((i) => i.id === id);
-    if (!target?.report || target.scrubbing) return;
+    if (!target?.report || target.scrubbing || scrubbingIdsRef.current.has(id)) return;
     const runMode = mode;
     const runFlatten = effectiveFlatten;
+    const epoch = scanEpochRef.current;
+    scrubbingIdsRef.current.add(id);
     setItems((prev) =>
       prev.map((i) => (i.id === id ? { ...i, scrubbing: true, error: undefined } : i))
     );
@@ -227,6 +264,9 @@ export default function AiMetadataCleanerTool({
     try {
       const scrubbed = await cleanImage(target.file, target.report, runMode, runFlatten);
       const postReport = await inspectAiImageMetadata(scrubbed.blob, target.file.name);
+      if (unmountedRef.current || epoch !== scanEpochRef.current || removedIdsRef.current.has(id)) {
+        return;
+      }
       setItems((prev) =>
         prev.map((i) =>
           i.id === id
@@ -243,6 +283,9 @@ export default function AiMetadataCleanerTool({
         )
       );
     } catch (err) {
+      if (unmountedRef.current || epoch !== scanEpochRef.current || removedIdsRef.current.has(id)) {
+        return;
+      }
       const reason = err instanceof Error ? err.message : '';
       const msg =
         reason === 'ANIMATED_IMAGE'
@@ -263,6 +306,8 @@ export default function AiMetadataCleanerTool({
       setItems((prev) =>
         prev.map((i) => (i.id === id ? { ...i, scrubbing: false, error: msg } : i))
       );
+    } finally {
+      scrubbingIdsRef.current.delete(id);
     }
   };
 
@@ -270,13 +315,17 @@ export default function AiMetadataCleanerTool({
     if (batchScrubbing) return;
     setBatchScrubbing(true);
     try {
-      for (const item of itemsRef.current) {
-        if (item.report && !isFreshResult(item)) {
-          await scrubItem(item.id);
-        }
-      }
+      const targetIds = itemsRef.current
+        .filter((item) => item.report && !isFreshResult(item))
+        .map((item) => item.id);
+      // Standard mode runs 2-3x parallel on Desktop; Deep/Strong pixel worker stays serialized (1)
+      const concurrency = getBatchConcurrency(mode !== 'standard');
+      await runBoundedPool(targetIds, concurrency, async (id) => {
+        if (unmountedRef.current) return;
+        await scrubItem(id);
+      });
     } finally {
-      setBatchScrubbing(false);
+      if (!unmountedRef.current) setBatchScrubbing(false);
     }
   };
 
@@ -374,7 +423,7 @@ export default function AiMetadataCleanerTool({
       if (selectedId === id) setSelectedId(next[0]?.id ?? null);
       return next;
     });
-    if (target) window.setTimeout(() => URL.revokeObjectURL(target.url), 200);
+    if (target) window.setTimeout(() => revokeThumbUrl(target.thumbUrl), 200);
   };
 
   const clearAll = () => {
@@ -384,7 +433,7 @@ export default function AiMetadataCleanerTool({
     removedIdsRef.current.clear();
     scanAbortRef.current.abort();
     scanAbortRef.current = new AbortController();
-    for (const i of itemsRef.current) URL.revokeObjectURL(i.url);
+    for (const i of itemsRef.current) revokeThumbUrl(i.thumbUrl);
     setItems([]);
     setSelectedId(null);
   };
@@ -472,11 +521,15 @@ export default function AiMetadataCleanerTool({
             {/* Top File Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
-                <img
-                  src={selected.url}
-                  alt=""
-                  className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 object-cover dark:border-white/10"
-                />
+                {selected.thumbUrl ? (
+                  <img
+                    src={selected.thumbUrl}
+                    alt=""
+                    className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 object-cover dark:border-white/10"
+                  />
+                ) : (
+                  <div className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 bg-slate-200/70 dark:border-white/10 dark:bg-white/10" />
+                )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
@@ -969,7 +1022,11 @@ export default function AiMetadataCleanerTool({
                     : 'border-slate-900/[0.06] bg-well-light/50 dark:border-white/[0.06] dark:bg-well-dark'
                 }`}
               >
-                <img src={item.url} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />
+                {item.thumbUrl ? (
+                  <img src={item.thumbUrl} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />
+                ) : (
+                  <div className="h-9 w-9 shrink-0 rounded-lg bg-slate-200/70 dark:bg-white/10" />
+                )}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                     {item.file.name}

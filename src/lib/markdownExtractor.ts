@@ -11,8 +11,8 @@ export interface MarkdownExtractOptions {
   locale?: 'zh' | 'en';
   /** Optional 1-based inclusive PDF page range (defaults to all pages, no 15-page cap) */
   pdfPageRange?: { start: number; end: number };
-  /** Mutable cancellation flag checked between PDF pages */
-  signal?: { aborted: boolean };
+  /** Optional AbortSignal forwarded to mid-page OCR and checked between PDF pages/steps */
+  signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
   /** Called immediately after each PDF page completes for real-time page-by-page streaming */
   onPartialMarkdown?: (partialMarkdown: string, completedPages: number, totalPages: number) => void;
@@ -239,6 +239,7 @@ async function extractPdfToMarkdown(
       }
 
       // If page appears to be a scanned image and OCR fallback is enabled (no 15-page cap!)
+      let abortedDuringOcr = false;
       if (pageText.replace(/\s+/g, '').length < 12 && options.enableOcr) {
         if (options.signal?.aborted) {
           warnings.push(stoppedMsg(completedCount, targetCount));
@@ -247,18 +248,38 @@ async function extractPdfToMarkdown(
         usedOcr = true;
         const { canvas } = await renderPdfPageToCanvas(doc, p, 1.6, 1500);
         try {
-          const res = await runPaddleOcrOnCanvas(canvas, 0.45, (pct) => {
-            if (options.signal?.aborted) return;
-            const overall = Math.round(((idx + pct / 100) / Math.max(1, targetCount)) * 96);
-            options.onProgress?.(overall, `OCR ${p}/${endPage}`);
-          });
-          if (res.text.trim()) {
-            pageText = res.text.trim();
+          if (options.signal?.aborted) {
+            abortedDuringOcr = true;
+          } else {
+            const res = await runPaddleOcrOnCanvas(
+              canvas,
+              0.45,
+              (pct) => {
+                if (options.signal?.aborted) return;
+                const overall = Math.round(((idx + pct / 100) / Math.max(1, targetCount)) * 96);
+                options.onProgress?.(overall, `OCR ${p}/${endPage}`);
+              },
+              { signal: options.signal }
+            );
+            if (res.text.trim()) {
+              pageText = res.text.trim();
+            }
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            abortedDuringOcr = true;
+          } else {
+            throw err;
           }
         } finally {
           canvas.width = 0;
           canvas.height = 0;
         }
+      }
+
+      if (abortedDuringOcr) {
+        warnings.push(stoppedMsg(completedCount, targetCount));
+        break;
       }
 
       if (pageText) {
@@ -1025,9 +1046,18 @@ async function extractImageToMarkdown(
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-    const res = await runPaddleOcrOnCanvas(canvas, 0.45, (pct, stage) => {
-      options.onProgress?.(pct, stage);
-    });
+    if (options.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    const res = await runPaddleOcrOnCanvas(
+      canvas,
+      0.45,
+      (pct, stage) => {
+        if (options.signal?.aborted) return;
+        options.onProgress?.(pct, stage);
+      },
+      { signal: options.signal }
+    );
     return res.text.trim();
   } finally {
     URL.revokeObjectURL(url);

@@ -58,6 +58,8 @@ import { ProgressBar } from '../../components/ProgressBar';
 import { SaveToLocalButton } from '../../components/MobileSaveToVaultButton';
 import { requestOpenSettings } from '../../components/SettingsModal';
 import { downloadBlob, formatBytes } from '../../lib/format';
+import { createDownscaledThumb, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 import {
   buildBatchFolderName,
   uniqueOutputNames,
@@ -112,7 +114,7 @@ import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles'
 interface QueueItem {
   id: string;
   file: File;
-  sourceUrl: string;
+  thumbUrl: string;
   animated?: boolean;
   width?: number;
   height?: number;
@@ -247,6 +249,8 @@ export default function BatchImageWorkflowTool({
 
   // Live preview state + heavy ML/CV cache
   const heavyCacheRef = useRef<Map<string, Blob>>(new Map());
+  const [selectedSourceUrl, setSelectedSourceUrl] = useState<string | null>(null);
+  const selectedSourceUrlRef = useRef<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const previewUrlRef = useRef<string | null>(null);
   const [previewInfo, setPreviewInfo] = useState<{
@@ -269,11 +273,14 @@ export default function BatchImageWorkflowTool({
   const [runStageText, setRunStageText] = useState('');
   const [lastRunSig, setLastRunSig] = useState<string | null>(null);
   const cancelRef = useRef(false);
+  const batchAbortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   runningRef.current = running;
   const zippingRef = useRef(false);
   zippingRef.current = zipping;
   const queueEpochRef = useRef(0);
+  const unmountedRef = useRef(false);
+  const removedIdsRef = useRef<Set<string>>(new Set());
   const lastPreviewItemIdRef = useRef<string | null>(null);
   const [batchFolderName, setBatchFolderName] = useState<string>(() =>
     buildBatchFolderName('批处理')
@@ -296,12 +303,15 @@ export default function BatchImageWorkflowTool({
   }, []);
 
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
     queueEpochRef.current++;
     cancelRef.current = true;
+    batchAbortRef.current?.abort();
     runningRef.current = false;
     for (const item of itemsRef.current) {
-      URL.revokeObjectURL(item.sourceUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
+    if (selectedSourceUrlRef.current) URL.revokeObjectURL(selectedSourceUrlRef.current);
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
     heavyCacheRef.current.clear();
   });
@@ -315,22 +325,77 @@ export default function BatchImageWorkflowTool({
     const created: QueueItem[] = valid.map((file, idx) => ({
       id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
       file,
-      sourceUrl: URL.createObjectURL(file),
+      thumbUrl: '',
       status: 'idle',
     }));
 
     const epoch = queueEpochRef.current;
     setAllowFlatten(false);
     setAllowSkipLargeStego(false);
-    // Bound concurrent header reads even when a large folder is dropped.
+    // Bound concurrent header & 192px thumbnail reads in small yielded chunks so 50+ photos
+    // never decode full-res queue bitmaps or trigger 50 cascading <img onLoad> re-renders.
     void (async () => {
-      for (let i = 0; i < created.length; i += 8) {
-        if (queueEpochRef.current !== epoch) break;
-        const group = created.slice(i, i + 8);
-        const flags = new Map(await Promise.all(group.map(async item =>
-          [item.id, await hasAnimation(item.file)] as const)));
-        if (queueEpochRef.current !== epoch) break;
-        setItems(prev => prev.map(item => flags.has(item.id) ? { ...item, animated: flags.get(item.id) } : item));
+      const CHUNK_SIZE = 4;
+      for (let i = 0; i < created.length; i += CHUNK_SIZE) {
+        if (unmountedRef.current || queueEpochRef.current !== epoch) break;
+        const group = created.slice(i, i + CHUNK_SIZE);
+        const batchData = new Map<
+          string,
+          { animated: boolean; thumbUrl: string; width: number; height: number }
+        >();
+
+        for (const item of group) {
+          if (unmountedRef.current || queueEpochRef.current !== epoch) break;
+          if (removedIdsRef.current.has(item.id)) continue;
+          const [animated, thumb] = await Promise.all([
+            hasAnimation(item.file),
+            createDownscaledThumb(item.file, 192),
+          ]);
+          if (
+            unmountedRef.current ||
+            queueEpochRef.current !== epoch ||
+            removedIdsRef.current.has(item.id)
+          ) {
+            revokeThumbUrl(thumb.thumbUrl);
+            continue;
+          }
+          // If decode failed completely, revoke fallback URL and mark unreadable (0x0)
+          if (thumb.isFallback && thumb.width === 0) {
+            revokeThumbUrl(thumb.thumbUrl);
+            batchData.set(item.id, { animated, thumbUrl: '', width: 0, height: 0 });
+          } else {
+            batchData.set(item.id, {
+              animated,
+              thumbUrl: thumb.thumbUrl,
+              width: thumb.width,
+              height: thumb.height,
+            });
+          }
+        }
+
+        if (unmountedRef.current || queueEpochRef.current !== epoch) {
+          for (const entry of batchData.values()) revokeThumbUrl(entry.thumbUrl);
+          break;
+        }
+        if (batchData.size > 0) {
+          setItems((prev) =>
+            prev.map((item) => {
+              const info = batchData.get(item.id);
+              return info
+                ? {
+                    ...item,
+                    animated: info.animated,
+                    thumbUrl: info.thumbUrl,
+                    width: info.width,
+                    height: info.height,
+                  }
+                : item;
+            })
+          );
+        }
+        if (i + CHUNK_SIZE < created.length) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
       }
     })();
     setItems((prev) => {
@@ -360,11 +425,12 @@ export default function BatchImageWorkflowTool({
   }, [addFiles]);
 
   const removeItem = useCallback((id: string) => {
+    removedIdsRef.current.add(id);
     const current = itemsRef.current;
     const target = current.find((i) => i.id === id);
     const next = current.filter((i) => i.id !== id);
     if (target) {
-      URL.revokeObjectURL(target.sourceUrl);
+      revokeThumbUrl(target.thumbUrl);
     }
     for (const key of Array.from(heavyCacheRef.current.keys())) {
       if (key.includes(id)) {
@@ -378,19 +444,25 @@ export default function BatchImageWorkflowTool({
 
   const clearAllItems = useCallback(() => {
     queueEpochRef.current++;
+    removedIdsRef.current.clear();
     for (const item of itemsRef.current) {
-      URL.revokeObjectURL(item.sourceUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
     heavyCacheRef.current.clear();
     setItems([]);
     setSelectedId(null);
     setAllowFlatten(false);
     setAllowSkipLargeStego(false);
+    if (selectedSourceUrlRef.current) {
+      URL.revokeObjectURL(selectedSourceUrlRef.current);
+      selectedSourceUrlRef.current = null;
+    }
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
     }
     lastPreviewItemIdRef.current = null;
+    setSelectedSourceUrl(null);
     setPreviewUrl(null);
     setPreviewInfo(null);
     setLastRunSig(null);
@@ -400,6 +472,25 @@ export default function BatchImageWorkflowTool({
     () => items.find((i) => i.id === selectedId) || items[0] || null,
     [items, selectedId]
   );
+
+  // Lazily keep full-res object URL ONLY for the single selected preview / BeforeAfterSlider
+  useEffect(() => {
+    const file = selectedItem?.file;
+    if (!file) {
+      if (selectedSourceUrlRef.current) {
+        const old = selectedSourceUrlRef.current;
+        selectedSourceUrlRef.current = null;
+        setTimeout(() => URL.revokeObjectURL(old), 200);
+      }
+      setSelectedSourceUrl(null);
+      return;
+    }
+    const nextUrl = URL.createObjectURL(file);
+    const old = selectedSourceUrlRef.current;
+    selectedSourceUrlRef.current = nextUrl;
+    setSelectedSourceUrl(nextUrl);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 200);
+  }, [selectedItem?.id, selectedItem?.file]);
 
   // Pipeline manipulation
   const addStep = useCallback(
@@ -759,11 +850,13 @@ export default function BatchImageWorkflowTool({
     setPreviewNonce((n) => n + 1);
   }, []);
 
-  // Run batch across all queued files
+  // Run batch across all queued files (bounded Desktop multi-core parallelism; serialized on mobile or heavy AI/CV steps)
   const handleRunBatch = useCallback(async (resume = false) => {
     if (runningRef.current || zippingRef.current || checking || !readyCount || itemsRef.current.length === 0) return;
     runningRef.current = true;
     cancelRef.current = false;
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
     setRunning(true);
     setProgress(0);
     setRunStageText('');
@@ -782,65 +875,94 @@ export default function BatchImageWorkflowTool({
       ? { ...item, status: 'idle', limitMissed: false, output: undefined, error: undefined }
       : item));
 
+    const hasHeavyActive = work.some(({ idx }) => plans[idx]?.ready && workflowHasHeavySteps(plans[idx].active));
+    const concurrency = getBatchConcurrency(hasHeavyActive);
+    let completedCount = 0;
+
     try {
-      for (let pos = 0; pos < total; pos++) {
-        if (cancelRef.current) break;
-        const { item, idx } = work[pos];
-        const plan = plans[idx];
-        if (!plan.ready) {
-          setItems(prev => prev.map(x => x.id === item.id ? {
-            ...x, status: item.width ? 'skipped' : 'error',
-            error: item.width ? undefined : (zh ? '无法读取图片' : 'Cannot read image'),
-          } : x));
-          setProgress(Math.round(((pos + 1) / total) * 100));
-          continue;
-        }
-        setItems((prev) =>
-          prev.map((x) => (x.id === item.id ? { ...x, status: 'processing', error: undefined } : x))
-        );
-
-        try {
-          const output = await runImageWorkflowOnFile(item.file, idx, plan.active, {
-            heavyCache: heavyCacheRef.current,
-            fileKey: item.id,
-            skipUncachedHeavy: false,
-            allowSkipLargeStego,
-            locale,
-            onStepProgress: (msg, stepPct) => {
-              setRunStageText(msg);
-              if (typeof stepPct === 'number') {
-                const frac = Math.max(0, Math.min(0.99, stepPct / 100));
-                setProgress(Math.max(1, Math.min(99, Math.round(((pos + frac) / total) * 100))));
-              }
-            },
-          });
-          if (output.filename === plan.name) output.filename = plan.filename;
-          if (cancelRef.current && !runningRef.current) break;
+      await runBoundedPool(
+        work,
+        concurrency,
+        async ({ item, idx }, pos) => {
+          if (cancelRef.current || controller.signal.aborted || unmountedRef.current) return;
+          const plan = plans[idx];
+          if (!plan.ready) {
+            setItems(prev => prev.map(x => x.id === item.id ? {
+              ...x, status: item.width ? 'skipped' : 'error',
+              error: item.width ? undefined : (zh ? '无法读取图片' : 'Cannot read image'),
+            } : x));
+            completedCount++;
+            setProgress(Math.round((completedCount / total) * 100));
+            return;
+          }
           setItems((prev) =>
-            prev.map((x) =>
-              x.id === item.id ? { ...x, status: 'done', output } : x
-            )
+            prev.map((x) => (x.id === item.id ? { ...x, status: 'processing', error: undefined } : x))
           );
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          const msg = reason === 'SIZE_LIMIT_UNREACHABLE'
-            ? (zh ? '无法压到指定体积，请提高上限或改用其他格式' : 'Size limit unreachable. Raise the limit or change format.')
-            : reason === 'ANIMATED_IMAGE'
-              ? (zh ? '带旋转方向的动图暂不支持保留动画清理，请勾选允许导出为静态图或改用仅重命名。' : 'Rotated animated images cannot preserve animation during metadata stripping. Enable still-image export or rename only.')
-              : reason;
-          setItems((prev) =>
-            prev.map((x) => (x.id === item.id ? { ...x, status: 'error', error: msg, limitMissed: reason === 'SIZE_LIMIT_UNREACHABLE' } : x))
-          );
-        }
 
-        setProgress(Math.round(((pos + 1) / total) * 100));
+          try {
+            const output = await runImageWorkflowOnFile(item.file, idx, plan.active, {
+              heavyCache: heavyCacheRef.current,
+              fileKey: item.id,
+              skipUncachedHeavy: false,
+              allowSkipLargeStego,
+              locale,
+              onStepProgress: (msg, stepPct) => {
+                if (unmountedRef.current) return;
+                setRunStageText(msg);
+                if (concurrency === 1 && typeof stepPct === 'number') {
+                  const frac = Math.max(0, Math.min(0.99, stepPct / 100));
+                  setProgress(Math.max(1, Math.min(99, Math.round(((pos + frac) / total) * 100))));
+                }
+              },
+            });
+            if (output.filename === plan.name) output.filename = plan.filename;
+            if (unmountedRef.current || (cancelRef.current && !runningRef.current)) return;
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === item.id ? { ...x, status: 'done', output } : x
+              )
+            );
+          } catch (err) {
+            if (unmountedRef.current) return;
+            const reason = err instanceof Error ? err.message : String(err);
+            const msg = reason === 'SIZE_LIMIT_UNREACHABLE'
+              ? (zh ? '无法压到指定体积，请提高上限或改用其他格式' : 'Size limit unreachable. Raise the limit or change format.')
+              : reason === 'ANIMATED_IMAGE'
+                ? (zh ? '带旋转方向的动图暂不支持保留动画清理，请勾选允许导出为静态图或改用仅重命名。' : 'Rotated animated images cannot preserve animation during metadata stripping. Enable still-image export or rename only.')
+                : reason;
+            setItems((prev) =>
+              prev.map((x) => (x.id === item.id ? { ...x, status: 'error', error: msg, limitMissed: reason === 'SIZE_LIMIT_UNREACHABLE' } : x))
+            );
+          }
+
+          if (!unmountedRef.current) {
+            completedCount++;
+            setProgress(Math.round((completedCount / total) * 100));
+          }
+        },
+        controller.signal
+      );
+
+      if (!unmountedRef.current) {
+        setLastRunSig(currentRunSig);
       }
-
-      setLastRunSig(currentRunSig);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (!unmountedRef.current) {
+          setLastRunSig(currentRunSig);
+        }
+      } else {
+        throw err;
+      }
     } finally {
+      if (batchAbortRef.current === controller) {
+        batchAbortRef.current = null;
+      }
       runningRef.current = false;
-      setRunning(false);
-      setRunStageText('');
+      if (!unmountedRef.current) {
+        setRunning(false);
+        setRunStageText('');
+      }
     }
   }, [items, checking, readyCount, plans, currentRunSig, allowSkipLargeStego, locale, zh, workflowName, activeWorkflowId, touchWorkflowInList]);
 
@@ -1619,8 +1741,8 @@ export default function BatchImageWorkflowTool({
                   )}
 
                   <div className="checkerboard relative flex min-h-[200px] max-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.06] p-2.5 dark:border-white/[0.06]">
-                    {previewUrl && compare ? (
-                      <BeforeAfterSlider beforeSrc={selectedItem.sourceUrl} afterSrc={previewUrl}
+                    {previewUrl && compare && selectedSourceUrl ? (
+                      <BeforeAfterSlider beforeSrc={selectedSourceUrl} afterSrc={previewUrl}
                         beforeLabel={zh ? '原图' : 'Original'} afterLabel={zh ? '效果' : 'Result'} className="max-h-[270px]"/>
                     ) : previewUrl ? (
                       <img
@@ -1628,13 +1750,13 @@ export default function BatchImageWorkflowTool({
                         alt={selectedItem.file.name}
                         className="max-h-[280px] max-w-full rounded-md object-contain shadow-sm"
                       />
-                    ) : (
+                    ) : (selectedSourceUrl || selectedItem.thumbUrl) ? (
                       <img
-                        src={selectedItem.sourceUrl}
+                        src={selectedSourceUrl || selectedItem.thumbUrl}
                         alt={selectedItem.file.name}
                         className="max-h-[280px] max-w-full rounded-md object-contain opacity-65"
                       />
-                    )}
+                    ) : null}
                     {previewLoading && (
                       <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-white/55 backdrop-blur-[1px] dark:bg-slate-950/55">
                         <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-blue-400" />
@@ -1716,16 +1838,15 @@ export default function BatchImageWorkflowTool({
                             : 'border-slate-900/[0.06] bg-well-light/50 hover:bg-well-light dark:border-white/[0.06] dark:bg-well-dark/50'
                         }`}
                       >
-                        <img
-                          src={item.sourceUrl}
-                          onLoad={e => {
-                            const { naturalWidth: width, naturalHeight: height } = e.currentTarget;
-                            setItems(prev => prev.map(x => x.id === item.id ? { ...x, width, height } : x));
-                          }}
-                          onError={() => setItems(prev => prev.map(x => x.id === item.id ? { ...x, width: 0, height: 0 } : x))}
-                          alt={item.file.name}
-                          className="h-10 w-10 shrink-0 rounded-lg border border-slate-900/10 object-cover dark:border-white/10"
-                        />
+                        {item.thumbUrl ? (
+                          <img
+                            src={item.thumbUrl}
+                            alt={item.file.name}
+                            className="h-10 w-10 shrink-0 rounded-lg border border-slate-900/10 object-cover dark:border-white/10"
+                          />
+                        ) : (
+                          <div className="h-10 w-10 shrink-0 rounded-lg border border-slate-900/10 bg-slate-200/70 dark:border-white/10 dark:bg-white/10" />
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                             {expectedName}
@@ -1870,6 +1991,7 @@ export default function BatchImageWorkflowTool({
                       type="button"
                       onClick={() => {
                         cancelRef.current = true;
+                        batchAbortRef.current?.abort();
                       }}
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
                     >
@@ -2050,7 +2172,7 @@ export default function BatchImageWorkflowTool({
               (running ? 'bg-rose-600' : hasDownloadableResults ? 'bg-emerald-600' : 'bg-blue-600')}
             onClick={() => {
               if (!items.length) return uploadSection.current?.querySelector<HTMLInputElement>('input[type=file]')?.click();
-              if (running) { cancelRef.current = true; return; }
+              if (running) { cancelRef.current = true; batchAbortRef.current?.abort(); return; }
               if (hasResults) return goTo(actionSection.current);
               if (mobileNeedsReview) {
                 return goTo(preflightSection.current);

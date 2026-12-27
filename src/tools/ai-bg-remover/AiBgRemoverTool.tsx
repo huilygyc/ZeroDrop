@@ -22,6 +22,7 @@ import {
   formatBytes,
   getBaseName,
 } from '../../lib/format';
+import { createDownscaledThumbsChunked, revokeThumbUrl } from '../../lib/thumbnail';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
@@ -29,12 +30,40 @@ import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
+// Minimal valid WebAssembly SIMD probe (Android 7-9 / Chrome < 91 WebViews return false)
+const WASM_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0,
+  1, 5, 1, 96, 0, 1, 123,
+  3, 2, 1, 0,
+  10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+let cachedSimdSupport: boolean | null = null;
+function supportsWasmSimd(): boolean {
+  if (cachedSimdSupport !== null) return cachedSimdSupport;
+  try {
+    cachedSimdSupport =
+      typeof WebAssembly !== 'undefined' &&
+      typeof WebAssembly.validate === 'function' &&
+      WebAssembly.validate(WASM_SIMD_PROBE);
+  } catch {
+    cachedSimdSupport = false;
+  }
+  return cachedSimdSupport;
+}
+
+function getNoSimdMessage(locale: 'zh' | 'en'): string {
+  return locale === 'zh'
+    ? '当前浏览器或旧版 Android WebView（Android 7–9 / Chrome < 91）不支持 WebAssembly SIMD，无法在本地运行 AI 抠图模型。请升级系统 Android System WebView，或在 Chrome 91+ / 桌面端中使用。'
+    : 'This browser or older Android WebView (Android 7–9 / Chrome < 91) lacks WebAssembly SIMD support required by the local AI cutout model. Please update Android System WebView or use Chrome 91+ / Desktop.';
+}
+
 type BgMode = 'transparent' | 'solid' | 'gradient';
 
 interface CutoutItem {
   id: string;
   file: File;
-  sourceUrl: string;
+  thumbUrl: string;
   cutoutBlob: Blob | null;
   status: 'queued' | 'processing' | 'done' | 'error';
   progress: number;
@@ -166,18 +195,26 @@ export default function AiBgRemoverTool({
   const [preloadedReady, setPreloadedReady] = useState(false);
   const [preloadError, setPreloadError] = useState<string | null>(null);
 
+  const wasmSimdSupported = useMemo(() => supportsWasmSimd(), []);
+  const [selectedSourceUrl, setSelectedSourceUrl] = useState<string | null>(null);
+  const selectedSourceUrlRef = useRef<string | null>(null);
+
   const itemsRef = useRef<CutoutItem[]>([]);
   itemsRef.current = items;
   const unmountedRef = useRef(false);
+  const sessionEpochRef = useRef(0);
+  const removedIdsRef = useRef<Set<string>>(new Set());
   const composedUrlRef = useRef<string | null>(null);
   const processingLockRef = useRef(false);
   const addInputRef = useRef<HTMLInputElement>(null);
 
   useUnmountCleanup(() => {
     unmountedRef.current = true;
+    sessionEpochRef.current += 1;
     for (const item of itemsRef.current) {
-      URL.revokeObjectURL(item.sourceUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
+    if (selectedSourceUrlRef.current) URL.revokeObjectURL(selectedSourceUrlRef.current);
     if (composedUrlRef.current) URL.revokeObjectURL(composedUrlRef.current);
   });
 
@@ -193,6 +230,14 @@ export default function AiBgRemoverTool({
       };
 
       try {
+        if (!supportsWasmSimd()) {
+          const msg = getNoSimdMessage(locale);
+          updateItemsSync((prev) =>
+            prev.map((i) => (i.status === 'queued' ? { ...i, status: 'error', error: msg } : i))
+          );
+          return;
+        }
+
         const { removeBackground } = await import('@imgly/background-removal');
 
         while (!unmountedRef.current) {
@@ -253,7 +298,7 @@ export default function AiBgRemoverTool({
         processingLockRef.current = false;
       }
     },
-    [t.common.aiModelLoading, t.tools.aiBgRemover.rerunning]
+    [locale, t.common.aiModelLoading, t.tools.aiBgRemover.rerunning]
   );
 
   const addFiles = useCallback(
@@ -263,10 +308,11 @@ export default function AiBgRemoverTool({
       );
       if (valid.length === 0) return;
 
+      const epoch = sessionEpochRef.current;
       const created: CutoutItem[] = valid.map((file) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
-        sourceUrl: URL.createObjectURL(file),
+        thumbUrl: '',
         cutoutBlob: null,
         status: 'queued',
         progress: 0,
@@ -279,6 +325,38 @@ export default function AiBgRemoverTool({
         return next;
       });
       setSelectedId((prev) => prev ?? created[0].id);
+
+      void createDownscaledThumbsChunked(
+        created.map((c) => ({ id: c.id, file: c.file })),
+        (chunk) => {
+          if (unmountedRef.current || epoch !== sessionEpochRef.current) {
+            for (const r of chunk) revokeThumbUrl(r.thumbUrl);
+            return;
+          }
+          const byId = new Map<string, string>();
+          for (const r of chunk) {
+            if (removedIdsRef.current.has(r.id)) {
+              revokeThumbUrl(r.thumbUrl);
+            } else {
+              byId.set(r.id, r.thumbUrl);
+            }
+          }
+          if (byId.size === 0) return;
+          setItems((prev) => {
+            const next = prev.map((item) => {
+              const url = byId.get(item.id);
+              return url !== undefined ? { ...item, thumbUrl: url } : item;
+            });
+            itemsRef.current = next;
+            return next;
+          });
+        },
+        {
+          maxSide: 192,
+          chunkSize: 4,
+          isCancelled: () => unmountedRef.current || epoch !== sessionEpochRef.current,
+        }
+      );
 
       setTimeout(() => {
         void processQueue(modelVariant);
@@ -308,6 +386,25 @@ export default function AiBgRemoverTool({
     () => items.find((i) => i.id === selectedId) ?? items[0] ?? null,
     [items, selectedId]
   );
+
+  // Lazily keep full-res object URL ONLY for the single selected item (BeforeAfterSlider / main preview)
+  useEffect(() => {
+    const file = selectedItem?.file;
+    if (!file) {
+      if (selectedSourceUrlRef.current) {
+        const old = selectedSourceUrlRef.current;
+        selectedSourceUrlRef.current = null;
+        setTimeout(() => URL.revokeObjectURL(old), 200);
+      }
+      setSelectedSourceUrl(null);
+      return;
+    }
+    const nextUrl = URL.createObjectURL(file);
+    const old = selectedSourceUrlRef.current;
+    selectedSourceUrlRef.current = nextUrl;
+    setSelectedSourceUrl(nextUrl);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 200);
+  }, [selectedItem?.id, selectedItem?.file]);
 
   // Composite currently selected cutout with chosen background
   useEffect(() => {
@@ -347,6 +444,10 @@ export default function AiBgRemoverTool({
   }, [selectedItem?.cutoutBlob, bgMode, solidColor, gradientId]);
 
   const handlePreloadModel = async () => {
+    if (!supportsWasmSimd()) {
+      setPreloadError(getNoSimdMessage(locale));
+      return;
+    }
     setPreloading(true);
     setPreloadPct(5);
     setPreloadError(null);
@@ -393,16 +494,23 @@ export default function AiBgRemoverTool({
   };
 
   const removeItem = (id: string) => {
+    removedIdsRef.current.add(id);
     const target = itemsRef.current.find((i) => i.id === id);
     const next = itemsRef.current.filter((i) => i.id !== id);
     itemsRef.current = next;
     setItems(next);
     if (selectedId === id) setSelectedId(next[0]?.id ?? null);
-    if (target) setTimeout(() => URL.revokeObjectURL(target.sourceUrl), 200);
+    if (target) setTimeout(() => revokeThumbUrl(target.thumbUrl), 200);
   };
 
   const handleReset = () => {
-    for (const item of itemsRef.current) URL.revokeObjectURL(item.sourceUrl);
+    sessionEpochRef.current += 1;
+    removedIdsRef.current.clear();
+    for (const item of itemsRef.current) revokeThumbUrl(item.thumbUrl);
+    if (selectedSourceUrlRef.current) {
+      URL.revokeObjectURL(selectedSourceUrlRef.current);
+      selectedSourceUrlRef.current = null;
+    }
     if (composedUrlRef.current) {
       URL.revokeObjectURL(composedUrlRef.current);
       composedUrlRef.current = null;
@@ -410,6 +518,7 @@ export default function AiBgRemoverTool({
     itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
+    setSelectedSourceUrl(null);
     setComposedUrl(null);
     setComposedBlob(null);
   };
@@ -461,6 +570,11 @@ export default function AiBgRemoverTool({
   if (items.length === 0) {
     return (
       <div className="mx-auto max-w-3xl space-y-4">
+        {!wasmSimdSupported && (
+          <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+            {getNoSimdMessage(locale)}
+          </div>
+        )}
         <FileDropArea
           accept="image/png,image/jpeg,image/webp"
           multiple
@@ -574,11 +688,13 @@ export default function AiBgRemoverTool({
 
             {selectedItem.status === 'processing' || selectedItem.status === 'queued' ? (
               <div className="checkerboard relative flex aspect-[16/10] w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] p-6 dark:border-white/[0.08]">
-                <img
-                  src={selectedItem.sourceUrl}
-                  alt=""
-                  className="absolute inset-0 h-full w-full object-contain opacity-25 blur-sm"
-                />
+                {(selectedSourceUrl || selectedItem.thumbUrl) && (
+                  <img
+                    src={selectedSourceUrl || selectedItem.thumbUrl}
+                    alt=""
+                    className="absolute inset-0 h-full w-full object-contain opacity-25 blur-sm"
+                  />
+                )}
                 <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-900/10 bg-white/95 p-5 shadow-xl backdrop-blur-md dark:border-white/10 dark:bg-[#13151A]/95">
                   <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                     <Sparkles className="h-4 w-4 animate-pulse text-blue-600 dark:text-blue-400" />
@@ -607,9 +723,9 @@ export default function AiBgRemoverTool({
                 </p>
               </div>
             ) : composedUrl ? (
-              viewMode === 'split' ? (
+              viewMode === 'split' && selectedSourceUrl ? (
                 <BeforeAfterSlider
-                  beforeSrc={selectedItem.sourceUrl}
+                  beforeSrc={selectedSourceUrl}
                   afterSrc={composedUrl}
                   beforeLabel={t.common.original}
                   afterLabel={locale === 'zh' ? 'AI 抠图' : 'AI Cutout'}
@@ -679,11 +795,15 @@ export default function AiBgRemoverTool({
                     : 'border-slate-900/[0.06] bg-well-light/50 dark:border-white/[0.06] dark:bg-well-dark/60'
                 }`}
               >
-                <img
-                  src={item.sourceUrl}
-                  alt=""
-                  className="h-10 w-10 shrink-0 rounded-lg object-cover"
-                />
+                {item.thumbUrl ? (
+                  <img
+                    src={item.thumbUrl}
+                    alt=""
+                    className="h-10 w-10 shrink-0 rounded-lg object-cover"
+                  />
+                ) : (
+                  <div className="h-10 w-10 shrink-0 rounded-lg bg-slate-200/70 dark:bg-white/10" />
+                )}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                     {item.file.name}

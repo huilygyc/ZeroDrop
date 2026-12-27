@@ -33,6 +33,7 @@ import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumb, revokeThumbUrl } from '../../lib/thumbnail';
 
 type StudioTab = 'convert' | 'crop' | 'stitch' | 'watermark';
 type TargetFmt = 'image/jpeg' | 'image/png' | 'image/webp';
@@ -201,6 +202,7 @@ export default function ImageStudioTool({
   const itemsRef = useRef<BatchImageItem[]>([]);
   itemsRef.current = items;
   const unmountedRef = useRef(false);
+  const batchEpochRef = useRef(0);
   const thumbUrlsRef = useRef<string[]>([]);
   const cropBaseCacheRef = useRef<{
     img: HTMLImageElement;
@@ -213,7 +215,8 @@ export default function ImageStudioTool({
 
   useUnmountCleanup(() => {
     unmountedRef.current = true;
-    for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
+    batchEpochRef.current += 1;
+    for (const u of thumbUrlsRef.current) revokeThumbUrl(u);
     thumbUrlsRef.current = [];
     if (cropBaseCacheRef.current) {
       cropBaseCacheRef.current.canvas.width = 0;
@@ -225,8 +228,8 @@ export default function ImageStudioTool({
 
   const removeBatchItem = useCallback((id: string) => {
     const target = itemsRef.current.find((x) => x.id === id);
-    if (target && target.thumbUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(target.thumbUrl);
+    if (target) {
+      revokeThumbUrl(target.thumbUrl);
       thumbUrlsRef.current = thumbUrlsRef.current.filter((u) => u !== target.thumbUrl);
     }
     decodedItemCacheRef.current.delete(id);
@@ -234,8 +237,9 @@ export default function ImageStudioTool({
   }, []);
 
   const clearBatchItems = useCallback(() => {
+    batchEpochRef.current += 1;
     for (const x of itemsRef.current) {
-      if (x.thumbUrl.startsWith('blob:')) URL.revokeObjectURL(x.thumbUrl);
+      revokeThumbUrl(x.thumbUrl);
     }
     thumbUrlsRef.current = [];
     decodedItemCacheRef.current.clear();
@@ -269,34 +273,50 @@ export default function ImageStudioTool({
         void loadSingleImage(valid[0]);
       }
 
-      const added: BatchImageItem[] = [];
-      for (const f of valid) {
-        if (unmountedRef.current) break;
-        try {
-          const img = await decodeImageEl(f);
-          if (unmountedRef.current) break;
-          const thumbUrl = URL.createObjectURL(f);
-          thumbUrlsRef.current.push(thumbUrl);
-          added.push({
-            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      const epoch = batchEpochRef.current;
+      const CHUNK_SIZE = 4;
+      for (let start = 0; start < valid.length; start += CHUNK_SIZE) {
+        if (unmountedRef.current || epoch !== batchEpochRef.current) return;
+        const slice = valid.slice(start, start + CHUNK_SIZE);
+        const chunkAdded: BatchImageItem[] = [];
+
+        for (let i = 0; i < slice.length; i++) {
+          if (unmountedRef.current || epoch !== batchEpochRef.current) {
+            for (const a of chunkAdded) revokeThumbUrl(a.thumbUrl);
+            return;
+          }
+          const f = slice[i];
+          const thumb = await createDownscaledThumb(f, 192);
+          if (unmountedRef.current || epoch !== batchEpochRef.current) {
+            revokeThumbUrl(thumb.thumbUrl);
+            for (const a of chunkAdded) revokeThumbUrl(a.thumbUrl);
+            return;
+          }
+          if (thumb.isFallback && thumb.width === 0) {
+            revokeThumbUrl(thumb.thumbUrl);
+            continue;
+          }
+          chunkAdded.push({
+            id: `img-${Date.now()}-${start + i}-${Math.random().toString(36).slice(2, 6)}`,
             file: f,
-            thumbUrl,
-            width: img.naturalWidth || img.width,
-            height: img.naturalHeight || img.height,
+            thumbUrl: thumb.thumbUrl,
+            width: thumb.width,
+            height: thumb.height,
             outBlob: null,
           });
-        } catch {
-          // skip unreadable file
         }
-      }
-      if (unmountedRef.current) {
-        for (const a of added) {
-          URL.revokeObjectURL(a.thumbUrl);
+
+        if (unmountedRef.current || epoch !== batchEpochRef.current) {
+          for (const a of chunkAdded) revokeThumbUrl(a.thumbUrl);
+          return;
         }
-        return;
-      }
-      if (added.length > 0) {
-        setItems((prev) => [...prev, ...added]);
+        if (chunkAdded.length > 0) {
+          for (const a of chunkAdded) thumbUrlsRef.current.push(a.thumbUrl);
+          setItems((prev) => [...prev, ...chunkAdded]);
+        }
+        if (start + CHUNK_SIZE < valid.length) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
       }
     },
     [loadSingleImage, singleFile]
