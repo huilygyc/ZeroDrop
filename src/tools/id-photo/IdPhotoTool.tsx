@@ -25,6 +25,28 @@ import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
+// Minimal valid WebAssembly SIMD probe (Android 7-9 / Chrome < 91 WebViews return false)
+const WASM_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0,
+  1, 5, 1, 96, 0, 1, 123,
+  3, 2, 1, 0,
+  10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+let cachedSimdSupport: boolean | null = null;
+function supportsWasmSimd(): boolean {
+  if (cachedSimdSupport !== null) return cachedSimdSupport;
+  try {
+    cachedSimdSupport =
+      typeof WebAssembly !== 'undefined' &&
+      typeof WebAssembly.validate === 'function' &&
+      WebAssembly.validate(WASM_SIMD_PROBE);
+  } catch {
+    cachedSimdSupport = false;
+  }
+  return cachedSimdSupport;
+}
+
 interface IdPreset {
   id: string;
   zh: string;
@@ -347,6 +369,16 @@ export default function IdPhotoTool({
   });
 
   const runAiCutout = useCallback(async (sourceFile: File, seq: number) => {
+    if (!supportsWasmSimd()) {
+      setAiRunning(false);
+      setUseCutout(false);
+      setAiError(
+        locale === 'zh'
+          ? '当前浏览器或旧版 Android WebView（Android 7–9 / Chrome < 91）不支持 WebAssembly SIMD，已自动切换为原图裁剪模式。您仍可正常调整规格尺寸、导出单张照与 6 寸冲印排版（升级 Android System WebView 后即可使用本地 AI 自动抠图）。'
+          : 'This browser or older Android WebView (Android 7–9 / Chrome < 91) lacks WebAssembly SIMD support. Switched automatically to raw portrait mode — you can still crop, resize, and export 4×6" print sheets (update Android System WebView to enable local AI cutout).'
+      );
+      return;
+    }
     setAiRunning(true);
     setAiProgress(8);
     setAiError(null);

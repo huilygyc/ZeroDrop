@@ -22,6 +22,8 @@ import { downloadBlob, formatBytes, getBaseName, getFileExtension } from '../../
 import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumbsChunked, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 
 interface ParsedExifSummary {
   hasGps: boolean;
@@ -39,7 +41,7 @@ interface ParsedExifSummary {
 interface PhotoItem {
   id: string;
   file: File;
-  url: string;
+  thumbUrl: string;
   scanning: boolean;
   exif: ParsedExifSummary | null;
   scrubbed?: ScrubResult;
@@ -142,7 +144,7 @@ export default function ExifScrubberTool({
     unmountedRef.current = true;
     scanEpochRef.current++;
     scanQueueRef.current = [];
-    for (const item of itemsRef.current) URL.revokeObjectURL(item.url);
+    for (const item of itemsRef.current) revokeThumbUrl(item.thumbUrl);
   });
 
   const pumpScanQueue = useCallback(() => {
@@ -187,7 +189,7 @@ export default function ExifScrubberTool({
       const created: PhotoItem[] = valid.map((file) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
-        url: URL.createObjectURL(file),
+        thumbUrl: '',
         scanning: true,
         exif: null,
         scrubbing: false,
@@ -195,6 +197,36 @@ export default function ExifScrubberTool({
 
       setItems((prev) => [...prev, ...created]);
       setSelectedId((prev) => prev ?? created[0].id);
+
+      void createDownscaledThumbsChunked(
+        created.map((c) => ({ id: c.id, file: c.file })),
+        (chunk) => {
+          if (unmountedRef.current || epoch !== scanEpochRef.current) {
+            for (const r of chunk) revokeThumbUrl(r.thumbUrl);
+            return;
+          }
+          const byId = new Map<string, string>();
+          for (const r of chunk) {
+            if (removedIdsRef.current.has(r.id)) {
+              revokeThumbUrl(r.thumbUrl);
+            } else {
+              byId.set(r.id, r.thumbUrl);
+            }
+          }
+          if (byId.size === 0) return;
+          setItems((prev) =>
+            prev.map((i) => {
+              const u = byId.get(i.id);
+              return u !== undefined ? { ...i, thumbUrl: u } : i;
+            })
+          );
+        },
+        {
+          maxSide: 192,
+          chunkSize: 4,
+          isCancelled: () => unmountedRef.current || epoch !== scanEpochRef.current,
+        }
+      );
 
       for (const entry of created) {
         scanQueueRef.current.push({ id: entry.id, file: entry.file, epoch });
@@ -266,10 +298,10 @@ export default function ExifScrubberTool({
       const ids = itemsRef.current
         .filter((item) => !item.scrubbed && !item.scrubbing)
         .map((item) => item.id);
-      for (const id of ids) {
-        if (unmountedRef.current) break;
+      await runBoundedPool(ids, getBatchConcurrency(false), async (id) => {
+        if (unmountedRef.current) return;
         await scrubItem(id);
-      }
+      });
     } finally {
       if (!unmountedRef.current) setBatchScrubbing(false);
     }
@@ -318,7 +350,7 @@ export default function ExifScrubberTool({
     const next = itemsRef.current.filter((i) => i.id !== id);
     setItems(next);
     if (selectedId === id) setSelectedId(next[0]?.id ?? null);
-    if (target) setTimeout(() => URL.revokeObjectURL(target.url), 200);
+    if (target) setTimeout(() => revokeThumbUrl(target.thumbUrl), 200);
   };
 
   const clearAll = () => {
@@ -326,7 +358,7 @@ export default function ExifScrubberTool({
     scanEpochRef.current++;
     scanQueueRef.current = [];
     removedIdsRef.current.clear();
-    for (const i of itemsRef.current) URL.revokeObjectURL(i.url);
+    for (const i of itemsRef.current) revokeThumbUrl(i.thumbUrl);
     setItems([]);
     setSelectedId(null);
   };
@@ -365,11 +397,15 @@ export default function ExifScrubberTool({
           <div className="zd-panel space-y-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
-                <img
-                  src={selected.url}
-                  alt=""
-                  className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 object-cover dark:border-white/10"
-                />
+                {selected.thumbUrl ? (
+                  <img
+                    src={selected.thumbUrl}
+                    alt=""
+                    className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 object-cover dark:border-white/10"
+                  />
+                ) : (
+                  <div className="h-14 w-14 shrink-0 rounded-xl border border-slate-900/10 bg-slate-200/70 dark:border-white/10 dark:bg-white/10" />
+                )}
                 <div className="min-w-0">
                   <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
                     {selected.file.name}
@@ -605,7 +641,11 @@ export default function ExifScrubberTool({
                     : 'border-slate-900/[0.06] bg-well-light/50 dark:border-white/[0.06] dark:bg-well-dark'
                 }`}
               >
-                <img src={item.url} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />
+                {item.thumbUrl ? (
+                  <img src={item.thumbUrl} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />
+                ) : (
+                  <div className="h-9 w-9 shrink-0 rounded-lg bg-slate-200/70 dark:bg-white/10" />
+                )}
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                     {item.file.name}

@@ -320,7 +320,13 @@ export async function scrubWorkflowPng(file: File): Promise<{
     return { blob: stripped.blob, lossless: true, check: 'animated' };
   }
   const { blob, report } = await run(stripped.blob, 'png', info, 'auto');
-  if (!blob) return { blob: stripped.blob, lossless: true, check: 'no-marker' };
+  if (!blob) {
+    if (info.orientation !== 1) {
+      const baked = await scrubImageMetadata(file);
+      return { blob: baked.blob, lossless: baked.lossless, check: 'no-marker' };
+    }
+    return { blob: stripped.blob, lossless: true, check: 'no-marker' };
+  }
   const verified = await run(blob, 'png', { ...info, orientation: 1 }, 'inspect');
   if (verified.report.signatures.length) throw new Error('PIXEL_FAILED');
   return { blob, lossless: false, check: report.signatures.length ? 'removed' : 'no-marker' };
@@ -341,7 +347,8 @@ export async function cleanImage(
     mode === 'strong' && flatten
   );
   if (!blob) {
-    // Smart Deep mode: no stealth marker and upright -> keep original lossless container
+    // Smart Deep mode: no stealth marker found -> delegate to scrubImageMetadata()
+    // (lossless strip for upright images, format-preserving 0.95 orientation bake for rotated JPEG/WebP/PNG)
     if (mode === 'deep') return scrubImageMetadata(file);
     throw new Error('PIXEL_FAILED');
   }

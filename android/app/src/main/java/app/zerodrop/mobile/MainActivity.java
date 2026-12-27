@@ -157,7 +157,14 @@ public class MainActivity extends BridgeActivity {
         webView.addJavascriptInterface(new Object() {
             @JavascriptInterface
             public void setSystemBarTheme(boolean isDark) {
-                saveThemePreference(isDark);
+                setSystemBarTheme(isDark, true);
+            }
+
+            @JavascriptInterface
+            public void setSystemBarTheme(boolean isDark, boolean persist) {
+                if (persist) {
+                    saveThemePreference(isDark);
+                }
                 runOnUiThread(() -> applySystemBarAppearance(isDark));
             }
 

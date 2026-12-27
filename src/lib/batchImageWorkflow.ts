@@ -1,5 +1,6 @@
 import { savePreference } from '../lib/preferences';
-import UPNG from 'upng-js';
+import { encodeUpngCore } from './compute.worker';
+import { toOwnedArrayBuffer, upngEncodeAsync, WORKER_UNAVAILABLE_ERR } from './computeWorkerClient';
 import { isCompletePng } from './pngIntegrity';
 import { getBaseName, getFileExtension, sanitizeFilename } from './format';
 import { detectImageFormat, scrubImageMetadata } from './metadataScrubber';
@@ -1588,12 +1589,23 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality?: number)
   });
 }
 
-function encodePngQuantized(canvas: HTMLCanvasElement, quality: number): Blob | null {
+async function encodePngQuantizedAsync(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable');
   const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
   const cnum = quality >= 0.96 ? 0 : Math.max(32, Math.min(256, Math.round(quality * 256)));
-  const encoded = UPNG.encode([rgba.buffer], canvas.width, canvas.height, cnum);
+  let encoded: ArrayBuffer;
+  try {
+    encoded = await upngEncodeAsync(rgba, canvas.width, canvas.height, cnum);
+  } catch (err) {
+    if (err instanceof Error && err.message === WORKER_UNAVAILABLE_ERR) {
+      await yieldFrame();
+      const retryRgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      encoded = encodeUpngCore(toOwnedArrayBuffer(retryRgba), canvas.width, canvas.height, cnum);
+    } else {
+      throw err;
+    }
+  }
   if (!isCompletePng(encoded, canvas.width, canvas.height)) return null;
   return new Blob([encoded], { type: 'image/png' });
 }
@@ -1631,7 +1643,7 @@ async function encodeCanvasWithTarget(
       if (mime === 'image/png') {
         if (pngCompress && qv < 0.98) {
           try {
-            const quant = encodePngQuantized(srcCanvas, qv);
+            const quant = await encodePngQuantizedAsync(srcCanvas, qv);
             const raw = await canvasToBlob(srcCanvas, 'image/png');
             return quant && quant.size < raw.size ? quant : raw;
           } catch {
@@ -1654,12 +1666,27 @@ async function encodeCanvasWithTarget(
         for (const cnum of [128, 64, 32, 16]) {
           await yieldFrame();
           try {
-            const encoded = UPNG.encode(
-              [rgba.buffer],
-              srcCanvas.width,
-              srcCanvas.height,
-              cnum
-            );
+            let encoded: ArrayBuffer;
+            try {
+              // Slice a fresh copy so `rgba` stays intact across successive palette probes
+              encoded = await upngEncodeAsync(
+                rgba.slice().buffer,
+                srcCanvas.width,
+                srcCanvas.height,
+                cnum
+              );
+            } catch (err) {
+              if (err instanceof Error && err.message === WORKER_UNAVAILABLE_ERR) {
+                encoded = encodeUpngCore(
+                  rgba.slice().buffer,
+                  srcCanvas.width,
+                  srcCanvas.height,
+                  cnum
+                );
+              } else {
+                throw err;
+              }
+            }
             if (!isCompletePng(encoded, srcCanvas.width, srcCanvas.height)) continue;
             const probe = new Blob([encoded], { type: 'image/png' });
             if (probe.size < best.size) best = probe;
@@ -2003,8 +2030,8 @@ export async function runImageWorkflowOnFile(
         next = applyPrivacyBlurStep(current, step);
       } else if (step.type === 'docEnhance') {
         await yieldFrame();
-        const { applyScanFilter } = await import('./documentScanner');
-        next = applyScanFilter(current, step.filter, step.strength);
+        const { applyScanFilterAsync } = await import('./documentScanner');
+        next = await applyScanFilterAsync(current, step.filter, step.strength, undefined, false);
       } else if (step.type === 'aiBgRemove') {
         const upstreamSig = serializeStepsForCompare(pixelSteps.slice(0, stepIdx));
         const cacheKey = options.fileKey

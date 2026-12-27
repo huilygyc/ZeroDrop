@@ -31,12 +31,13 @@ import { FileDropArea } from '../../components/FileDropArea';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { BeforeAfterSlider } from '../../components/BeforeAfterSlider';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumbsChunked, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 
 interface ImageItem {
   id: string;
   file: File;
-  originalUrl: string;
-  compressedUrl: string | null;
+  thumbUrl: string;
   status: 'idle' | 'compressing' | 'done' | 'error';
   result?: CompressedImageResult;
   error?: string;
@@ -62,6 +63,8 @@ export default function ImageCompressorTool({
   const [maxDimension, setMaxDimension] = useState<number>(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [zipping, setZipping] = useState(false);
+  const [selectedOriginalUrl, setSelectedOriginalUrl] = useState<string | null>(null);
+  const [selectedCompressedUrl, setSelectedCompressedUrl] = useState<string | null>(null);
 
   const itemsRef = useRef<ImageItem[]>([]);
   itemsRef.current = items;
@@ -69,84 +72,119 @@ export default function ImageCompressorTool({
   settingsRef.current = { quality, format, maxDimension };
   const sessionEpochRef = useRef(0);
   const settingsEpochRef = useRef(0);
+  const removedIdsRef = useRef<Set<string>>(new Set());
   const pendingQueueRef = useRef<string[]>([]);
   const drainingRef = useRef(false);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
+  const selectedOriginalUrlRef = useRef<string | null>(null);
+  const selectedCompressedUrlRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // StrictMode-safe cleanup of object URLs on genuine unmount
   useUnmountCleanup(() => {
+    unmountedRef.current = true;
     sessionEpochRef.current += 1;
     pendingQueueRef.current = [];
+    batchAbortRef.current?.abort();
     for (const item of itemsRef.current) {
-      URL.revokeObjectURL(item.originalUrl);
-      if (item.compressedUrl) URL.revokeObjectURL(item.compressedUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
+    if (selectedOriginalUrlRef.current) URL.revokeObjectURL(selectedOriginalUrlRef.current);
+    if (selectedCompressedUrlRef.current) URL.revokeObjectURL(selectedCompressedUrlRef.current);
   });
 
   const drainQueue = useCallback(async () => {
     if (drainingRef.current) return;
     drainingRef.current = true;
     try {
-      while (pendingQueueRef.current.length > 0) {
-        const id = pendingQueueRef.current.shift()!;
+      while (pendingQueueRef.current.length > 0 && !unmountedRef.current) {
+        const batchIds = pendingQueueRef.current.splice(0);
         const sess = sessionEpochRef.current;
         const sett = settingsEpochRef.current;
         const { quality: q, format: fmt, maxDimension: maxDim } = settingsRef.current;
-        const current = itemsRef.current.find((i) => i.id === id);
-        if (!current) continue;
+        const controller = new AbortController();
+        batchAbortRef.current = controller;
 
         try {
-          const result = await compressImageFile(current.file, {
-            quality: q,
-            format: fmt,
-            maxDimension: maxDim || undefined,
-          });
-          if (sessionEpochRef.current !== sess) {
-            break;
-          }
-          if (settingsEpochRef.current !== sett) {
-            continue;
-          }
-          const liveItem = itemsRef.current.find((i) => i.id === id);
-          if (!liveItem) {
-            continue;
-          }
-          const oldUrl = liveItem.compressedUrl ?? null;
-          const nextUrl = URL.createObjectURL(result.blob);
-          setItems((prev) =>
-            prev.map((item) => {
-              if (item.id !== id) return item;
-              return {
-                ...item,
-                status: 'done',
-                result,
-                compressedUrl: nextUrl,
-                error: undefined,
-              };
-            })
+          await runBoundedPool(
+            batchIds,
+            getBatchConcurrency(false),
+            async (id) => {
+              if (
+                unmountedRef.current ||
+                sessionEpochRef.current !== sess ||
+                settingsEpochRef.current !== sett
+              ) {
+                return;
+              }
+              const current = itemsRef.current.find((i) => i.id === id);
+              if (!current) return;
+
+              try {
+                const result = await compressImageFile(current.file, {
+                  quality: q,
+                  format: fmt,
+                  maxDimension: maxDim || undefined,
+                });
+                if (
+                  unmountedRef.current ||
+                  sessionEpochRef.current !== sess ||
+                  settingsEpochRef.current !== sett
+                ) {
+                  return;
+                }
+                if (!itemsRef.current.some((i) => i.id === id)) {
+                  return;
+                }
+                setItems((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          status: 'done',
+                          result,
+                          error: undefined,
+                        }
+                      : item
+                  )
+                );
+              } catch (err) {
+                if (
+                  unmountedRef.current ||
+                  sessionEpochRef.current !== sess ||
+                  settingsEpochRef.current !== sett
+                ) {
+                  return;
+                }
+                setItems((prev) =>
+                  prev.map((item) =>
+                    item.id === id
+                      ? {
+                          ...item,
+                          status: 'error',
+                          error: err instanceof Error ? err.message : String(err),
+                        }
+                      : item
+                  )
+                );
+              }
+            },
+            controller.signal
           );
-          if (oldUrl && oldUrl !== nextUrl) {
-            setTimeout(() => URL.revokeObjectURL(oldUrl), 250);
-          }
         } catch (err) {
-          if (sessionEpochRef.current !== sess) break;
-          if (settingsEpochRef.current !== sett) continue;
-          setItems((prev) =>
-            prev.map((item) =>
-              item.id === id
-                ? {
-                    ...item,
-                    status: 'error',
-                    error: err instanceof Error ? err.message : String(err),
-                  }
-                : item
-            )
-          );
+          if (!(err instanceof DOMException && err.name === 'AbortError')) {
+            throw err;
+          }
+        } finally {
+          if (batchAbortRef.current === controller) {
+            batchAbortRef.current = null;
+          }
         }
       }
     } finally {
       drainingRef.current = false;
-      if (pendingQueueRef.current.length > 0) {
+      if (!unmountedRef.current && pendingQueueRef.current.length > 0) {
         void drainQueue();
       }
     }
@@ -157,6 +195,7 @@ export default function ImageCompressorTool({
       if (targetIds.length === 0) return;
       if (resetForNewSettings) {
         settingsEpochRef.current += 1;
+        batchAbortRef.current?.abort();
         pendingQueueRef.current = [...targetIds];
       } else {
         const queued = new Set(pendingQueueRef.current);
@@ -187,11 +226,11 @@ export default function ImageCompressorTool({
       );
       if (valid.length === 0) return;
 
+      const sess = sessionEpochRef.current;
       const created: ImageItem[] = valid.map((file) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
         file,
-        originalUrl: URL.createObjectURL(file),
-        compressedUrl: null,
+        thumbUrl: '',
         status: 'compressing',
       }));
 
@@ -201,6 +240,38 @@ export default function ImageCompressorTool({
         return next;
       });
       setSelectedId((prev) => prev ?? created[0].id);
+
+      void createDownscaledThumbsChunked(
+        created.map((c) => ({ id: c.id, file: c.file })),
+        (chunk) => {
+          if (unmountedRef.current || sess !== sessionEpochRef.current) {
+            for (const r of chunk) revokeThumbUrl(r.thumbUrl);
+            return;
+          }
+          const byId = new Map<string, string>();
+          for (const r of chunk) {
+            if (removedIdsRef.current.has(r.id)) {
+              revokeThumbUrl(r.thumbUrl);
+            } else {
+              byId.set(r.id, r.thumbUrl);
+            }
+          }
+          if (byId.size === 0) return;
+          setItems((prev) => {
+            const next = prev.map((item) => {
+              const url = byId.get(item.id);
+              return url !== undefined ? { ...item, thumbUrl: url } : item;
+            });
+            itemsRef.current = next;
+            return next;
+          });
+        },
+        {
+          maxSide: 192,
+          chunkSize: 4,
+          isCancelled: () => unmountedRef.current || sess !== sessionEpochRef.current,
+        }
+      );
 
       const newIds = created.map((c) => c.id);
       setTimeout(() => {
@@ -249,6 +320,7 @@ export default function ImageCompressorTool({
   }, [quality, format, maxDimension, enqueueCompression]);
 
   const removeItem = (id: string) => {
+    removedIdsRef.current.add(id);
     pendingQueueRef.current = pendingQueueRef.current.filter((qid) => qid !== id);
     const target = itemsRef.current.find((i) => i.id === id);
     const next = itemsRef.current.filter((i) => i.id !== id);
@@ -259,8 +331,7 @@ export default function ImageCompressorTool({
     }
     if (target) {
       setTimeout(() => {
-        URL.revokeObjectURL(target.originalUrl);
-        if (target.compressedUrl) URL.revokeObjectURL(target.compressedUrl);
+        revokeThumbUrl(target.thumbUrl);
       }, 200);
     }
   };
@@ -268,19 +339,67 @@ export default function ImageCompressorTool({
   const clearAll = () => {
     sessionEpochRef.current += 1;
     pendingQueueRef.current = [];
+    batchAbortRef.current?.abort();
+    removedIdsRef.current.clear();
     for (const item of itemsRef.current) {
-      URL.revokeObjectURL(item.originalUrl);
-      if (item.compressedUrl) URL.revokeObjectURL(item.compressedUrl);
+      revokeThumbUrl(item.thumbUrl);
+    }
+    if (selectedOriginalUrlRef.current) {
+      URL.revokeObjectURL(selectedOriginalUrlRef.current);
+      selectedOriginalUrlRef.current = null;
+    }
+    if (selectedCompressedUrlRef.current) {
+      URL.revokeObjectURL(selectedCompressedUrlRef.current);
+      selectedCompressedUrlRef.current = null;
     }
     itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
+    setSelectedOriginalUrl(null);
+    setSelectedCompressedUrl(null);
   };
 
   const selectedItem = useMemo(
     () => items.find((i) => i.id === selectedId) ?? items[0] ?? null,
     [items, selectedId]
   );
+
+  // Lazily keep full-res Before/After object URLs ONLY for the single selected item
+  useEffect(() => {
+    const file = selectedItem?.file;
+    if (!file) {
+      if (selectedOriginalUrlRef.current) {
+        const old = selectedOriginalUrlRef.current;
+        selectedOriginalUrlRef.current = null;
+        setTimeout(() => URL.revokeObjectURL(old), 200);
+      }
+      setSelectedOriginalUrl(null);
+      return;
+    }
+    const nextUrl = URL.createObjectURL(file);
+    const old = selectedOriginalUrlRef.current;
+    selectedOriginalUrlRef.current = nextUrl;
+    setSelectedOriginalUrl(nextUrl);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 200);
+  }, [selectedItem?.id, selectedItem?.file]);
+
+  useEffect(() => {
+    const blob = selectedItem?.result?.blob;
+    if (!blob) {
+      if (selectedCompressedUrlRef.current) {
+        const old = selectedCompressedUrlRef.current;
+        selectedCompressedUrlRef.current = null;
+        setTimeout(() => URL.revokeObjectURL(old), 200);
+      }
+      setSelectedCompressedUrl(null);
+      return;
+    }
+    const nextUrl = URL.createObjectURL(blob);
+    const old = selectedCompressedUrlRef.current;
+    selectedCompressedUrlRef.current = nextUrl;
+    setSelectedCompressedUrl(nextUrl);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 200);
+  }, [selectedItem?.id, selectedItem?.result?.blob]);
 
   const summary = useMemo(() => {
     const done = items.filter((i) => i.status === 'done' && i.result);
@@ -448,10 +567,10 @@ export default function ImageCompressorTool({
             )}
 
             {/* Split Comparison Canvas */}
-            {selectedItem.compressedUrl && selectedItem.result ? (
+            {selectedCompressedUrl && selectedOriginalUrl && selectedItem.result ? (
               <BeforeAfterSlider
-                beforeSrc={selectedItem.originalUrl}
-                afterSrc={selectedItem.compressedUrl}
+                beforeSrc={selectedOriginalUrl}
+                afterSrc={selectedCompressedUrl}
                 beforeLabel={t.common.before}
                 afterLabel={t.common.after}
                 beforeSublabel={formatBytes(selectedItem.result.originalSize)}
@@ -474,11 +593,13 @@ export default function ImageCompressorTool({
               </div>
             ) : (
               <div className="checkerboard relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08]">
-                <img
-                  src={selectedItem.originalUrl}
-                  alt={selectedItem.file.name}
-                  className="h-full w-full object-contain opacity-60"
-                />
+                {(selectedOriginalUrl || selectedItem.thumbUrl) && (
+                  <img
+                    src={selectedOriginalUrl || selectedItem.thumbUrl}
+                    alt={selectedItem.file.name}
+                    className="h-full w-full object-contain opacity-60"
+                  />
+                )}
                 <div className="absolute inset-0 flex items-center justify-center bg-black/15 backdrop-blur-[2px]">
                   <div className="flex items-center gap-2 rounded-xl bg-white/95 px-4 py-2 text-xs font-medium text-slate-900 shadow-lg dark:bg-[#13151A]/95 dark:text-white">
                     <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
@@ -549,11 +670,15 @@ export default function ImageCompressorTool({
                       : 'border-slate-900/[0.06] bg-well-light/50 hover:border-slate-900/15 dark:border-white/[0.06] dark:bg-well-dark/60 dark:hover:border-white/15'
                   }`}
                 >
-                  <img
-                    src={item.originalUrl}
-                    alt=""
-                    className="h-11 w-11 shrink-0 rounded-lg border border-slate-900/10 object-cover dark:border-white/10"
-                  />
+                  {item.thumbUrl ? (
+                    <img
+                      src={item.thumbUrl}
+                      alt=""
+                      className="h-11 w-11 shrink-0 rounded-lg border border-slate-900/10 object-cover dark:border-white/10"
+                    />
+                  ) : (
+                    <div className="h-11 w-11 shrink-0 rounded-lg border border-slate-900/10 bg-slate-200/70 dark:border-white/10 dark:bg-white/10" />
+                  )}
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
                       {item.file.name}

@@ -204,9 +204,10 @@ export function processPixelsCore(job: PixelJob): PixelCoreResult {
 
   if (job.mode === 'inspect') return { report };
 
-  // Preserve original lossless container unless pixels actually need rewriting
-  // (stealth marker removed, EXIF orientation baked, or strong mode requested).
-  if ((job.mode === 'auto' || job.mode === 'deep') && !report.signatures.length && job.orientation === 1) {
+  // Preserve original lossless / format-preserving container unless pixels actually need rewriting
+  // (stealth marker removed or strong mode requested). Rotated clean images return without
+  // PNG re-encoding so pixelPrivacy.ts delegates to scrubImageMetadata() (format-preserving 0.95 JPEG/WebP).
+  if ((job.mode === 'auto' || job.mode === 'deep') && !report.signatures.length) {
     return { report };
   }
 

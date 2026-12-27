@@ -1,13 +1,16 @@
 package app.zerodrop.mobile;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -19,6 +22,7 @@ import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.media3.common.Effect;
 import androidx.media3.common.MediaItem;
@@ -41,6 +45,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -58,7 +64,15 @@ import java.util.List;
  * supporting 1 GB+ videos 15-30x faster than single-threaded FFmpeg.wasm.
  */
 @OptIn(markerClass = UnstableApi.class)
-@CapacitorPlugin(name = "ZeroDropVideoCompressor")
+@CapacitorPlugin(
+    name = "ZeroDropVideoCompressor",
+    permissions = {
+        @Permission(
+            alias = "storage",
+            strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE }
+        )
+    }
+)
 public class VideoCompressorPlugin extends Plugin {
 
     private static final String CACHE_SUBDIR = "zerodrop-video";
@@ -69,6 +83,7 @@ public class VideoCompressorPlugin extends Plugin {
     private File activeOutputFile = null;
     private Runnable progressPoller = null;
     private long compressStartMs = 0L;
+    private volatile boolean storageDeniedOnQ = false;
 
     @PluginMethod
     public void isAvailable(PluginCall call) {
@@ -396,6 +411,56 @@ public class VideoCompressorPlugin extends Plugin {
 
     @PluginMethod
     public void saveToDownloads(PluginCall call) {
+        String directory = call.getString("directory", "movies");
+        saveCompressedVideoEntry(call, directory);
+    }
+
+    @PluginMethod
+    public void saveToLocalFile(PluginCall call) {
+        String directory = call.getString("directory", "documents");
+        saveCompressedVideoEntry(call, directory);
+    }
+
+    @PermissionCallback
+    private void handleSaveStoragePermission(PluginCall call) {
+        if (call == null) return;
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && !hasWriteStoragePermission(getContext())) {
+            storageDeniedOnQ = true;
+        }
+        String defaultDir = "saveToLocalFile".equals(call.getMethodName()) ? "documents" : "movies";
+        String directory = call.getString("directory", defaultDir);
+        performSaveCompressedVideo(call, directory);
+    }
+
+    private void saveCompressedVideoEntry(PluginCall call, String rawDirectory) {
+        String outputPath = call.getString("outputPath");
+        File srcFile = resolveValidatedCacheFile(outputPath);
+        if (srcFile == null || !srcFile.exists()) {
+            call.reject("Compressed output file not found");
+            return;
+        }
+        boolean wantDocuments = "documents".equalsIgnoreCase(rawDirectory);
+        if (wantDocuments) {
+            Context ctx = getContext();
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasWriteStoragePermission(ctx)) {
+                requestPermissionForAlias("storage", call, "handleSaveStoragePermission");
+                return;
+            }
+            if (
+                Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+                Environment.isExternalStorageLegacy() &&
+                !storageDeniedOnQ &&
+                !hasWriteStoragePermission(ctx)
+            ) {
+                requestPermissionForAlias("storage", call, "handleSaveStoragePermission");
+                return;
+            }
+        }
+        performSaveCompressedVideo(call, rawDirectory);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void performSaveCompressedVideo(PluginCall call, String rawDirectory) {
         String outputPath = call.getString("outputPath");
         String rawFilename = call.getString("filename", "zerodrop-compressed.mp4");
         String rawSubfolder = call.getString("subfolder", "ZeroDrop");
@@ -404,39 +469,65 @@ public class VideoCompressorPlugin extends Plugin {
             call.reject("Compressed output file not found");
             return;
         }
-        String safeName = sanitizeFilename(rawFilename);
-        String safeSubfolder = sanitizeSubfolderPath(rawSubfolder);
+        final String safeName = sanitizeFilename(rawFilename);
+        final String safeSubfolder = sanitizeSubfolderPath(rawSubfolder);
+        final boolean wantDocuments = "documents".equalsIgnoreCase(rawDirectory);
 
         new Thread(() -> {
-            Uri pendingItemUri = null;
             try {
                 Context ctx = getContext();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
-                    values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
-                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/" + safeSubfolder);
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
-                    ContentResolver cr = ctx.getContentResolver();
-                    Uri itemUri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
-                    if (itemUri == null) {
-                        throw new RuntimeException("MediaStore insert returned null");
-                    }
-                    pendingItemUri = itemUri;
-                    try (InputStream in = new FileInputStream(srcFile);
-                         OutputStream out = cr.openOutputStream(itemUri)) {
-                        if (out == null) throw new RuntimeException("Cannot open MediaStore output stream");
-                        copyStream(in, out);
-                    }
-                    values.clear();
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    cr.update(itemUri, values, null, null);
-                    pendingItemUri = null;
+                // Android 11+ (API 30+): MediaStore.Files supports video/mp4 in Documents/<subpath> with zero permissions,
+                // while MediaStore.Video targets Movies/<subpath> for Gallery visibility.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Uri collection = wantDocuments
+                        ? MediaStore.Files.getContentUri("external")
+                        : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                    String relFolder = (wantDocuments ? Environment.DIRECTORY_DOCUMENTS : Environment.DIRECTORY_MOVIES)
+                        + "/" + safeSubfolder;
+                    JSObject res = saveViaMediaStore(ctx, srcFile, collection, safeName, relFolder);
+                    call.resolve(res);
+                    return;
+                }
 
+                // Android 10 (API 29):
+                // - When Documents is requested and legacy external storage + WRITE_EXTERNAL_STORAGE are active,
+                //   copy straight into Documents/<subpath> with zero WebView RAM copy.
+                // - Otherwise (Movies or scoped storage / denied permission), write cleanly via MediaStore.Video -> Movies/<subpath>.
+                if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                    if (wantDocuments && Environment.isExternalStorageLegacy() && hasWriteStoragePermission(ctx)) {
+                        String relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
+                        File outFile = copyToLegacyDocuments(srcFile, safeSubfolder, safeName);
+                        scanSavedFile(ctx, outFile);
+                        JSObject res = new JSObject();
+                        res.put("savedName", outFile.getName());
+                        res.put("uri", Uri.fromFile(outFile).toString());
+                        res.put("relativeFolder", relFolder);
+                        res.put("shared", false);
+                        call.resolve(res);
+                        return;
+                    }
+                    String relFolder = Environment.DIRECTORY_MOVIES + "/" + safeSubfolder;
+                    JSObject res = saveViaMediaStore(
+                        ctx,
+                        srcFile,
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        safeName,
+                        relFolder
+                    );
+                    call.resolve(res);
+                    return;
+                }
+
+                // Android 7-9 (API 24-28): direct zero-copy to Documents/<subpath> when WRITE_EXTERNAL_STORAGE is granted
+                if (wantDocuments && hasWriteStoragePermission(ctx)) {
+                    String relFolder = Environment.DIRECTORY_DOCUMENTS + "/" + safeSubfolder;
+                    File outFile = copyToLegacyDocuments(srcFile, safeSubfolder, safeName);
+                    scanSavedFile(ctx, outFile);
                     JSObject res = new JSObject();
-                    res.put("savedName", safeName);
-                    res.put("uri", itemUri.toString());
+                    res.put("savedName", outFile.getName());
+                    res.put("uri", Uri.fromFile(outFile).toString());
+                    res.put("relativeFolder", relFolder);
                     res.put("shared", false);
                     call.resolve(res);
                     return;
@@ -466,6 +557,7 @@ public class VideoCompressorPlugin extends Plugin {
                         JSObject res = new JSObject();
                         res.put("savedName", safeName);
                         res.put("uri", contentUri.toString());
+                        res.put("relativeFolder", "");
                         res.put("shared", true);
                         call.resolve(res);
                     } catch (Exception shareErr) {
@@ -473,16 +565,122 @@ public class VideoCompressorPlugin extends Plugin {
                     }
                 });
             } catch (Exception e) {
-                if (pendingItemUri != null) {
-                    try {
-                        getContext().getContentResolver().delete(pendingItemUri, null, null);
-                    } catch (Exception ignored) {
-                        // ignore cleanup error
-                    }
-                }
                 call.reject("Failed to save compressed video: " + e.getMessage(), e);
             }
         }, "zerodrop-video-save").start();
+    }
+
+    private JSObject saveViaMediaStore(
+        Context ctx,
+        File srcFile,
+        Uri collection,
+        String safeName,
+        String relFolder
+    ) throws Exception {
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, relFolder);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+        ContentResolver cr = ctx.getContentResolver();
+        Uri itemUri = cr.insert(collection, values);
+        if (itemUri == null) {
+            throw new RuntimeException("MediaStore insert returned null");
+        }
+        try {
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = cr.openOutputStream(itemUri, "w")) {
+                if (out == null) throw new RuntimeException("Cannot open MediaStore output stream");
+                copyStream(in, out);
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            cr.update(itemUri, done, null, null);
+            String actualName = queryDisplayName(cr, itemUri, safeName);
+
+            JSObject res = new JSObject();
+            res.put("savedName", actualName);
+            res.put("uri", itemUri.toString());
+            res.put("relativeFolder", relFolder);
+            res.put("shared", false);
+            return res;
+        } catch (Exception e) {
+            try {
+                cr.delete(itemUri, null, null);
+            } catch (Exception ignored) {
+                // ignore cleanup error
+            }
+            throw e;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static File copyToLegacyDocuments(File srcFile, String safeSubfolder, String safeName) throws Exception {
+        File docsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
+        File targetDir = new File(docsRoot, safeSubfolder);
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            throw new RuntimeException("Cannot create Documents target directory");
+        }
+        File outFile = createUniqueFileExclusive(targetDir, safeName);
+        try (InputStream in = new FileInputStream(srcFile);
+             OutputStream out = new FileOutputStream(outFile, false)) {
+            copyStream(in, out);
+            return outFile;
+        } catch (Exception e) {
+            if (outFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+            throw e;
+        }
+    }
+
+    private static void scanSavedFile(Context ctx, File file) {
+        if (ctx == null || file == null) return;
+        try {
+            MediaScannerConnection.scanFile(ctx, new String[]{file.getAbsolutePath()}, null, null);
+        } catch (Exception ignored) {
+            // ignore media scan errors
+        }
+    }
+
+    private static boolean hasWriteStoragePermission(Context ctx) {
+        return ctx != null &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static String queryDisplayName(ContentResolver cr, Uri uri, String fallback) {
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && !c.isNull(idx)) {
+                    String name = c.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) return name.trim();
+                }
+            }
+        } catch (Exception ignored) {
+            // fallback
+        }
+        return fallback;
+    }
+
+    private static File createUniqueFileExclusive(File dir, String initialName) throws Exception {
+        int dot = initialName.lastIndexOf('.');
+        boolean hasExt = dot > 0 && initialName.length() - dot <= 16;
+        String stem = hasExt ? initialName.substring(0, dot) : initialName;
+        String ext = hasExt ? initialName.substring(dot) : "";
+
+        File candidate = new File(dir, initialName);
+        int counter = 1;
+        while (!candidate.createNewFile()) {
+            candidate = new File(dir, stem + " (" + counter++ + ")" + ext);
+            if (counter > 9999) {
+                throw new RuntimeException("Too many filename collisions");
+            }
+        }
+        return candidate;
     }
 
     @PluginMethod
