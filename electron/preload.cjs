@@ -5,7 +5,7 @@ const hasNativeFFmpeg = process.argv.includes('--zerodrop-native-ffmpeg=1');
 const hasBundledOcr = process.argv.includes('--zerodrop-ocr=1');
 const hasBundledTesseract = process.argv.includes('--zerodrop-tesseract=1');
 const versionArg = process.argv.find((a) => a.startsWith('--zerodrop-version='));
-const appVersion = versionArg ? versionArg.split('=')[1] : '1.5.0';
+const appVersion = versionArg ? versionArg.split('=')[1] : '1.5.1';
 
 let localServerToken = '';
 

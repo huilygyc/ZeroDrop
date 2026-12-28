@@ -116,7 +116,7 @@ export function getAppVersion(): string {
   if (typeof window !== 'undefined' && window.zeroDropDesktop?.appVersion) {
     return window.zeroDropDesktop.appVersion;
   }
-  return typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.5.0';
+  return typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.5.1';
 }
 
 export function isElectronDesktop(): boolean {
