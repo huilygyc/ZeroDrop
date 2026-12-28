@@ -135,8 +135,10 @@ export interface VideoWatermarkMatteResult {
     keepU16: Uint16Array;
     offV16: Uint16Array;
     keepV16: Uint16Array;
-    /** Optional 1px steep contour rim mask (255 on steep step edges only) for edge-preserving bilateral polish */
+    /** Optional 4-connected hollow contour rim mask (255 on contour) for flatness-gated smooth-wall bridging */
     rimMaskRgba?: Uint8ClampedArray;
+    /** Tight 3px un-dilated step contour mask (255 on alpha transition) for edge-preserving median+bilateral hairline polish */
+    rimEdgeMaskRgba?: Uint8ClampedArray;
     hasRimPolish: boolean;
   };
 }
@@ -781,6 +783,97 @@ function sobelMag2D(src: Float32Array, w: number, h: number): Float32Array {
       const gx = -tl - 2 * ml - bl + tr + 2 * mr + br;
       const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
       out[r1 + x] = Math.min(255, Math.hypot(gx, gy));
+    }
+  }
+  return out;
+}
+
+/**
+ * Fast 3x3 median filter on a scalar float plane (matches FFmpeg `median=radius=1`).
+ */
+function median3x3Float(src: Float32Array, w: number, h: number): Float32Array {
+  const n = w * h;
+  if (w < 3 || h < 3) return new Float32Array(src);
+  const out = new Float32Array(n);
+  const win = new Float32Array(9);
+  for (let y = 0; y < h; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y + 1 < h ? y + 1 : h - 1;
+    const r0 = ym * w;
+    const r1 = y * w;
+    const r2 = yp * w;
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < w ? x + 1 : w - 1;
+      win[0] = src[r0 + xm];
+      win[1] = src[r0 + x];
+      win[2] = src[r0 + xp];
+      win[3] = src[r1 + xm];
+      win[4] = src[r1 + x];
+      win[5] = src[r1 + xp];
+      win[6] = src[r2 + xm];
+      win[7] = src[r2 + x];
+      win[8] = src[r2 + xp];
+      // Fast insertion sort for 9 elements
+      for (let i = 1; i < 9; i++) {
+        const key = win[i];
+        let j = i - 1;
+        while (j >= 0 && win[j] > key) {
+          win[j + 1] = win[j];
+          j--;
+        }
+        win[j + 1] = key;
+      }
+      out[r1 + x] = win[4];
+    }
+  }
+  return out;
+}
+
+/**
+ * Edge-preserving 3x3 bilateral filter (matches FFmpeg `bilateral=sigmaS=1.4:sigmaR=0.03`).
+ */
+function bilateral3x3Float(
+  src: Float32Array,
+  w: number,
+  h: number,
+  sigmaS: number,
+  sigmaR255: number
+): Float32Array {
+  const n = w * h;
+  if (w < 3 || h < 3 || sigmaR255 <= 0.1) return new Float32Array(src);
+  const out = new Float32Array(n);
+  const inv2s2 = 1 / (2 * sigmaS * sigmaS);
+  const inv2r2 = 1 / (2 * sigmaR255 * sigmaR255);
+  const sw1 = Math.exp(-1 * inv2s2);
+  const sw2 = Math.exp(-2 * inv2s2);
+  for (let y = 0; y < h; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y + 1 < h ? y + 1 : h - 1;
+    const r0 = ym * w;
+    const r1 = y * w;
+    const r2 = yp * w;
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < w ? x + 1 : w - 1;
+      const c = src[r1 + x];
+      let sum = c;
+      let wSum = 1.0;
+      const acc = (v: number, sw: number) => {
+        const d = v - c;
+        const wt = sw * Math.exp(-(d * d) * inv2r2);
+        sum += v * wt;
+        wSum += wt;
+      };
+      acc(src[r0 + xm], sw2);
+      acc(src[r0 + x], sw1);
+      acc(src[r0 + xp], sw2);
+      acc(src[r1 + xm], sw1);
+      acc(src[r1 + xp], sw1);
+      acc(src[r2 + xm], sw2);
+      acc(src[r2 + x], sw1);
+      acc(src[r2 + xp], sw2);
+      out[r1 + x] = sum / wSum;
     }
   }
   return out;
@@ -2901,10 +2994,13 @@ export function estimateVideoWatermarkMatte(
     // Uses 0.06 step sensitivity (captures all sharp tapered tips) + tight 4-connected +1px expansion,
     // strictly clipped to [2..w-3, 2..h-3] to guarantee >= 2px clean black border for `removelogo`.
     let rimMaskRgba: Uint8ClampedArray | undefined;
+    let rimEdgeMaskRgba: Uint8ClampedArray | undefined;
     let hasRimPolish = false;
     if (w >= 8 && h >= 8 && (hasFilledBody || filledBodyPixels >= 4)) {
       const filledRimZone = dilateBinaryMask(filledCompMask, w, h, 2);
       const rimSeed = new Uint8Array(n);
+      const rimEdgeBytes = new Uint8ClampedArray(n * 4);
+      for (let i = 0; i < n; i++) rimEdgeBytes[(i << 2) + 3] = 255;
 
       for (let y = 2; y < h - 2; y++) {
         const row = y * w;
@@ -2923,6 +3019,10 @@ export function estimateVideoWatermarkMatte(
           }
           if (mx - mn > 0.06) {
             rimSeed[idx] = 1;
+            const p4 = idx << 2;
+            rimEdgeBytes[p4] = 255;
+            rimEdgeBytes[p4 + 1] = 255;
+            rimEdgeBytes[p4 + 2] = 255;
           }
         }
       }
@@ -2975,6 +3075,7 @@ export function estimateVideoWatermarkMatte(
           }
         }
         rimMaskRgba = rimBytes;
+        rimEdgeMaskRgba = rimEdgeBytes;
         hasRimPolish = true;
       }
     }
@@ -2989,6 +3090,7 @@ export function estimateVideoWatermarkMatte(
       offV16,
       keepV16,
       rimMaskRgba,
+      rimEdgeMaskRgba,
       hasRimPolish,
     };
   }
@@ -3312,6 +3414,48 @@ export function applyMatteToFramePatch(
               const vEp = vOut[ci] + (vRem[ci] - vOut[ci]) * vEpW;
               uFinal[ci] = uOut[ci] * (1 - mc) + uEp * mc;
               vFinal[ci] = vOut[ci] * (1 - mc) + vEp * mc;
+            }
+          }
+
+          // Stage 2: Edge-preserving 3x3 median + gentle bilateral strictly on tight 3px alpha step
+          // (matches FFmpeg `median=radius=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=7` — erases 1px
+          // H.264 hairline impulses across shadows/steps/puddles/dark grass while preserving edges!)
+          const edgeMaskSrc = matte.yuv12.rimEdgeMaskRgba || rimMaskRgba;
+          const edgeFloatY = new Float32Array(n);
+          for (let i = 0; i < n; i++) {
+            if (edgeMaskSrc[i << 2] > 127) edgeFloatY[i] = 1;
+          }
+          const emY = gaussianBlur3x3(edgeFloatY, w, h, 0.35);
+          const yMedBil = bilateral3x3Float(median3x3Float(yFinal, w, h), w, h, 1.4, 7.65);
+          const uMedBil = bilateral3x3Float(median3x3Float(uFinal, cw, ch), cw, ch, 1.4, 7.65);
+          const vMedBil = bilateral3x3Float(median3x3Float(vFinal, cw, ch), cw, ch, 1.4, 7.65);
+
+          for (let i = 0; i < n; i++) {
+            const m = emY[i];
+            if (m <= 1e-4) continue;
+            const aVal = yFinal[i];
+            const bVal = yMedBil[i];
+            const epW = clamp((14 - Math.abs(aVal - bVal)) / 5, 0, 1);
+            const yEp = aVal + (bVal - aVal) * epW;
+            yFinal[i] = aVal * (1 - m) + yEp * m;
+          }
+          for (let uy = 0; uy < ch; uy++) {
+            const row0 = (uy << 1) * w;
+            const row1 = row0 + w;
+            const cRow = uy * cw;
+            for (let ux = 0; ux < cw; ux++) {
+              const x0 = ux << 1;
+              const mc =
+                0.25 *
+                (emY[row0 + x0] + emY[row0 + x0 + 1] + emY[row1 + x0] + emY[row1 + x0 + 1]);
+              if (mc <= 1e-4) continue;
+              const ci = cRow + ux;
+              const uEpW = clamp((5 - Math.abs(uFinal[ci] - uMedBil[ci])) / 2, 0, 1);
+              const vEpW = clamp((5 - Math.abs(vFinal[ci] - vMedBil[ci])) / 2, 0, 1);
+              const uEp = uFinal[ci] + (uMedBil[ci] - uFinal[ci]) * uEpW;
+              const vEp = vFinal[ci] + (vMedBil[ci] - vFinal[ci]) * vEpW;
+              uFinal[ci] = uFinal[ci] * (1 - mc) + uEp * mc;
+              vFinal[ci] = vFinal[ci] * (1 - mc) + vEp * mc;
             }
           }
         }
@@ -4156,14 +4300,21 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               pngBytes: encodeLosslessRgbaPng(y12.rimMaskRgba, matte.padW, matte.padH),
             });
             const rimIdx = nextInputIdx++;
-            // Sobel-flatness-gated hollow-contour rim bridge:
-            // `removelogo` bridges ONLY the thin ringing contour strictly from clean unblended interior +
-            // clean untouched exterior (with ZERO extra blur!). Local background flatness from `sobel`
-            // on the bridged luma turns the rim bridge 100% ON on smooth walls/flashlight beams
-            // (sobel <= 6, |A-B| <= 12 -> erases H.264 contour etch completely with zero pinhole dots)
-            // and cleanly 100% OFF on moving rain mist, diagonal shadows, stone steps, water splashes &
-            // dark grass (sobel >= 14 or |A-B| >= 18 -> zero glass-lens refraction warp!). Video stream
-            // `[fly]` goes FIRST in `blend=multiply:eof_action=repeat` for rock-solid FFmpeg 5.1.4 WASM + native 7/8 sync!
+            const edgeMaskSrc = y12.rimEdgeMaskRgba || y12.rimMaskRgba;
+            const edgeName = `wm_edge_${i}.png`;
+            extraInputs.push({
+              name: edgeName,
+              pngBytes: encodeLosslessRgbaPng(edgeMaskSrc, matte.padW, matte.padH),
+            });
+            const edgeIdx = nextInputIdx++;
+            // Two-stage zero-lens / zero-hairline contour polish:
+            // Stage 1: Sobel-flatness-gated hollow-contour `removelogo` bridge on 4-connected rim
+            //   - Smooth walls/flashlight beams (sobel <= 6, |A-B| <= 12) -> erases H.264 contour etch completely.
+            //   - Moving textures (sobel >= 14) -> shuts off cleanly so zero glass-lens refraction warp appears.
+            // Stage 2: Edge-preserving 3x3 `median` + subtle `bilateral` strictly on tight 3px alpha step (`wm_edge`):
+            //   - Rank-order median + range-clamped bilateral preserve real step edges (diagonal shadows, stone
+            //     steps, water droplets, dark grass blades) razor-sharp while completely eliminating residual 1px
+            //     H.264 dotted hairlines across textured regions!
             filterChains.push(
               `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
             );
@@ -4189,7 +4340,25 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p[rm_yuv${i}]`
             );
             filterChains.push(
-              `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7[unb${i}]`
+              `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
+            );
+            filterChains.push(
+              `[m3${i}]median=radius=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=7[med${i}]`
+            );
+            filterChains.push(
+              `[m1${i}][med${i}]blend=c0_expr='A+(B-A)*clip((14-abs(A-B))/5,0,1)':c1_expr='A+(B-A)*clip((5-abs(A-B))/2,0,1)':c2_expr='A+(B-A)*clip((5-abs(A-B))/2,0,1)'[mep${i}]`
+            );
+            filterChains.push(
+              `[${edgeIdx}:v]setsar=1,format=gray,gblur=sigma=0.35,split=2[tmy${i}][tmc${i}]`
+            );
+            filterChains.push(
+              `[tmc${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[tmu${i}][tmv${i}]`
+            );
+            filterChains.push(
+              `[tmy${i}][tmu${i}][tmv${i}]mergeplanes=0x001020:yuv420p[tm_yuv${i}]`
+            );
+            filterChains.push(
+              `[m2${i}][mep${i}][tm_yuv${i}]maskedmerge=planes=7[unb${i}]`
             );
           } else {
             filterChains.push(
