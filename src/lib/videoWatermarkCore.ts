@@ -1917,8 +1917,8 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    const aCore = 1 - mCore;
-    const W_Y = clamp(oCore / Math.max(0.02, aCore), 16, 235);
+    let aCore = 1 - mCore;
+    let W_Y = clamp(oCore / Math.max(0.02, aCore), 16, 235);
 
     // Estimate chroma W_U, W_V on interior 2x2 core blocks (fallback to partial core blocks on thin strokes)
     const cSet = new Uint8Array(n);
@@ -1982,8 +1982,56 @@ export function estimateVideoWatermarkMatte(
       rawDiffSum += wk * Math.abs(mIk[k] - mBk[k]);
       wSumFinal += wk;
     }
-    const wMae = wSumFinal > 1e-6 ? fitErrSum / wSumFinal : 0;
+    let wMae = wSumFinal > 1e-6 ? fitErrSum / wSumFinal : 0;
     const rawDiff = wSumFinal > 1e-6 ? rawDiffSum / wSumFinal : 0;
+
+    // De-bias errors-in-variables attenuation on achromatic near-white (TV Y=235) / near-black (Y=16) logos:
+    // Harmonic B_k damping slightly tilts unconstrained slope (making aCore high & W_Y ~225 instead of 235),
+    // which under-subtracts on bright flashlight/sky highlights! If exact pure white (235, 128, 128) or
+    // pure black (16, 128, 128) matches within +0.45 Y MAE, lock to the true physical endpoint!
+    const isNeutralChroma = Math.abs(W_U - 128) <= 7.5 && Math.abs(W_V - 128) <= 7.5;
+    const snapTargetY =
+      isNeutralChroma && W_Y >= 205
+        ? 235
+        : isNeutralChroma && W_Y <= 42
+          ? 16
+          : -1;
+    if (snapTargetY > 0) {
+      let aSnap = aCore;
+      const wSnap = Float32Array.from(frameWeights);
+      for (let it = 0; it < 5; it++) {
+        let num = 0;
+        let den = 0;
+        for (let k = 0; k < N; k++) {
+          const d = snapTargetY - mBk[k];
+          if (Math.abs(d) < 8) continue;
+          const wk = wSnap[k];
+          num += wk * d * (mIk[k] - mBk[k]);
+          den += wk * d * d;
+        }
+        if (den > 1e-6) aSnap = clamp(num / den, 0.01, 0.98);
+        for (let k = 0; k < N; k++) {
+          const err = Math.abs(mIk[k] - (mBk[k] + aSnap * (snapTargetY - mBk[k])));
+          wSnap[k] = frameWeights[k] * (err <= 2.5 ? 1.0 : 2.5 / err);
+        }
+      }
+      let snapErr = 0;
+      let snapW = 0;
+      for (let k = 0; k < N; k++) {
+        const wk = wIter[k];
+        snapErr += wk * Math.abs(mIk[k] - (mBk[k] + aSnap * (snapTargetY - mBk[k])));
+        snapW += wk;
+      }
+      const snapMae = snapW > 1e-6 ? snapErr / snapW : 99;
+      if (snapMae <= wMae + 0.45) {
+        aCore = aSnap;
+        W_Y = snapTargetY;
+        W_U = 128;
+        W_V = 128;
+        wMae = snapMae;
+        for (let k = 0; k < N; k++) wIter[k] = wSnap[k];
+      }
+    }
 
     return { aCore, W_Y, W_U, W_V, wIter, wMae, rawDiff, meanCorePY };
   };
@@ -3782,11 +3830,20 @@ export function buildVideoWatermarkFFmpegPlan(params: {
             const rimIdx = nextInputIdx++;
             filterChains.push(`[uy${i}]format=gray,split=2[uy8a${i}][uy8b${i}]`);
             filterChains.push(`[uy8b${i}]bilateral=sigmaS=1.5:sigmaR=0.06[uy8p${i}]`);
-            filterChains.push(`[${rimIdx}:v]setsar=1,format=gray[rm${i}]`);
-            filterChains.push(`[uy8a${i}][uy8p${i}][rm${i}]maskedmerge[uy8f${i}]`);
-            filterChains.push(`[uu${i}]format=gray[uu8${i}]`);
-            filterChains.push(`[uv${i}]format=gray[uv8${i}]`);
-            filterChains.push(`[uy8f${i}][uu8${i}][uv8${i}]mergeplanes=0x001020:yuv420p[unb${i}]`);
+            filterChains.push(`[${rimIdx}:v]setsar=1,format=gray,split=2[rmy${i}][rmc0${i}]`);
+            filterChains.push(`[uy8a${i}][uy8p${i}][rmy${i}]maskedmerge[uy8f${i}]`);
+            // Also apply gentle edge-preserving bilateral strictly on the 1px chroma rim (U & V)
+            // to eliminate faint yellowish/cyan 4:2:0 chroma block ringing on bright uniform highlights!
+            filterChains.push(
+              `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,lut=y='if(gt(val,32),255,0)',split=2[rmu${i}][rmv${i}]`
+            );
+            filterChains.push(`[uu${i}]format=gray,split=2[uu8a${i}][uu8b${i}]`);
+            filterChains.push(`[uu8b${i}]bilateral=sigmaS=1.3:sigmaR=0.045[uu8p${i}]`);
+            filterChains.push(`[uu8a${i}][uu8p${i}][rmu${i}]maskedmerge[uu8f${i}]`);
+            filterChains.push(`[uv${i}]format=gray,split=2[uv8a${i}][uv8b${i}]`);
+            filterChains.push(`[uv8b${i}]bilateral=sigmaS=1.3:sigmaR=0.045[uv8p${i}]`);
+            filterChains.push(`[uv8a${i}][uv8p${i}][rmv${i}]maskedmerge[uv8f${i}]`);
+            filterChains.push(`[uy8f${i}][uu8f${i}][uv8f${i}]mergeplanes=0x001020:yuv420p[unb${i}]`);
           } else {
             filterChains.push(
               `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p[unb${i}]`
