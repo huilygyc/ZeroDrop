@@ -11,6 +11,16 @@
  */
 
 import UPNG from 'upng-js';
+import {
+  detectJumpingWatermarkSegments,
+  estimateVideoWatermarkMatte,
+  trackDriftingWatermarkKeyframes,
+  type AutoJumpSegment,
+  type RoiPadding,
+  type TrackedKeyframe,
+  type VideoMatteEstimateOptions,
+  type VideoWatermarkMatteResult,
+} from './videoWatermarkCore';
 
 export type ComputeScanFilterId = 'magic' | 'bw' | 'photocopy' | 'gray' | 'lighten' | 'original';
 
@@ -67,12 +77,43 @@ export type ComputeWorkerRequest =
       filter: ComputeScanFilterId;
       strength: number;
       cacheKey?: number;
+    }
+  | {
+      id: number;
+      type: 'videoWmMatte';
+      sampleBuffers: ArrayBuffer[];
+      padding: RoiPadding;
+      options: VideoMatteEstimateOptions;
+    }
+  | {
+      id: number;
+      type: 'videoWmAutoJump';
+      frameTimes: number[];
+      frameBuffers: ArrayBuffer[];
+      thumbW: number;
+      thumbH: number;
+      videoW: number;
+      videoH: number;
+      anchorBox: { x: number; y: number; w: number; h: number; anchorTime: number };
+      duration: number;
+    }
+  | {
+      id: number;
+      type: 'videoWmTrackDrift';
+      frameTimes: number[];
+      frameBuffers: ArrayBuffer[];
+      thumbW: number;
+      thumbH: number;
+      videoW: number;
+      videoH: number;
+      anchorBox: { x: number; y: number; w: number; h: number; anchorTime: number };
     };
 
 export interface ComputeWorkerResponse {
   id: number;
   ok: boolean;
   buffer?: ArrayBuffer;
+  result?: VideoWatermarkMatteResult | AutoJumpSegment[] | TrackedKeyframe[];
   error?: string;
 }
 
@@ -1466,6 +1507,56 @@ if (isWorkerGlobal) {
         const outBuf = res.data.buffer as ArrayBuffer;
         const resp: ComputeWorkerResponse = { id: jobId, ok: true, buffer: outBuf };
         workerScope.postMessage(resp, [outBuf]);
+        return;
+      }
+
+      if (msg.type === 'videoWmMatte') {
+        const samples = msg.sampleBuffers.map((b) => new Uint8ClampedArray(b));
+        const matte = estimateVideoWatermarkMatte(samples, msg.padding, msg.options);
+        const resp: ComputeWorkerResponse = { id: jobId, ok: true, result: matte };
+        workerScope.postMessage(resp, [
+          matte.offsetRgba.buffer as ArrayBuffer,
+          matte.keepRgba.buffer as ArrayBuffer,
+          matte.coreMaskRgba.buffer as ArrayBuffer,
+          matte.featherRgba.buffer as ArrayBuffer,
+        ]);
+        return;
+      }
+
+      if (msg.type === 'videoWmAutoJump') {
+        const frames = msg.frameBuffers.map((b, idx) => ({
+          t: msg.frameTimes[idx] ?? 0,
+          rgba: new Uint8ClampedArray(b),
+        }));
+        const segs = detectJumpingWatermarkSegments(
+          frames,
+          msg.thumbW,
+          msg.thumbH,
+          msg.videoW,
+          msg.videoH,
+          msg.anchorBox,
+          msg.duration
+        );
+        const resp: ComputeWorkerResponse = { id: jobId, ok: true, result: segs };
+        workerScope.postMessage(resp);
+        return;
+      }
+
+      if (msg.type === 'videoWmTrackDrift') {
+        const frames = msg.frameBuffers.map((b, idx) => ({
+          t: msg.frameTimes[idx] ?? 0,
+          rgba: new Uint8ClampedArray(b),
+        }));
+        const kfs = trackDriftingWatermarkKeyframes(
+          frames,
+          msg.thumbW,
+          msg.thumbH,
+          msg.videoW,
+          msg.videoH,
+          msg.anchorBox
+        );
+        const resp: ComputeWorkerResponse = { id: jobId, ok: true, result: kfs };
+        workerScope.postMessage(resp);
         return;
       }
 

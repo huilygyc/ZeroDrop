@@ -19,6 +19,16 @@ import {
   type ComputeWorkerRequest,
   type ComputeWorkerResponse,
 } from './compute.worker';
+import {
+  detectJumpingWatermarkSegments,
+  estimateVideoWatermarkMatte,
+  trackDriftingWatermarkKeyframes,
+  type AutoJumpSegment,
+  type RoiPadding,
+  type TrackedKeyframe,
+  type VideoMatteEstimateOptions,
+  type VideoWatermarkMatteResult,
+} from './videoWatermarkCore';
 
 const MAX_WORKERS = 2;
 const WORKER_IDLE_MS = 15_000;
@@ -26,7 +36,7 @@ const WORKER_JOB_TIMEOUT_MS = 90_000;
 
 interface ActiveJob {
   id: number;
-  resolve: (buffer: ArrayBuffer) => void;
+  resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -43,7 +53,7 @@ interface QueuedJob {
   id: number;
   payload: ComputeWorkerRequest;
   transfer: Transferable[];
-  resolve: (buffer: ArrayBuffer) => void;
+  resolve: (value: unknown) => void;
   reject: (err: Error) => void;
 }
 
@@ -173,8 +183,10 @@ function createSlot(): WorkerSlot | null {
       clearTimeout(active.timer);
       slot.hasSucceeded = true;
 
-      if (msg.ok && msg.buffer) {
+      if (msg.ok && msg.buffer !== undefined) {
         active.resolve(msg.buffer);
+      } else if (msg.ok && msg.result !== undefined) {
+        active.resolve(msg.result);
       } else {
         active.reject(new Error(msg.error || 'COMPUTE_WORKER_FAILED'));
       }
@@ -235,21 +247,21 @@ function pumpQueue(): void {
   }
 }
 
-function submitToPool(
+function submitToPoolAny<T>(
   buildRequest: (id: number) => ComputeWorkerRequest,
   transfer: Transferable[]
-): Promise<ArrayBuffer> {
+): Promise<T> {
   if (workerPermanentlyFailed || typeof Worker === 'undefined') {
     return Promise.reject(new Error(PRE_TRANSFER_ERR));
   }
 
-  return new Promise<ArrayBuffer>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const id = nextJobId++;
     const job: QueuedJob = {
       id,
       payload: buildRequest(id),
       transfer,
-      resolve,
+      resolve: resolve as (v: unknown) => void,
       reject,
     };
 
@@ -270,6 +282,13 @@ function submitToPool(
 
     pendingQueue.push(job);
   });
+}
+
+function submitToPool(
+  buildRequest: (id: number) => ComputeWorkerRequest,
+  transfer: Transferable[]
+): Promise<ArrayBuffer> {
+  return submitToPoolAny<ArrayBuffer>(buildRequest, transfer);
 }
 
 export function disposeComputeWorkers(): void {
@@ -419,6 +438,124 @@ export async function applyScanFilterPixelsAsync(
         filter,
         strength
       ).data;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Off-thread 2-pass + closed-loop multi-frame video watermark matte estimation.
+ */
+export async function estimateVideoWatermarkMatteAsync(
+  samples: Uint8ClampedArray[],
+  padding: RoiPadding,
+  options: VideoMatteEstimateOptions
+): Promise<VideoWatermarkMatteResult> {
+  const sampleBuffers = samples.map((s) => toOwnedArrayBuffer(s));
+  try {
+    return await submitToPoolAny<VideoWatermarkMatteResult>(
+      (id) => ({ id, type: 'videoWmMatte', sampleBuffers, padding, options }),
+      sampleBuffers
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message === PRE_TRANSFER_ERR) {
+      await yieldMainThread();
+      return estimateVideoWatermarkMatte(
+        sampleBuffers.map((b) => new Uint8ClampedArray(b)),
+        padding,
+        options
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Off-thread Douyin/TikTok-style jumping watermark segment detection.
+ */
+export async function detectJumpingWatermarkSegmentsAsync(
+  thumbFrames: Array<{ t: number; rgba: Uint8ClampedArray }>,
+  thumbW: number,
+  thumbH: number,
+  videoW: number,
+  videoH: number,
+  anchorBox: { x: number; y: number; w: number; h: number; anchorTime: number },
+  duration: number
+): Promise<AutoJumpSegment[]> {
+  const frameTimes = thumbFrames.map((f) => f.t);
+  const frameBuffers = thumbFrames.map((f) => toOwnedArrayBuffer(f.rgba));
+  try {
+    return await submitToPoolAny<AutoJumpSegment[]>(
+      (id) => ({
+        id,
+        type: 'videoWmAutoJump',
+        frameTimes,
+        frameBuffers,
+        thumbW,
+        thumbH,
+        videoW,
+        videoH,
+        anchorBox,
+        duration,
+      }),
+      frameBuffers
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message === PRE_TRANSFER_ERR) {
+      await yieldMainThread();
+      return detectJumpingWatermarkSegments(
+        frameBuffers.map((b, i) => ({ t: frameTimes[i], rgba: new Uint8ClampedArray(b) })),
+        thumbW,
+        thumbH,
+        videoW,
+        videoH,
+        anchorBox,
+        duration
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Off-thread drifting watermark keyframe trajectory auto-tracker.
+ */
+export async function trackDriftingWatermarkKeyframesAsync(
+  thumbFrames: Array<{ t: number; rgba: Uint8ClampedArray }>,
+  thumbW: number,
+  thumbH: number,
+  videoW: number,
+  videoH: number,
+  anchorBox: { x: number; y: number; w: number; h: number; anchorTime: number }
+): Promise<TrackedKeyframe[]> {
+  const frameTimes = thumbFrames.map((f) => f.t);
+  const frameBuffers = thumbFrames.map((f) => toOwnedArrayBuffer(f.rgba));
+  try {
+    return await submitToPoolAny<TrackedKeyframe[]>(
+      (id) => ({
+        id,
+        type: 'videoWmTrackDrift',
+        frameTimes,
+        frameBuffers,
+        thumbW,
+        thumbH,
+        videoW,
+        videoH,
+        anchorBox,
+      }),
+      frameBuffers
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message === PRE_TRANSFER_ERR) {
+      await yieldMainThread();
+      return trackDriftingWatermarkKeyframes(
+        frameBuffers.map((b, i) => ({ t: frameTimes[i], rgba: new Uint8ClampedArray(b) })),
+        thumbW,
+        thumbH,
+        videoW,
+        videoH,
+        anchorBox
+      );
     }
     throw err;
   }

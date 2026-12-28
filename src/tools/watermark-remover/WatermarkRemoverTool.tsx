@@ -6,9 +6,11 @@ import {
   Download,
   Eraser,
   Eye,
+  Film,
   Grid2x2,
   Hand,
   History,
+  Image as ImageIcon,
   Loader2,
   Paintbrush,
   Redo2,
@@ -23,6 +25,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
+import VideoWatermarkPanel from './VideoWatermarkPanel';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { FileDropArea } from '../../components/FileDropArea';
@@ -159,6 +162,18 @@ export default function WatermarkRemoverTool({
 }: ToolComponentProps) {
   const { locale } = useLanguage();
   const isMobile = useIsMobilePlatform();
+
+  const [mediaMode, setMediaMode] = useState<'image' | 'video'>(() => {
+    const first = initialFiles?.[0];
+    if (
+      first &&
+      (first.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|m4v|avi|ts|flv)$/i.test(first.name))
+    ) {
+      return 'video';
+    }
+    return 'image';
+  });
+  const [pendingVideoFile, setPendingVideoFile] = useState<File | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
@@ -344,10 +359,20 @@ export default function WatermarkRemoverTool({
 
   const loadFiles = useCallback(
     async (incoming: File[]) => {
+      const vid = incoming.find(
+        (item) =>
+          item.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|m4v|avi|ts|flv)$/i.test(item.name)
+      );
       const f = incoming.find(
         (item) => item.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|avif)$/i.test(item.name)
       );
+      if (vid && !f) {
+        setPendingVideoFile(vid);
+        setMediaMode('video');
+        return;
+      }
       if (!f) return;
+      setMediaMode('image');
       const seq = ++loadSeqRef.current;
       setError(null);
       setStatusNotice(null);
@@ -1143,18 +1168,74 @@ export default function WatermarkRemoverTool({
     }
   };
 
+  const renderMediaModeTabs = () => (
+    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div className="inline-flex rounded-xl border border-slate-200/80 bg-slate-100/80 p-1 dark:border-slate-800 dark:bg-slate-900/70">
+        <button
+          type="button"
+          onClick={() => setMediaMode('image')}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+            mediaMode === 'image'
+              ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          <ImageIcon className="h-3.5 w-3.5 text-rose-500" />
+          {locale === 'zh' ? '图片去水印' : 'Image Watermark'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setMediaMode('video')}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+            mediaMode === 'video'
+              ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          <Film className="h-3.5 w-3.5 text-blue-500" />
+          {locale === 'zh' ? '视频去水印' : 'Video Watermark'}
+          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-bold text-rose-600 dark:text-rose-400">
+            NEW
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+
+  if (mediaMode === 'video') {
+    return (
+      <div>
+        {renderMediaModeTabs()}
+        <VideoWatermarkPanel
+          initialVideoFile={pendingVideoFile}
+          onConsumeInitialVideo={() => setPendingVideoFile(null)}
+          onHandoffToTool={onHandoffToTool}
+          onSwitchToImage={(imgFile) => {
+            setMediaMode('image');
+            if (imgFile) void loadFiles([imgFile]);
+          }}
+        />
+      </div>
+    );
+  }
+
   if (!file) {
     return (
       <div className="mx-auto max-w-3xl space-y-4">
+        {renderMediaModeTabs()}
         <FileDropArea
-          accept="image/png,image/jpeg,image/webp,image/bmp,image/avif"
+          accept="image/png,image/jpeg,image/webp,image/bmp,image/avif,video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm,.mkv,.m4v"
           multiple={false}
           onFiles={loadFiles}
-          title={locale === 'zh' ? '拖入需要去水印的图片，或点击选择' : 'Drop an image to remove watermarks'}
+          title={
+            locale === 'zh'
+              ? '拖入需要去水印的图片（或直接拖入视频自动切换）'
+              : 'Drop an image (or a video to auto-switch to Video mode)'
+          }
           subtitle={
             locale === 'zh'
-              ? '支持涂抹/框选消除豆包/小红书/抖音等半透明字迹、角标 Logo 与杂物，内置泊松无缝光影融合、局部还原笔与满屏水印一键清理 · 100% 本地零上传'
-              : 'Remove translucent text, logos & objects locally via Criminisi PatchMatch + Poisson seamless blending, Restore Brush & full-image tiled sweep'
+              ? '图片支持豆包/小红书/抖音半透明字迹与杂物 PatchMatch 无痕修补；视频支持多帧无损反推、自动寻跳与漂移轨迹追踪 · 100% 本地零上传'
+              : 'Image: PatchMatch + Poisson seamless blending & tiled sweep; Video: multi-frame inverse matte, auto-jump & drift tracking · 100% local'
           }
         />
         {error && (
@@ -1205,7 +1286,9 @@ export default function WatermarkRemoverTool({
         : 'cursor-crosshair';
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+    <div>
+      {renderMediaModeTabs()}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left Interactive Canvas Workbench */}
       <div className="space-y-3.5 lg:col-span-8">
         <div className="zd-panel p-3.5 sm:p-4">
@@ -1754,6 +1837,7 @@ export default function WatermarkRemoverTool({
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );
