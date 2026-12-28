@@ -1776,7 +1776,7 @@ function registerIpcHandlers() {
               } else if (code === 0) {
                 resolve();
               } else {
-                reject(new Error(`Native FFmpeg exited with code ${code}: ${stderrTail.slice(-300)}`));
+                reject(new Error(`Native FFmpeg exited with code ${code}: ${stderrTail.slice(-700)}`));
               }
             });
           });

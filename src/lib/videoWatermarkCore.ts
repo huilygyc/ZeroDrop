@@ -172,8 +172,58 @@ function clamp255(v: number): number {
   return v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
 }
 
+function enforceEvenPadding(
+  padLeft: number,
+  padTop: number,
+  padRight: number,
+  padBottom: number,
+  innerW: number,
+  innerH: number,
+  headroomLeft: number,
+  headroomTop: number,
+  headroomRight: number,
+  headroomBottom: number
+): RoiPadding {
+  let pl = padLeft;
+  let pt = padTop;
+  let pr = padRight;
+  let pb = padBottom;
+  let iw = innerW;
+  let ih = innerH;
+
+  // FFmpeg yuv420p crop/removelogo/blend/alphamerge strictly require even dimensions
+  // so cropped video frames ALWAYS match generated lossless PNG sizes 1:1!
+  if ((iw + pl + pr) % 2 !== 0) {
+    if (pr < headroomRight) pr += 1;
+    else if (pl < headroomLeft) pl += 1;
+    else if (pr > 0) pr -= 1;
+    else if (pl > 0) pl -= 1;
+    else if (iw > 4) iw -= 1;
+  }
+  if ((ih + pt + pb) % 2 !== 0) {
+    if (pb < headroomBottom) pb += 1;
+    else if (pt < headroomTop) pt += 1;
+    else if (pb > 0) pb -= 1;
+    else if (pt > 0) pt -= 1;
+    else if (ih > 4) ih -= 1;
+  }
+
+  return {
+    padLeft: pl,
+    padTop: pt,
+    padRight: pr,
+    padBottom: pb,
+    padW: iw + pl + pr,
+    padH: ih + pt + pb,
+    innerX: pl,
+    innerY: pt,
+    innerW: iw,
+    innerH: ih,
+  };
+}
+
 /**
- * Computes safe padded ROI dimensions around a watermark box without exceeding video bounds.
+ * Computes safe, ALWAYS-EVEN padded ROI dimensions around a watermark box without exceeding video bounds.
  * Keeps a clean margin (up to `desiredPad` px) on every interior side for Poisson/removelogo boundaries.
  */
 export function computeRoiPadding(
@@ -185,32 +235,34 @@ export function computeRoiPadding(
   videoH: number,
   desiredPad = 10
 ): RoiPadding {
-  const innerW = clamp(Math.round(w), 4, videoW);
-  const innerH = clamp(Math.round(h), 4, videoH);
+  const maxEvenW = Math.max(4, Math.floor(videoW / 2) * 2);
+  const maxEvenH = Math.max(4, Math.floor(videoH / 2) * 2);
+  const innerW = clamp(Math.round(w), 4, maxEvenW);
+  const innerH = clamp(Math.round(h), 4, maxEvenH);
   const rx = clamp(Math.round(x), 0, Math.max(0, videoW - innerW));
   const ry = clamp(Math.round(y), 0, Math.max(0, videoH - innerH));
 
-  const padLeft = Math.min(desiredPad, rx);
-  const padTop = Math.min(desiredPad, ry);
-  const padRight = Math.min(desiredPad, Math.max(0, videoW - (rx + innerW)));
-  const padBottom = Math.min(desiredPad, Math.max(0, videoH - (ry + innerH)));
+  const headroomLeft = rx;
+  const headroomTop = ry;
+  const headroomRight = Math.max(0, videoW - (rx + innerW));
+  const headroomBottom = Math.max(0, videoH - (ry + innerH));
 
-  return {
-    padLeft,
-    padTop,
-    padRight,
-    padBottom,
-    padW: innerW + padLeft + padRight,
-    padH: innerH + padTop + padBottom,
-    innerX: padLeft,
-    innerY: padTop,
+  return enforceEvenPadding(
+    Math.min(desiredPad, headroomLeft),
+    Math.min(desiredPad, headroomTop),
+    Math.min(desiredPad, headroomRight),
+    Math.min(desiredPad, headroomBottom),
     innerW,
     innerH,
-  };
+    headroomLeft,
+    headroomTop,
+    headroomRight,
+    headroomBottom
+  );
 }
 
 /**
- * For drifting regions whose box moves across the video, we need a FIXED padded size
+ * For drifting regions whose box moves across the video, we need a FIXED, ALWAYS-EVEN padded size
  * across all frames so FFmpeg `crop=w=padW:h=padH` stays constant while `(x(t), y(t))` moves!
  * Computes uniform safe padding capped by the tightest margin along the entire keyframe path.
  */
@@ -220,40 +272,42 @@ export function computeRegionUniformPadding(
   videoH: number,
   desiredPad = 10
 ): RoiPadding {
-  const innerW = clamp(Math.round(region.w), 4, videoW);
-  const innerH = clamp(Math.round(region.h), 4, videoH);
+  const maxEvenW = Math.max(4, Math.floor(videoW / 2) * 2);
+  const maxEvenH = Math.max(4, Math.floor(videoH / 2) * 2);
+  const innerW = clamp(Math.round(region.w), 4, maxEvenW);
+  const innerH = clamp(Math.round(region.h), 4, maxEvenH);
 
   if (region.keyframes.length < 2) {
     return computeRoiPadding(region.x, region.y, innerW, innerH, videoW, videoH, desiredPad);
   }
 
-  let minLeft = desiredPad;
-  let minTop = desiredPad;
-  let minRight = desiredPad;
-  let minBottom = desiredPad;
+  let minHeadroomLeft = videoW;
+  let minHeadroomTop = videoH;
+  let minHeadroomRight = videoW;
+  let minHeadroomBottom = videoH;
 
   for (let i = 0; i < region.keyframes.length; i++) {
     const kf = region.keyframes[i];
     const rx = clamp(Math.round(kf.x), 0, Math.max(0, videoW - innerW));
     const ry = clamp(Math.round(kf.y), 0, Math.max(0, videoH - innerH));
-    minLeft = Math.min(minLeft, rx);
-    minTop = Math.min(minTop, ry);
-    minRight = Math.min(minRight, Math.max(0, videoW - (rx + innerW)));
-    minBottom = Math.min(minBottom, Math.max(0, videoH - (ry + innerH)));
+    minHeadroomLeft = Math.min(minHeadroomLeft, rx);
+    minHeadroomTop = Math.min(minHeadroomTop, ry);
+    minHeadroomRight = Math.min(minHeadroomRight, Math.max(0, videoW - (rx + innerW)));
+    minHeadroomBottom = Math.min(minHeadroomBottom, Math.max(0, videoH - (ry + innerH)));
   }
 
-  return {
-    padLeft: minLeft,
-    padTop: minTop,
-    padRight: minRight,
-    padBottom: minBottom,
-    padW: innerW + minLeft + minRight,
-    padH: innerH + minTop + minBottom,
-    innerX: minLeft,
-    innerY: minTop,
+  return enforceEvenPadding(
+    Math.min(desiredPad, minHeadroomLeft),
+    Math.min(desiredPad, minHeadroomTop),
+    Math.min(desiredPad, minHeadroomRight),
+    Math.min(desiredPad, minHeadroomBottom),
     innerW,
     innerH,
-  };
+    minHeadroomLeft,
+    minHeadroomTop,
+    minHeadroomRight,
+    minHeadroomBottom
+  );
 }
 
 /**
@@ -2348,7 +2402,9 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   const extraInputs: VideoWatermarkFilterAsset[] = [];
   const filterChains: string[] = [];
   let nextInputIdx = 1; // 0 is main video input
-  let currentVideoLabel = '[0:v]';
+  // Normalize pixel format (handles 10-bit HDR yuv420p10le, yuv444p, yuvj420p, etc.) before ROI ops
+  filterChains.push('[0:v]format=yuv420p[v_init]');
+  let currentVideoLabel = '[v_init]';
 
   const activeRegions = compiledRegions.filter((c) => c.region.enabled);
 
@@ -2392,14 +2448,16 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       (region.mode === 'delogo' || (matte && matte.effectiveStrategy === 'delogo')) &&
       !isDrifting
     ) {
-      const dx = clamp(Math.round(region.x), 1, Math.max(1, videoW - 4));
-      const dy = clamp(Math.round(region.y), 1, Math.max(1, videoH - 4));
-      const dw = clamp(Math.round(region.w), 2, Math.max(2, videoW - dx - 1));
-      const dh = clamp(Math.round(region.h), 2, Math.max(2, videoH - dy - 1));
-      filterChains.push(
-        `${currentVideoLabel}delogo=x=${dx}:y=${dy}:w=${dw}:h=${dh}${enableClause}${nextLabel}`
-      );
-      currentVideoLabel = nextLabel;
+      const dx = clamp(Math.round(region.x), 1, Math.max(1, videoW - 3));
+      const dy = clamp(Math.round(region.y), 1, Math.max(1, videoH - 3));
+      const dw = clamp(Math.round(region.w), 1, Math.max(1, videoW - dx - 1));
+      const dh = clamp(Math.round(region.h), 1, Math.max(1, videoH - dy - 1));
+      if (dx + dw <= videoW - 1 && dy + dh <= videoH - 1 && dw >= 2 && dh >= 2) {
+        filterChains.push(
+          `${currentVideoLabel}delogo=x=${dx}:y=${dy}:w=${dw}:h=${dh}${enableClause}${nextLabel}`
+        );
+        currentVideoLabel = nextLabel;
+      }
       continue;
     }
 
@@ -2435,16 +2493,19 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       });
       const feathIdx = nextInputIdx++;
 
+      // Cap boxblur radius strictly below chroma plane half-size (floor(min(w,h)/4) - 1) so thin boxes never EINVAL!
+      const maxSafeBlurRad = Math.max(1, Math.floor(Math.min(padding.padW, padding.padH) / 4) - 1);
+      const safeBlurRad = clamp(Math.round(bStr * 0.65), 1, Math.min(20, maxSafeBlurRad));
       const effectFilter =
         region.mode === 'blur'
-          ? `boxblur=${Math.max(2, Math.min(20, Math.round(bStr * 0.65)))}:2`
+          ? `boxblur=${safeBlurRad}:2`
           : `scale=max(2\\,iw/${Math.max(4, Math.round(bStr * 0.7))}):max(2\\,ih/${Math.max(4, Math.round(bStr * 0.7))}):flags=area,scale=${padding.padW}:${padding.padH}:flags=neighbor`;
 
       filterChains.push(`${currentVideoLabel}split=2${baseLbl}${roiLbl}`);
       filterChains.push(
-        `${roiLbl}crop=w=${padding.padW}:h=${padding.padH}:x='${xExpr}':y='${yExpr}',${effectFilter},format=yuva420p[pm${i}]`
+        `${roiLbl}crop=w=${padding.padW}:h=${padding.padH}:x='${xExpr}':y='${yExpr}':exact=1,setsar=1,${effectFilter},format=yuva420p[pm${i}]`
       );
-      filterChains.push(`[${feathIdx}:v]format=gray[fm${i}]`);
+      filterChains.push(`[${feathIdx}:v]setsar=1,format=gray[fm${i}]`);
       filterChains.push(`[pm${i}][fm${i}]alphamerge${procLbl}`);
       filterChains.push(
         `${baseLbl}${procLbl}overlay=x='${xExpr}':y='${yExpr}'${enableClause}:eof_action=pass${nextLabel}`
@@ -2462,18 +2523,20 @@ export function buildVideoWatermarkFFmpegPlan(params: {
 
     let pipeLbl = `[c${i}]`;
     filterChains.push(
-      `${roiLbl}crop=w=${padding.padW}:h=${padding.padH}:x='${xExpr}':y='${yExpr}'${pipeLbl}`
+      `${roiLbl}crop=w=${padding.padW}:h=${padding.padH}:x='${xExpr}':y='${yExpr}':exact=1,setsar=1${pipeLbl}`
     );
 
     if (matte.effectiveStrategy === 'delogo') {
       // Drifting delogo inside moving cropped ROI
-      const dx = clamp(padding.innerX, 1, Math.max(1, padding.padW - 4));
-      const dy = clamp(padding.innerY, 1, Math.max(1, padding.padH - 4));
-      const dw = clamp(padding.innerW, 2, Math.max(2, padding.padW - dx - 1));
-      const dh = clamp(padding.innerH, 2, Math.max(2, padding.padH - dy - 1));
-      const dLbl = `[d${i}]`;
-      filterChains.push(`${pipeLbl}delogo=x=${dx}:y=${dy}:w=${dw}:h=${dh}${dLbl}`);
-      pipeLbl = dLbl;
+      const dx = clamp(padding.innerX, 1, Math.max(1, padding.padW - 3));
+      const dy = clamp(padding.innerY, 1, Math.max(1, padding.padH - 3));
+      const dw = clamp(padding.innerW, 1, Math.max(1, padding.padW - dx - 1));
+      const dh = clamp(padding.innerH, 1, Math.max(1, padding.padH - dy - 1));
+      if (dx + dw <= padding.padW - 1 && dy + dh <= padding.padH - 1 && dw >= 2 && dh >= 2) {
+        const dLbl = `[d${i}]`;
+        filterChains.push(`${pipeLbl}delogo=x=${dx}:y=${dy}:w=${dw}:h=${dh}${dLbl}`);
+        pipeLbl = dLbl;
+      }
     } else {
       // Stage A: Exact Multi-Frame Inverse Alpha Unblending (`subtract` + `divide` in planar RGB `gbrp`)
       if (matte.effectiveStrategy === 'unblend' || matte.effectiveStrategy === 'hybrid') {
@@ -2491,8 +2554,8 @@ export function buildVideoWatermarkFFmpegPlan(params: {
         const keepIdx = nextInputIdx++;
 
         filterChains.push(`${pipeLbl}format=gbrp[cg${i}]`);
-        filterChains.push(`[${offIdx}:v]format=gbrp[og${i}]`);
-        filterChains.push(`[${keepIdx}:v]format=gbrp[kg${i}]`);
+        filterChains.push(`[${offIdx}:v]setsar=1,format=gbrp[og${i}]`);
+        filterChains.push(`[${keepIdx}:v]setsar=1,format=gbrp[kg${i}]`);
         filterChains.push(
           `[cg${i}][og${i}]blend=all_mode=subtract:eof_action=repeat[sub${i}]`
         );
@@ -2509,10 +2572,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
           name: coreName,
           pngBytes: encodeLosslessRgbaPng(matte.coreMaskRgba, matte.padW, matte.padH),
         });
-        // Note: `removelogo=filename=...` reads the PNG directly from the FFmpeg working directory
-        // (staged automatically via `extraInputs` — we don't even need a `-i` stream for it,
-        // wait: keeping it in `inputs` ensures both Electron staging & WASM VFS write it to disk!).
-        // Also convert to yuv420p for `removelogo` (which operates natively in YUV!).
         const postSil = matte.effectiveStrategy === 'silhouette' ? ',gblur=sigma=1.2' : '';
         filterChains.push(
           `${pipeLbl}format=yuv420p,removelogo=filename=${coreName}${postSil}[rem${i}]`
@@ -2530,7 +2589,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     const feathIdx = nextInputIdx++;
 
     filterChains.push(`${pipeLbl}format=yuva420p[py${i}]`);
-    filterChains.push(`[${feathIdx}:v]format=gray[fm${i}]`);
+    filterChains.push(`[${feathIdx}:v]setsar=1,format=gray[fm${i}]`);
     filterChains.push(`[py${i}][fm${i}]alphamerge[ov${i}]`);
     filterChains.push(
       `${baseLbl}[ov${i}]overlay=x='${xExpr}':y='${yExpr}'${enableClause}:eof_action=pass${nextLabel}`
