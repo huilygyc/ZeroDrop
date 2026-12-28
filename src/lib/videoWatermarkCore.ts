@@ -674,7 +674,7 @@ function blurFloat2D(src: Float32Array, w: number, h: number, radius: number): F
 }
 
 /**
- * Fast separable 3x3 Gaussian blur (exact match for FFmpeg `gblur=sigma=0.55..0.6`).
+ * Fast separable 3x3 Gaussian blur (exact match for FFmpeg `gblur=sigma=0.45..0.6`).
  */
 function gaussianBlur3x3(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
   const n = w * h;
@@ -703,6 +703,86 @@ function gaussianBlur3x3(src: Float32Array, w: number, h: number, sigma: number)
     out[(h - 1) * w + x] = tmp[(h - 2) * w + x] * c1 + tmp[(h - 1) * w + x] * (c0 + c1);
   }
 
+  return out;
+}
+
+/**
+ * General separable Gaussian blur for arbitrary small sigma (matches FFmpeg `gblur=sigma=1.2`).
+ */
+function gaussianBlurFloat2D(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
+  const n = w * h;
+  if (sigma <= 0.05 || w < 2 || h < 2) return new Float32Array(src);
+  const rad = Math.max(1, Math.min(6, Math.ceil(sigma * 2.5)));
+  const k = new Float32Array(rad + 1);
+  let kSum = 1;
+  k[0] = 1;
+  const inv2s2 = 1 / (2 * sigma * sigma);
+  for (let r = 1; r <= rad; r++) {
+    const v = Math.exp(-r * r * inv2s2);
+    k[r] = v;
+    kSum += 2 * v;
+  }
+  for (let r = 0; r <= rad; r++) k[r] /= kSum;
+
+  const tmp = new Float32Array(n);
+  const out = new Float32Array(n);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let s = src[row + x] * k[0];
+      for (let r = 1; r <= rad; r++) {
+        const xl = x - r >= 0 ? x - r : 0;
+        const xr = x + r < w ? x + r : w - 1;
+        s += (src[row + xl] + src[row + xr]) * k[r];
+      }
+      tmp[row + x] = s;
+    }
+  }
+
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      let s = tmp[y * w + x] * k[0];
+      for (let r = 1; r <= rad; r++) {
+        const yt = y - r >= 0 ? y - r : 0;
+        const yb = y + r < h ? y + r : h - 1;
+        s += (tmp[yt * w + x] + tmp[yb * w + x]) * k[r];
+      }
+      out[y * w + x] = s;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 3x3 Sobel gradient magnitude (matches FFmpeg `sobel` filter scale: sqrt(gx^2 + gy^2) clamped to [0, 255]).
+ */
+function sobelMag2D(src: Float32Array, w: number, h: number): Float32Array {
+  const out = new Float32Array(w * h);
+  if (w < 3 || h < 3) return out;
+  for (let y = 0; y < h; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y + 1 < h ? y + 1 : h - 1;
+    const r0 = ym * w;
+    const r1 = y * w;
+    const r2 = yp * w;
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < w ? x + 1 : w - 1;
+      const tl = src[r0 + xm];
+      const tc = src[r0 + x];
+      const tr = src[r0 + xp];
+      const ml = src[r1 + xm];
+      const mr = src[r1 + xp];
+      const bl = src[r2 + xm];
+      const bc = src[r2 + x];
+      const br = src[r2 + xp];
+      const gx = -tl - 2 * ml - bl + tr + 2 * mr + br;
+      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+      out[r1 + x] = Math.min(255, Math.hypot(gx, gy));
+    }
+  }
   return out;
 }
 
@@ -2814,10 +2894,12 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // Hollow-contour rim mask for mask-excluded edge-preserving rim bridging (erases 2-3px H.264
-    // DCT/deblocking contour etch on filled icons/stars while keeping real textures razor-sharp!).
+    // Hollow-contour rim mask for flatness-gated edge-preserving rim bridging (erases H.264
+    // DCT/deblocking contour etch on smooth walls & bright beams while shutting off cleanly on
+    // moving rain mist, diagonal shadows, stone steps, and dark grass so zero glass-lens warp appears!).
     // Restricted to filled-icon/star components so thin 2-4px text strokes are never touched.
-    // Strictly clipped to [2..w-3, 2..h-3] to guarantee >= 2px clean black border for `removelogo`.
+    // Uses 0.06 step sensitivity (captures all sharp tapered tips) + tight 4-connected +1px expansion,
+    // strictly clipped to [2..w-3, 2..h-3] to guarantee >= 2px clean black border for `removelogo`.
     let rimMaskRgba: Uint8ClampedArray | undefined;
     let hasRimPolish = false;
     if (w >= 8 && h >= 8 && (hasFilledBody || filledBodyPixels >= 4)) {
@@ -2839,7 +2921,7 @@ export function estimateVideoWatermarkMatte(
               if (av > mx) mx = av;
             }
           }
-          if (mx - mn > 0.14) {
+          if (mx - mn > 0.06) {
             rimSeed[idx] = 1;
           }
         }
@@ -2853,18 +2935,14 @@ export function estimateVideoWatermarkMatte(
       for (let y = 2; y < h - 2; y++) {
         const row = y * w;
         for (let x = 2; x < w - 2; x++) {
-          let hit = 0;
-          for (let dy = -1; dy <= 1 && !hit; dy++) {
-            const rOff = (y + dy) * w;
-            for (let dx = -1; dx <= 1; dx++) {
-              if (rimSeed[rOff + (x + dx)]) {
-                hit = 1;
-                break;
-              }
-            }
-          }
-          if (hit) {
-            const idx = row + x;
+          const idx = row + x;
+          if (
+            rimSeed[idx] ||
+            rimSeed[idx - 1] ||
+            rimSeed[idx + 1] ||
+            rimSeed[idx - w] ||
+            rimSeed[idx + w]
+          ) {
             rimBin[idx] = 1;
             const p4 = idx << 2;
             rimBytes[p4] = 255;
@@ -3199,17 +3277,18 @@ export function applyMatteToFramePatch(
           const yRem = solveHarmonicScalarInpaint(yOut, rimBinY, w, h, rimYIdxs, 45);
           const uRem = solveHarmonicScalarInpaint(uOut, rimBinC, cw, ch, rimCIdxs, 35);
           const vRem = solveHarmonicScalarInpaint(vOut, rimBinC, cw, ch, rimCIdxs, 35);
-          const yBridged = gaussianBlur3x3(yRem, w, h, 0.55);
-          const uBridged = gaussianBlur3x3(uRem, cw, ch, 0.55);
-          const vBridged = gaussianBlur3x3(vRem, cw, ch, 0.55);
-          const rmY = gaussianBlur3x3(rimFloatY, w, h, 0.6);
+          const sobelBlur = gaussianBlurFloat2D(sobelMag2D(yRem, w, h), w, h, 1.2);
+          const rmRaw = gaussianBlur3x3(rimFloatY, w, h, 0.45);
+          const rmGated = new Float32Array(n);
 
           for (let i = 0; i < n; i++) {
-            const m = rmY[i];
+            const flatW = clamp((14 - sobelBlur[i]) / 8, 0, 1);
+            const m = rmRaw[i] * flatW;
+            rmGated[i] = m;
             if (m <= 1e-4) continue;
             const aVal = yOut[i];
-            const bVal = yBridged[i];
-            const epW = clamp((22 - Math.abs(aVal - bVal)) / 12, 0, 1);
+            const bVal = yRem[i];
+            const epW = clamp((18 - Math.abs(aVal - bVal)) / 6, 0, 1);
             const yEp = aVal + (bVal - aVal) * epW;
             yFinal[i] = aVal * (1 - m) + yEp * m;
           }
@@ -3221,11 +3300,18 @@ export function applyMatteToFramePatch(
               const x0 = ux << 1;
               const mc =
                 0.25 *
-                (rmY[row0 + x0] + rmY[row0 + x0 + 1] + rmY[row1 + x0] + rmY[row1 + x0 + 1]);
+                (rmGated[row0 + x0] +
+                  rmGated[row0 + x0 + 1] +
+                  rmGated[row1 + x0] +
+                  rmGated[row1 + x0 + 1]);
               if (mc <= 1e-4) continue;
               const ci = cRow + ux;
-              uFinal[ci] = uOut[ci] * (1 - mc) + uBridged[ci] * mc;
-              vFinal[ci] = vOut[ci] * (1 - mc) + vBridged[ci] * mc;
+              const uEpW = clamp((6 - Math.abs(uOut[ci] - uRem[ci])) / 3, 0, 1);
+              const vEpW = clamp((6 - Math.abs(vOut[ci] - vRem[ci])) / 3, 0, 1);
+              const uEp = uOut[ci] + (uRem[ci] - uOut[ci]) * uEpW;
+              const vEp = vOut[ci] + (vRem[ci] - vOut[ci]) * vEpW;
+              uFinal[ci] = uOut[ci] * (1 - mc) + uEp * mc;
+              vFinal[ci] = vOut[ci] * (1 - mc) + vEp * mc;
             }
           }
         }
@@ -4070,22 +4156,31 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               pngBytes: encodeLosslessRgbaPng(y12.rimMaskRgba, matte.padW, matte.padH),
             });
             const rimIdx = nextInputIdx++;
-            // Hollow-contour mask-excluded edge-preserving rim bridge:
+            // Sobel-flatness-gated hollow-contour rim bridge:
             // `removelogo` bridges ONLY the thin ringing contour strictly from clean unblended interior +
-            // clean untouched exterior; `blend` takes 100% bridged rim where |A-B| <= 10 Y (erasing H.264
-            // contour etch) and smoothly reverts to razor-sharp unblend where |A-B| >= 22 Y (preserving
-            // stone cracks, rain ripples & plant leaves!), composited via proper 3-plane yuv420p mask!
+            // clean untouched exterior (with ZERO extra blur!). Local background flatness from `sobel`
+            // on the bridged luma turns the rim bridge 100% ON on smooth walls/flashlight beams
+            // (sobel <= 6, |A-B| <= 12 -> erases H.264 contour etch completely with zero pinhole dots)
+            // and cleanly 100% OFF on moving rain mist, diagonal shadows, stone steps, water splashes &
+            // dark grass (sobel >= 14 or |A-B| >= 18 -> zero glass-lens refraction warp!). Video stream
+            // `[fly]` goes FIRST in `blend=multiply:eof_action=repeat` for rock-solid FFmpeg 5.1.4 WASM + native 7/8 sync!
             filterChains.push(
               `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
             );
             filterChains.push(
-              `[ub${i}]removelogo=filename=${rimName},gblur=sigma=0.55[ur${i}]`
+              `[ub${i}]removelogo=filename=${rimName},split=2[ur${i}][ure${i}]`
             );
             filterChains.push(
-              `[ua1${i}][ur${i}]blend=c0_expr='A+(B-A)*clip((22-abs(A-B))/12,0,1)':c1_expr='B':c2_expr='B'[uep${i}]`
+              `[ure${i}]extractplanes=y,sobel,gblur=sigma=1.2,lut=y='clip((14-val)*255/8,0,255)'[fly${i}]`
             );
             filterChains.push(
-              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.6,split=2[rmy${i}][rmc0${i}]`
+              `[ua1${i}][ur${i}]blend=c0_expr='A+(B-A)*clip((18-abs(A-B))/6,0,1)':c1_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)':c2_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)'[uep${i}]`
+            );
+            filterChains.push(
+              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.45[rmr${i}]`
+            );
+            filterChains.push(
+              `[fly${i}][rmr${i}]blend=all_mode=multiply:eof_action=repeat,split=2[rmy${i}][rmc0${i}]`
             );
             filterChains.push(
               `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[rmu${i}][rmv${i}]`
