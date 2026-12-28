@@ -718,7 +718,7 @@ function gaussianBlur3x3(src: Float32Array, w: number, h: number, sigma: number)
 function gaussianBlurFloat2D(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
   const n = w * h;
   if (sigma <= 0.05 || w < 2 || h < 2) return new Float32Array(src);
-  const rad = Math.max(1, Math.min(6, Math.ceil(sigma * 2.5)));
+  const rad = Math.max(1, Math.min(6, Math.ceil(sigma * 2.8)));
   const k = new Float32Array(rad + 1);
   let kSum = 1;
   k[0] = 1;
@@ -1357,7 +1357,8 @@ function rgbaToTvYuv420(
 }
 
 function toPng12(v12: number): number {
-  return clamp(Math.round(v12), 0, 4095) << 4;
+  const v = clamp(Math.round(v12), 0, 4095);
+  return (v << 4) | (v >>> 8);
 }
 
 /**
@@ -2372,6 +2373,7 @@ export function estimateVideoWatermarkMatte(
     // Tightly gated on deep-interior flatness (MAD/median < 0.08, >= 25 interior px) so gradient
     // logos and thin text strokes are completely untouched while uniform filled badges/stars lose
     // per-pixel harmonic estimation blotches (-1.5..-3.5 Y) and spurious outside micro-speckles!
+    let uniformRefA = fit.aCore;
     const rawAlphaY = Float32Array.from(estAlphaY);
     if (w >= 6 && h >= 6) {
       const intAlphas: number[] = [];
@@ -2548,6 +2550,7 @@ export function estimateVideoWatermarkMatte(
               }
             }
           }
+          uniformRefA = refA;
 
           // Eliminate fixed-pattern salt-and-pepper estimation noise across BOTH the uniform body
           // AND narrow 3-5px arms (orthCnt >= 3), while proportionally rescaling transition edge pixels!
@@ -2597,25 +2600,206 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // Exact 4:2:0 box-averaged chroma alpha: alpha_UV = avg2x2(alpha_Y)!
+    // Self-calibrated 4:2:0 chroma PSF (`sigma_c`) + deep-interior chroma white-point (`refWU`, `refWV`):
+    // Real H.264/HEVC 4:2:0 chroma undergoes multi-tap low-pass downsampling + 4x4 DCT/deblocking,
+    // making true `alpha_UV` smoother than a sharp 2x2 box average, while synthetic 2x2-box clips
+    // self-calibrate cleanly back to `sigma_c = 0.0`.
+    const aUVBox = new Float32Array(cn);
     for (let uy = 0; uy < ch; uy++) {
       const row0 = (uy << 1) * w;
       const row1 = row0 + w;
       const cRow = uy * cw;
       for (let ux = 0; ux < cw; ux++) {
         const x0 = ux << 1;
-        const aUV =
+        aUVBox[cRow + ux] =
           0.25 *
           (estAlphaY[row0 + x0] +
             estAlphaY[row0 + x0 + 1] +
             estAlphaY[row1 + x0] +
             estAlphaY[row1 + x0 + 1]);
-        if (aUV > 0.005) {
-          const cidx = cRow + ux;
-          estAlphaUV[cidx] = aUV;
-          estOffU[cidx] = aUV * fit.W_U;
-          estOffV[cidx] = aUV * fit.W_V;
+      }
+    }
+
+    let bestChromaSigma = 0;
+    if (cw >= 6 && ch >= 6 && N >= 4) {
+      const cEdgePts: Array<{ ci: number; gx: number; gy: number }> = [];
+      for (let uy = 2; uy < ch - 2; uy++) {
+        const cRow = uy * cw;
+        for (let ux = 2; ux < cw - 2; ux++) {
+          const ci = cRow + ux;
+          const gx = aUVBox[ci + 1] - aUVBox[ci - 1];
+          const gy = aUVBox[ci + cw] - aUVBox[ci - cw];
+          if (Math.hypot(gx, gy) > 0.04) cEdgePts.push({ ci, gx, gy });
         }
+      }
+
+      if (cEdgePts.length >= 6) {
+        const chromaFrameActive = new Uint8Array(N);
+        let activeChromaFrames = 0;
+        for (let k = 0; k < N; k++) {
+          const uf = uFrames[k];
+          const vf = vFrames[k];
+          let su = 0;
+          let sv = 0;
+          let sc = 0;
+          for (let uy = 1; uy < ch - 1; uy++) {
+            const cRow = uy * cw;
+            for (let ux = 1; ux < cw - 1; ux++) {
+              if (ux < 4 || ux >= cw - 4 || uy < 4 || uy >= ch - 4) {
+                su += uf[cRow + ux];
+                sv += vf[cRow + ux];
+                sc++;
+              }
+            }
+          }
+          if (sc > 0 && Math.hypot(su / sc - fit.W_U, sv / sc - fit.W_V) >= 3.0) {
+            chromaFrameActive[k] = 1;
+            activeChromaFrames++;
+          }
+        }
+
+        if (activeChromaFrames >= 1) {
+          const sigCandidates = [0.0, 0.5, 0.85, 1.15];
+          const unbU = new Float32Array(cn);
+          const unbV = new Float32Array(cn);
+          let bestLoss = Infinity;
+          for (let si = 0; si < sigCandidates.length; si++) {
+            const sig = sigCandidates[si];
+            const aC = sig > 0.05 ? gaussianBlurFloat2D(aUVBox, cw, ch, sig) : aUVBox;
+            let loss = 0;
+            for (let k = 0; k < N; k++) {
+              if (!chromaFrameActive[k]) continue;
+              const uf = uFrames[k];
+              const vf = vFrames[k];
+              for (let ci = 0; ci < cn; ci++) {
+                const a = aC[ci];
+                if (a > 0.002) {
+                  const invKeep = 1 / Math.max(0.15, 1 - a);
+                  unbU[ci] = (uf[ci] - a * fit.W_U) * invKeep;
+                  unbV[ci] = (vf[ci] - a * fit.W_V) * invKeep;
+                } else {
+                  unbU[ci] = uf[ci];
+                  unbV[ci] = vf[ci];
+                }
+              }
+              let dotU = 0;
+              let dotV = 0;
+              for (let ei = 0; ei < cEdgePts.length; ei++) {
+                const ep = cEdgePts[ei];
+                const ci = ep.ci;
+                dotU += (unbU[ci + 1] - unbU[ci - 1]) * ep.gx + (unbU[ci + cw] - unbU[ci - cw]) * ep.gy;
+                dotV += (unbV[ci + 1] - unbV[ci - 1]) * ep.gx + (unbV[ci + cw] - unbV[ci - cw]) * ep.gy;
+              }
+              loss += frameWeights[k] * (Math.abs(dotU) + Math.abs(dotV));
+            }
+            if (loss < bestLoss) {
+              bestLoss = loss;
+              bestChromaSigma = sig;
+            }
+          }
+        }
+      }
+    }
+
+    const finalAUV =
+      bestChromaSigma > 0.05 ? gaussianBlurFloat2D(aUVBox, cw, ch, bestChromaSigma) : aUVBox;
+
+    // Deep-interior chroma white-point estimation (`refWU`, `refWV`) using box-invariant local exterior ring:
+    // Recovers exact sub-unit neutral/off-white chroma tint instead of hard-clamping to (128, 128).
+    let refWU = fit.W_U;
+    let refWV = fit.W_V;
+    if (uniformRefA >= 0.08 && cw >= 8 && ch >= 8 && N >= 4) {
+      const deepC: Array<{ ci: number; a: number }> = [];
+      const cleanExtC: number[] = [];
+      for (let uy = 2; uy < ch - 2; uy++) {
+        const cRow = uy * cw;
+        for (let ux = 2; ux < cw - 2; ux++) {
+          const ci = cRow + ux;
+          const a = finalAUV[ci];
+          if (a >= uniformRefA * 0.82) {
+            deepC.push({ ci, a });
+          } else if (a <= 0.003 && ux >= 3 && ux < cw - 3 && uy >= 3 && uy < ch - 3) {
+            let near = false;
+            for (let dy = -4; dy <= 4 && !near; dy++) {
+              const ny = uy + dy;
+              if (ny < 0 || ny >= ch) continue;
+              const nRow = ny * cw;
+              for (let dx = -4; dx <= 4 && !near; dx++) {
+                const nx = ux + dx;
+                if (nx >= 0 && nx < cw && aUVBox[nRow + nx] > 0.1) near = true;
+              }
+            }
+            if (near) cleanExtC.push(ci);
+          }
+        }
+      }
+      if (deepC.length >= 6 && cleanExtC.length >= 12) {
+        let meanA = 0;
+        for (let i = 0; i < deepC.length; i++) meanA += deepC[i].a;
+        meanA /= deepC.length;
+        if (meanA >= 0.08) {
+          const uEst = new Float32Array(N);
+          const vEst = new Float32Array(N);
+          const invDeep = 1 / deepC.length;
+          const invExt = 1 / cleanExtC.length;
+          for (let k = 0; k < N; k++) {
+            const uf = uFrames[k];
+            const vf = vFrames[k];
+            let siU = 0;
+            let siV = 0;
+            let soU = 0;
+            let soV = 0;
+            for (let i = 0; i < deepC.length; i++) {
+              const ci = deepC[i].ci;
+              siU += uf[ci];
+              siV += vf[ci];
+            }
+            for (let i = 0; i < cleanExtC.length; i++) {
+              const ci = cleanExtC[i];
+              soU += uf[ci];
+              soV += vf[ci];
+            }
+            siU *= invDeep;
+            siV *= invDeep;
+            soU *= invExt;
+            soV *= invExt;
+            uEst[k] = soU + (siU - soU) / meanA;
+            vEst[k] = soV + (siV - soV) / meanA;
+          }
+          let wu = fit.W_U;
+          let wv = fit.W_V;
+          for (let it = 0; it < 5; it++) {
+            let su = 0;
+            let wsu = 0;
+            let sv = 0;
+            let wsv = 0;
+            for (let k = 0; k < N; k++) {
+              const eu = Math.abs(uEst[k] - wu);
+              const ev = Math.abs(vEst[k] - wv);
+              const wku = frameWeights[k] * (eu <= 1.5 ? 1 : 1.5 / eu);
+              const wkv = frameWeights[k] * (ev <= 1.5 ? 1 : 1.5 / ev);
+              su += wku * uEst[k];
+              wsu += wku;
+              sv += wkv * vEst[k];
+              wsv += wkv;
+            }
+            if (wsu > 1e-6) wu = su / wsu;
+            if (wsv > 1e-6) wv = sv / wsv;
+          }
+          if (Math.abs(wu - fit.W_U) <= 12 && Math.abs(wv - fit.W_V) <= 12) {
+            refWU = Math.abs(wu - 128) <= 3.0 ? 0.7 * wu + 0.3 * 128 : clamp(wu, 16, 240);
+            refWV = Math.abs(wv - 128) <= 3.0 ? 0.7 * wv + 0.3 * 128 : clamp(wv, 16, 240);
+          }
+        }
+      }
+    }
+
+    for (let cidx = 0; cidx < cn; cidx++) {
+      const aUV = finalAUV[cidx];
+      if (aUV > 0.004) {
+        estAlphaUV[cidx] = aUV;
+        estOffU[cidx] = aUV * refWU;
+        estOffV[cidx] = aUV * refWV;
       }
     }
   } else if (isBiPolarMono) {
@@ -3106,9 +3290,10 @@ export function estimateVideoWatermarkMatte(
     const keepU16 = new Uint16Array(cn);
     const offV16 = new Uint16Array(cn);
     const keepV16 = new Uint16Array(cn);
-    keepY16.fill(4095 << 4);
-    keepU16.fill(4095 << 4);
-    keepV16.fill(4095 << 4);
+    const keepIdentity12 = toPng12(4095);
+    keepY16.fill(keepIdentity12);
+    keepU16.fill(keepIdentity12);
+    keepV16.fill(keepIdentity12);
 
     // Populate Y 12-bit planes (and legacy 8-bit RGBA maps for external callers)
     const activeYAlpha = new Float32Array(n);
@@ -3158,7 +3343,7 @@ export function estimateVideoWatermarkMatte(
       for (let ux = 0; ux < cw; ux++) {
         const cidx = cRow + ux;
         const aUV = estAlphaUV[cidx];
-        if (aUV <= 0.005) continue;
+        if (aUV <= 0.004) continue;
         const clampedAUV = Math.min(aUV, cap);
         const scale = aUV > 1e-5 ? clampedAUV / aUV : 1;
         offU16[cidx] = toPng12(estOffU[cidx] * scale * 16);
@@ -3582,16 +3767,28 @@ export function applyMatteToFramePatch(
           const rmRaw = gaussianBlur3x3(rimFloatY, w, h, 0.45);
           const rmGated = new Float32Array(n);
 
+          // Stage 1: Dual-regime hollow-contour rim bridge (lockstep with FFmpeg export!):
+          //  - Micro-ringing branch (Y-only, no Sobel gate, |A-B| <= 6.5) cleans textured contour dipoles
+          //  - Smooth-surface branch (Sobel gate 3..9, |A-B| <= 16 Y / 4 UV) bridges flat walls/beams
           for (let i = 0; i < n; i++) {
-            const flatW = clamp((14 - sobelBlur[i]) / 8, 0, 1);
-            const m = rmRaw[i] * flatW;
+            const rm = rmRaw[i];
+            const flatW = clamp((9 - sobelBlur[i]) / 6, 0, 1);
+            const m = rm * flatW;
             rmGated[i] = m;
-            if (m <= 1e-4) continue;
+            if (rm <= 1e-4) continue;
             const aVal = yOut[i];
             const bVal = yRem[i];
-            const epW = clamp((18 - Math.abs(aVal - bVal)) / 6, 0, 1);
-            const yEp = aVal + (bVal - aVal) * epW;
-            yFinal[i] = aVal * (1 - m) + yEp * m;
+            const diff = Math.abs(aVal - bVal);
+            const micW = clamp((6.5 - diff) / 3, 0, 1);
+            const yMic = aVal + (bVal - aVal) * micW;
+            const yAfterMic = aVal * (1 - rm) + yMic * rm;
+            if (m <= 1e-4) {
+              yFinal[i] = yAfterMic;
+            } else {
+              const epW = clamp((16 - diff) / 6, 0, 1);
+              const yEp = aVal + (bVal - aVal) * epW;
+              yFinal[i] = yAfterMic * (1 - m) + yEp * m;
+            }
           }
           for (let uy = 0; uy < ch; uy++) {
             const row0 = (uy << 1) * w;
@@ -3607,8 +3804,8 @@ export function applyMatteToFramePatch(
                   rmGated[row1 + x0 + 1]);
               if (mc <= 1e-4) continue;
               const ci = cRow + ux;
-              const uEpW = clamp((6 - Math.abs(uOut[ci] - uRem[ci])) / 3, 0, 1);
-              const vEpW = clamp((6 - Math.abs(vOut[ci] - vRem[ci])) / 3, 0, 1);
+              const uEpW = clamp((4 - Math.abs(uOut[ci] - uRem[ci])) / 2, 0, 1);
+              const vEpW = clamp((4 - Math.abs(vOut[ci] - vRem[ci])) / 2, 0, 1);
               const uEp = uOut[ci] + (uRem[ci] - uOut[ci]) * uEpW;
               const vEp = vOut[ci] + (vRem[ci] - vOut[ci]) * vEpW;
               uFinal[ci] = uOut[ci] * (1 - mc) + uEp * mc;
@@ -3616,57 +3813,32 @@ export function applyMatteToFramePatch(
             }
           }
 
-          // Stage 2: Edge-preserving 3x3 median + gentle bilateral strictly on tight 3px alpha step
-          // (matches FFmpeg `median=radius=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=7` — erases 1px
-          // H.264 hairline impulses across shadows/steps/puddles/dark grass while preserving edges!)
+          // Stage 2: Luma-only (`planes=1`) 3x3 median + gentle bilateral strictly on tight 3px alpha step
+          // (matches FFmpeg `median=radius=1:planes=1,bilateral=sigmaS=1.3:sigmaR=0.025:planes=1` — never
+          // touches 4:2:0 chroma so thin green foliage & colored micro-details remain 100% crisp!)
           const edgeMaskSrc = matte.yuv12.rimEdgeMaskRgba || rimMaskRgba;
           const edgeFloatY = new Float32Array(n);
           for (let i = 0; i < n; i++) {
             if (edgeMaskSrc[i << 2] > 127) edgeFloatY[i] = 1;
           }
           const emY = gaussianBlur3x3(edgeFloatY, w, h, 0.35);
-          const yMedBil = bilateral3x3Float(median3x3Float(yFinal, w, h), w, h, 1.4, 7.65);
-          const uMedBil = bilateral3x3Float(median3x3Float(uFinal, cw, ch), cw, ch, 1.4, 7.65);
-          const vMedBil = bilateral3x3Float(median3x3Float(vFinal, cw, ch), cw, ch, 1.4, 7.65);
+          const yMedBil = bilateral3x3Float(median3x3Float(yFinal, w, h), w, h, 1.3, 6.375);
 
           for (let i = 0; i < n; i++) {
             const m = emY[i];
             if (m <= 1e-4) continue;
             const aVal = yFinal[i];
             const bVal = yMedBil[i];
-            const epW = clamp((14 - Math.abs(aVal - bVal)) / 5, 0, 1);
+            const epW = clamp((12 - Math.abs(aVal - bVal)) / 4, 0, 1);
             const yEp = aVal + (bVal - aVal) * epW;
             yFinal[i] = aVal * (1 - m) + yEp * m;
           }
-          for (let uy = 0; uy < ch; uy++) {
-            const row0 = (uy << 1) * w;
-            const row1 = row0 + w;
-            const cRow = uy * cw;
-            for (let ux = 0; ux < cw; ux++) {
-              const x0 = ux << 1;
-              const mc =
-                0.25 *
-                (emY[row0 + x0] + emY[row0 + x0 + 1] + emY[row1 + x0] + emY[row1 + x0 + 1]);
-              if (mc <= 1e-4) continue;
-              const ci = cRow + ux;
-              const uEpW = clamp((5 - Math.abs(uFinal[ci] - uMedBil[ci])) / 2, 0, 1);
-              const vEpW = clamp((5 - Math.abs(vFinal[ci] - vMedBil[ci])) / 2, 0, 1);
-              const uEp = uFinal[ci] + (uMedBil[ci] - uFinal[ci]) * uEpW;
-              const vEp = vFinal[ci] + (vMedBil[ci] - vFinal[ci]) * vEpW;
-              uFinal[ci] = uFinal[ci] * (1 - mc) + uEp * mc;
-              vFinal[ci] = vFinal[ci] * (1 - mc) + vEp * mc;
-            }
-          }
 
-          // Stage 3: Gentle edge-preserving bilateral normalization inside unblended watermark
-          // (mirrors FFmpeg `bilateral=sigmaS=1.5:sigmaR=0.018:planes=7` — removes 1/(1-a)-amplified
-          // H.264 quantization blockiness on smooth/dark scenes while keeping sharp edges untouched!)
-          const yNorm = bilateral3x3Float(yFinal, w, h, 1.5, 4.59);
-          const uNorm = bilateral3x3Float(uFinal, cw, ch, 1.5, 4.59);
-          const vNorm = bilateral3x3Float(vFinal, cw, ch, 1.5, 4.59);
+          // Stage 3: Luma-only (`planes=1`) gentle edge-preserving bilateral normalization inside unblended
+          // watermark (mirrors FFmpeg `bilateral=sigmaS=1.4:sigmaR=0.017:planes=1` — normalizes luma
+          // blockiness without desaturating foliage chroma or introducing moving chroma trails!)
+          const yNorm = bilateral3x3Float(yFinal, w, h, 1.4, 4.335);
           yFinal.set(yNorm);
-          uFinal.set(uNorm);
-          vFinal.set(vNorm);
         }
       }
 
@@ -4520,31 +4692,39 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               pngBytes: encodeLosslessRgbaPng(edgeMaskSrc, matte.padW, matte.padH),
             });
             const edgeIdx = nextInputIdx++;
-            // Two-stage zero-lens / zero-hairline contour polish:
-            // Stage 1: Sobel-flatness-gated hollow-contour `removelogo` bridge on 4-connected rim
-            //   - Smooth walls/flashlight beams (sobel <= 6, |A-B| <= 12) -> erases H.264 contour etch completely.
-            //   - Moving textures (sobel >= 14) -> shuts off cleanly so zero glass-lens refraction warp appears.
-            // Stage 2: Edge-preserving 3x3 `median` + subtle `bilateral` strictly on tight 3px alpha step (`wm_edge`):
-            //   - Rank-order median + range-clamped bilateral preserve real step edges (diagonal shadows, stone
-            //     steps, water droplets, dark grass blades) razor-sharp while completely eliminating residual 1px
-            //     H.264 dotted hairlines across textured regions!
+            // Grass-safe, zero-chroma-ghost 3-stage contour polish (all compatible with WASM @ffmpeg/core@0.12.10):
+            // Stage 1: Dual-regime hollow-contour `removelogo` bridge on 4-connected rim (single `removelogo` call):
+            //   - Smooth-surface branch (Sobel gate 3..9, |A-B| <= 16 Y / 4 UV) bridges flat walls & flashlight beams
+            //     completely without false-firing on low-contrast dark foliage/grass blades.
+            //   - Micro-ringing branch (`umic`, Y-only, no Sobel gate, |A-B| <= 6.5) erases subtle +-2..3 Y H.264
+            //     deblocking dipoles across stone steps & textures while rolling off to 0 on real blades/cracks.
+            // Stage 2: Luma-only (`planes=1`) 3x3 `median` + `bilateral` strictly on tight 3px alpha step (`wm_edge`):
+            //   Eliminates 1px luma hairlines without touching 4:2:0 U/V so thin 2-4px green blades keep full chroma.
+            // Stage 3: Luma-only (`planes=1`) gentle `bilateral` + `atadenoise` (U/V temporal weights = 0):
+            //   Normalizes 1/(1-a)-amplified luma noise/flicker with zero chroma desaturation or moving chroma trails!
             filterChains.push(
-              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
+              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=4[ua1${i}][ua2${i}][ua3${i}][ub${i}]`
             );
             filterChains.push(
-              `[ub${i}]removelogo=filename=${rimName},split=2[ur${i}][ure${i}]`
+              `[ub${i}]removelogo=filename=${rimName},split=3[ur1${i}][ur2${i}][ure${i}]`
             );
             filterChains.push(
-              `[ure${i}]extractplanes=y,sobel,gblur=sigma=1.2,lut=y='clip((14-val)*255/8,0,255)'[fly${i}]`
+              `[ure${i}]extractplanes=y,sobel,gblur=sigma=1.2,lut=y='clip((9-val)*255/6,0,255)'[fly${i}]`
             );
             filterChains.push(
-              `[ua1${i}][ur${i}]blend=c0_expr='A+(B-A)*clip((18-abs(A-B))/6,0,1)':c1_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)':c2_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)'[uep${i}]`
+              `[ua1${i}][ur1${i}]blend=c0_expr='A+(B-A)*clip((16-abs(A-B))/6,0,1)':c1_expr='A+(B-A)*clip((4-abs(A-B))/2,0,1)':c2_expr='A+(B-A)*clip((4-abs(A-B))/2,0,1)'[uep${i}]`
             );
             filterChains.push(
-              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.45[rmr${i}]`
+              `[ua3${i}][ur2${i}]blend=c0_expr='A+(B-A)*clip((6.5-abs(A-B))/3,0,1)':c1_expr='A':c2_expr='A'[umic${i}]`
             );
             filterChains.push(
-              `[fly${i}][rmr${i}]blend=all_mode=multiply:eof_action=repeat,split=2[rmy${i}][rmc0${i}]`
+              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.45,split=2[rmr1${i}][rmr2${i}]`
+            );
+            filterChains.push(
+              `[ua2${i}][umic${i}][rmr2${i}]maskedmerge=planes=1[um1${i}]`
+            );
+            filterChains.push(
+              `[fly${i}][rmr1${i}]blend=all_mode=multiply:eof_action=repeat,split=2[rmy${i}][rmc0${i}]`
             );
             filterChains.push(
               `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[rmu${i}][rmv${i}]`
@@ -4553,29 +4733,19 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p[rm_yuv${i}]`
             );
             filterChains.push(
-              `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
+              `[um1${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
             );
             filterChains.push(
-              `[m3${i}]median=radius=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=7[med${i}]`
+              `[m3${i}]median=radius=1:planes=1,bilateral=sigmaS=1.3:sigmaR=0.025:planes=1[med${i}]`
             );
             filterChains.push(
-              `[m1${i}][med${i}]blend=c0_expr='A+(B-A)*clip((14-abs(A-B))/5,0,1)':c1_expr='A+(B-A)*clip((5-abs(A-B))/2,0,1)':c2_expr='A+(B-A)*clip((5-abs(A-B))/2,0,1)'[mep${i}]`
+              `[m1${i}][med${i}]blend=c0_expr='A+(B-A)*clip((12-abs(A-B))/4,0,1)':c1_expr='A':c2_expr='A'[mep${i}]`
             );
             filterChains.push(
-              `[${edgeIdx}:v]setsar=1,format=gray,gblur=sigma=0.35,split=2[tmy${i}][tmc${i}]`
+              `[${edgeIdx}:v]setsar=1,format=gray,gblur=sigma=0.35[tmy${i}]`
             );
             filterChains.push(
-              `[tmc${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[tmu${i}][tmv${i}]`
-            );
-            filterChains.push(
-              `[tmy${i}][tmu${i}][tmv${i}]mergeplanes=0x001020:yuv420p[tm_yuv${i}]`
-            );
-            // Stage 3: Gentle edge-preserving bilateral + adaptive temporal averaging strictly inside
-            // the active unblended watermark region (`feather` keeps outside pixels 100% untouched):
-            // normalizes 1/(1-a)-amplified H.264 quantization blockiness & static-scene flicker back
-            // to 1.0x background parity without blurring sharp moving textures or foliage!
-            filterChains.push(
-              `[m2${i}][mep${i}][tm_yuv${i}]maskedmerge=planes=7,bilateral=sigmaS=1.5:sigmaR=0.018:planes=7,atadenoise=0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04[unb${i}]`
+              `[m2${i}][mep${i}][tmy${i}]maskedmerge=planes=1,bilateral=sigmaS=1.4:sigmaR=0.017:planes=1,atadenoise=0a=0.015:0b=0.03:1a=0:1b=0:2a=0:2b=0[unb${i}]`
             );
           } else {
             filterChains.push(
