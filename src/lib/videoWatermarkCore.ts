@@ -674,6 +674,39 @@ function blurFloat2D(src: Float32Array, w: number, h: number, radius: number): F
 }
 
 /**
+ * Fast separable 3x3 Gaussian blur (exact match for FFmpeg `gblur=sigma=0.55..0.6`).
+ */
+function gaussianBlur3x3(src: Float32Array, w: number, h: number, sigma: number): Float32Array {
+  const n = w * h;
+  if (sigma <= 0.05 || w < 2 || h < 2) return new Float32Array(src);
+  const w1 = Math.exp(-1 / (2 * sigma * sigma));
+  const inv = 1 / (1 + 2 * w1);
+  const c0 = inv;
+  const c1 = w1 * inv;
+  const tmp = new Float32Array(n);
+  const out = new Float32Array(n);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmp[row] = src[row] * (c0 + c1) + src[row + 1] * c1;
+    for (let x = 1; x < w - 1; x++) {
+      tmp[row + x] = src[row + x - 1] * c1 + src[row + x] * c0 + src[row + x + 1] * c1;
+    }
+    tmp[row + w - 1] = src[row + w - 2] * c1 + src[row + w - 1] * (c0 + c1);
+  }
+
+  for (let x = 0; x < w; x++) {
+    out[x] = tmp[x] * (c0 + c1) + tmp[w + x] * c1;
+    for (let y = 1; y < h - 1; y++) {
+      out[y * w + x] = tmp[(y - 1) * w + x] * c1 + tmp[y * w + x] * c0 + tmp[(y + 1) * w + x] * c1;
+    }
+    out[(h - 1) * w + x] = tmp[(h - 2) * w + x] * c1 + tmp[(h - 1) * w + x] * (c0 + c1);
+  }
+
+  return out;
+}
+
+/**
  * Removes tiny isolated speckles (< minArea pixels) from a binary mask using fast iterative BFS.
  */
 function pruneSmallComponents(mask: Uint8Array, w: number, h: number, minArea: number): Uint8Array {
@@ -1442,10 +1475,21 @@ export function estimateVideoWatermarkMatte(
   }
   const motionStd = motionStdY * yToRgbScale;
 
-  // Per-frame smoothness weights on outer clean ring: downweights stone-crack / sharp-edge frames 10-30x!
+  // Per-frame smoothness + temporal-diversity weights on outer clean ring:
+  // downweights stone-crack / sharp-edge frames 10-30x AND prevents repeated static-scene
+  // clusters (e.g. stationary end-of-clip frames) from hijacking Huber-IRLS!
   const frameWeights = new Float32Array(N);
   if (ringCnt >= 12) {
-    let wSumAll = 0;
+    const ringIndices = new Int32Array(ringCnt);
+    let rp = 0;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        if (x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH) continue;
+        ringIndices[rp++] = row + x;
+      }
+    }
+
     for (let k = 0; k < N; k++) {
       const yf = yFrames[k];
       let sY = 0;
@@ -1453,29 +1497,56 @@ export function estimateVideoWatermarkMatte(
       let gSum = 0;
       let minV = 255;
       let maxV = 0;
-      for (let y = 0; y < h; y++) {
-        const row = y * w;
-        for (let x = 0; x < w; x++) {
-          if (x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH) continue;
-          const idx = row + x;
-          const v = yf[idx];
-          sY += v;
-          sY2 += v * v;
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-          if (x + 1 < w) gSum += Math.abs(yf[idx + 1] - v);
-          if (y + 1 < h) gSum += Math.abs(yf[idx + w] - v);
-        }
+      for (let ri = 0; ri < ringCnt; ri++) {
+        const idx = ringIndices[ri];
+        const x = idx % w;
+        const y = (idx - x) / w;
+        const v = yf[idx];
+        sY += v;
+        sY2 += v * v;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+        if (x + 1 < w) gSum += Math.abs(yf[idx + 1] - v);
+        if (y + 1 < h) gSum += Math.abs(yf[idx + w] - v);
       }
       const mean = sY / ringCnt;
       const std = Math.sqrt(Math.max(0, sY2 / ringCnt - mean * mean));
       const grad = gSum / (2 * ringCnt);
       // Guard against a single completely dead black/solid fade frame grabbing 100% weight
       const isFlatFade = maxV - minV < 0.5 && (mean < 18 || mean > 233);
-      const fw = isFlatFade ? 0.05 : 1 / (1 + 0.08 * std * std + 0.6 * grad * grad);
-      frameWeights[k] = fw;
-      wSumAll += fw;
+      frameWeights[k] = isFlatFade ? 0.05 : 1 / (1 + 0.08 * std * std + 0.6 * grad * grad);
     }
+
+    // Divide by soft temporal similarity count across sampled frames so static clusters don't dominate
+    if (N >= 4) {
+      const simCount = new Float32Array(N);
+      const rStep = Math.max(1, Math.floor(ringCnt / 1024));
+      const rSubCnt = Math.ceil(ringCnt / rStep);
+      const invTwoSig2 = 1 / (2 * 3.5 * 3.5);
+      for (let k = 0; k < N; k++) {
+        simCount[k] += 1.0;
+        const yk = yFrames[k];
+        for (let j = k + 1; j < N; j++) {
+          const yj = yFrames[j];
+          let ae = 0;
+          for (let ri = 0; ri < ringCnt; ri += rStep) {
+            const idx = ringIndices[ri];
+            ae += Math.abs(yk[idx] - yj[idx]);
+          }
+          const mad = ae / rSubCnt;
+          const sim = Math.exp(-(mad * mad) * invTwoSig2);
+          simCount[k] += sim;
+          simCount[j] += sim;
+        }
+      }
+      for (let k = 0; k < N; k++) {
+        frameWeights[k] /= Math.max(1, simCount[k]);
+      }
+    }
+
+    let wSumAll = 0;
+    for (let k = 0; k < N; k++) wSumAll += frameWeights[k];
+
     // Cap any single frame to <= 35% of total weight when N >= 6 so no single outlier can hijack Huber IRLS
     if (N >= 6 && wSumAll > 0) {
       const maxSingle = wSumAll * 0.35;
@@ -2089,6 +2160,83 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
+    // Uniform-interior alpha denoising + spurious exterior micro-noise pruning:
+    // Tightly gated on deep-interior flatness (MAD/median < 0.08, >= 25 interior px) so gradient
+    // logos and thin text strokes are completely untouched while uniform filled badges/stars lose
+    // per-pixel harmonic estimation blotches (-1.5..-3.5 Y) and spurious outside micro-speckles!
+    const rawAlphaY = Float32Array.from(estAlphaY);
+    if (w >= 6 && h >= 6) {
+      const intAlphas: number[] = [];
+      for (let y = 2; y < h - 2; y++) {
+        const row = y * w;
+        for (let x = 2; x < w - 2; x++) {
+          const idx = row + x;
+          let mn = 1;
+          let mx = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            const rOff = (y + dy) * w;
+            for (let dx = -2; dx <= 2; dx++) {
+              const av = rawAlphaY[rOff + (x + dx)];
+              if (av < mn) mn = av;
+              if (av > mx) mx = av;
+            }
+          }
+          if (mn >= 0.15 && mx - mn < 0.12) {
+            intAlphas.push(rawAlphaY[idx]);
+          }
+        }
+      }
+      if (intAlphas.length >= 25) {
+        intAlphas.sort((a, b) => a - b);
+        const medIntA = intAlphas[intAlphas.length >> 1];
+        const devs = intAlphas.map((v) => Math.abs(v - medIntA)).sort((a, b) => a - b);
+        const madInt = devs[devs.length >> 1];
+        if (madInt / Math.max(0.05, medIntA) < 0.08) {
+          for (let y = 1; y < h - 1; y++) {
+            const row = y * w;
+            for (let x = 1; x < w - 1; x++) {
+              const idx = row + x;
+              let mn = 1;
+              let mx = 0;
+              for (let dy = -1; dy <= 1; dy++) {
+                const rOff = (y + dy) * w;
+                for (let dx = -1; dx <= 1; dx++) {
+                  const av = rawAlphaY[rOff + (x + dx)];
+                  if (av < mn) mn = av;
+                  if (av > mx) mx = av;
+                }
+              }
+              if (mn >= medIntA * 0.72 && mx <= medIntA * 1.25 && mx - mn < 0.09) {
+                const denoisedA = 0.85 * medIntA + 0.15 * rawAlphaY[idx];
+                estAlphaY[idx] = denoisedA;
+                estOffY[idx] = denoisedA * fit.W_Y;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Prune isolated spurious exterior micro-alpha (< 0.035) not 4-adjacent to strong stroke (>= 0.12)
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        const a = estAlphaY[idx];
+        if (a > 0 && a < 0.035) {
+          const adjStrong =
+            (x > 0 && rawAlphaY[idx - 1] >= 0.12) ||
+            (x + 1 < w && rawAlphaY[idx + 1] >= 0.12) ||
+            (y > 0 && rawAlphaY[idx - w] >= 0.12) ||
+            (y + 1 < h && rawAlphaY[idx + w] >= 0.12);
+          if (!adjStrong) {
+            estAlphaY[idx] = 0;
+            estOffY[idx] = 0;
+          }
+        }
+      }
+    }
+
     // Exact 4:2:0 box-averaged chroma alpha: alpha_UV = avg2x2(alpha_Y)!
     for (let uy = 0; uy < ch; uy++) {
       const row0 = (uy << 1) * w;
@@ -2666,20 +2814,19 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // 1px steep contour rim mask for edge-preserving Y bilateral polish (`sigmaS=1.5, sigmaR=0.06`).
-    // Restrict to filled-icon/star components (dilated 1px to include outer step edge) so thin 2px
-    // text letters stay razor-separated while Gemini/Veo/Bilibili filled contours lose 100% H.264 ringing!
+    // Hollow-contour rim mask for mask-excluded edge-preserving rim bridging (erases 2-3px H.264
+    // DCT/deblocking contour etch on filled icons/stars while keeping real textures razor-sharp!).
+    // Restricted to filled-icon/star components so thin 2-4px text strokes are never touched.
+    // Strictly clipped to [2..w-3, 2..h-3] to guarantee >= 2px clean black border for `removelogo`.
     let rimMaskRgba: Uint8ClampedArray | undefined;
     let hasRimPolish = false;
-    if (hasFilledBody || filledBodyPixels >= 4) {
+    if (w >= 8 && h >= 8 && (hasFilledBody || filledBodyPixels >= 4)) {
       const filledRimZone = dilateBinaryMask(filledCompMask, w, h, 2);
-      const rimBytes = new Uint8ClampedArray(n * 4);
-      let rimCount = 0;
-      for (let i = 0; i < n; i++) rimBytes[(i << 2) + 3] = 255;
+      const rimSeed = new Uint8Array(n);
 
-      for (let y = 1; y < h - 1; y++) {
+      for (let y = 2; y < h - 2; y++) {
         const row = y * w;
-        for (let x = 1; x < w - 1; x++) {
+        for (let x = 2; x < w - 2; x++) {
           const idx = row + x;
           if (!filledRimZone[idx]) continue;
           let mn = 1;
@@ -2693,6 +2840,32 @@ export function estimateVideoWatermarkMatte(
             }
           }
           if (mx - mn > 0.14) {
+            rimSeed[idx] = 1;
+          }
+        }
+      }
+
+      const rimBin = new Uint8Array(n);
+      const rimBytes = new Uint8ClampedArray(n * 4);
+      let rimCount = 0;
+      for (let i = 0; i < n; i++) rimBytes[(i << 2) + 3] = 255;
+
+      for (let y = 2; y < h - 2; y++) {
+        const row = y * w;
+        for (let x = 2; x < w - 2; x++) {
+          let hit = 0;
+          for (let dy = -1; dy <= 1 && !hit; dy++) {
+            const rOff = (y + dy) * w;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (rimSeed[rOff + (x + dx)]) {
+                hit = 1;
+                break;
+              }
+            }
+          }
+          if (hit) {
+            const idx = row + x;
+            rimBin[idx] = 1;
             const p4 = idx << 2;
             rimBytes[p4] = 255;
             rimBytes[p4 + 1] = 255;
@@ -2702,7 +2875,27 @@ export function estimateVideoWatermarkMatte(
           }
         }
       }
+
       if (rimCount >= 6) {
+        // Mark all 4 pixels of every 2x2 chroma block touching the rim so U/V bridging stays seam-free
+        for (let uy = 0; uy < ch; uy++) {
+          const row0 = (uy << 1) * w;
+          const row1 = row0 + w;
+          for (let ux = 0; ux < cw; ux++) {
+            const x0 = ux << 1;
+            if (
+              rimBin[row0 + x0] ||
+              rimBin[row0 + x0 + 1] ||
+              rimBin[row1 + x0] ||
+              rimBin[row1 + x0 + 1]
+            ) {
+              featherFloat[row0 + x0] = 1.0;
+              featherFloat[row0 + x0 + 1] = 1.0;
+              featherFloat[row1 + x0] = 1.0;
+              featherFloat[row1 + x0 + 1] = 1.0;
+            }
+          }
+        }
         rimMaskRgba = rimBytes;
         hasRimPolish = true;
       }
@@ -2956,35 +3149,84 @@ export function applyMatteToFramePatch(
         }
       }
 
-      // Edge-preserving bilateral polish strictly on 1px rim pixels (`sigmaS=1.5, sigmaR=0.06*255`)
+      // Hollow-contour mask-excluded edge-preserving rim bridge (lockstep with FFmpeg export!)
       const yFinal = new Float32Array(yOut);
+      const uFinal = new Float32Array(uOut);
+      const vFinal = new Float32Array(vOut);
       if (hasRimPolish && rimMaskRgba) {
-        const invTwoSigS2 = 1 / (2 * 1.5 * 1.5);
-        const sigR = 0.06 * 255;
-        const invTwoSigR2 = 1 / (2 * sigR * sigR);
-        for (let y = 0; y < h; y++) {
-          const row = y * w;
-          for (let x = 0; x < w; x++) {
-            const idx = row + x;
-            if (rimMaskRgba[idx << 2] <= 127) continue;
-            const cVal = yOut[idx];
-            let wSum = 0;
-            let vSum = 0;
-            for (let dy = -2; dy <= 2; dy++) {
-              const ny = y + dy;
-              if (ny < 0 || ny >= h) continue;
-              const nRow = ny * w;
-              for (let dx = -2; dx <= 2; dx++) {
-                const nx = x + dx;
-                if (nx < 0 || nx >= w) continue;
-                const nv = yOut[nRow + nx];
-                const dVal = nv - cVal;
-                const wt = Math.exp(-(dx * dx + dy * dy) * invTwoSigS2 - dVal * dVal * invTwoSigR2);
-                wSum += wt;
-                vSum += wt * nv;
+        const rimBinY = new Uint8Array(n);
+        const rimFloatY = new Float32Array(n);
+        let rimYCnt = 0;
+        for (let i = 0; i < n; i++) {
+          if (rimMaskRgba[i << 2] > 127) {
+            rimBinY[i] = 1;
+            rimFloatY[i] = 1;
+            rimYCnt++;
+          }
+        }
+        if (rimYCnt > 0) {
+          const rimYIdxs = new Int32Array(rimYCnt);
+          let ryp = 0;
+          for (let i = 0; i < n; i++) {
+            if (rimBinY[i]) rimYIdxs[ryp++] = i;
+          }
+
+          const rimBinC = new Uint8Array(cn);
+          let rimCCnt = 0;
+          for (let uy = 0; uy < ch; uy++) {
+            const row0 = (uy << 1) * w;
+            const row1 = row0 + w;
+            const cRow = uy * cw;
+            for (let ux = 0; ux < cw; ux++) {
+              const x0 = ux << 1;
+              if (
+                rimBinY[row0 + x0] ||
+                rimBinY[row0 + x0 + 1] ||
+                rimBinY[row1 + x0] ||
+                rimBinY[row1 + x0 + 1]
+              ) {
+                rimBinC[cRow + ux] = 1;
+                rimCCnt++;
               }
             }
-            if (wSum > 1e-6) yFinal[idx] = vSum / wSum;
+          }
+          const rimCIdxs = new Int32Array(rimCCnt);
+          let rcp = 0;
+          for (let ci = 0; ci < cn; ci++) {
+            if (rimBinC[ci]) rimCIdxs[rcp++] = ci;
+          }
+
+          const yRem = solveHarmonicScalarInpaint(yOut, rimBinY, w, h, rimYIdxs, 45);
+          const uRem = solveHarmonicScalarInpaint(uOut, rimBinC, cw, ch, rimCIdxs, 35);
+          const vRem = solveHarmonicScalarInpaint(vOut, rimBinC, cw, ch, rimCIdxs, 35);
+          const yBridged = gaussianBlur3x3(yRem, w, h, 0.55);
+          const uBridged = gaussianBlur3x3(uRem, cw, ch, 0.55);
+          const vBridged = gaussianBlur3x3(vRem, cw, ch, 0.55);
+          const rmY = gaussianBlur3x3(rimFloatY, w, h, 0.6);
+
+          for (let i = 0; i < n; i++) {
+            const m = rmY[i];
+            if (m <= 1e-4) continue;
+            const aVal = yOut[i];
+            const bVal = yBridged[i];
+            const epW = clamp((22 - Math.abs(aVal - bVal)) / 12, 0, 1);
+            const yEp = aVal + (bVal - aVal) * epW;
+            yFinal[i] = aVal * (1 - m) + yEp * m;
+          }
+          for (let uy = 0; uy < ch; uy++) {
+            const row0 = (uy << 1) * w;
+            const row1 = row0 + w;
+            const cRow = uy * cw;
+            for (let ux = 0; ux < cw; ux++) {
+              const x0 = ux << 1;
+              const mc =
+                0.25 *
+                (rmY[row0 + x0] + rmY[row0 + x0 + 1] + rmY[row1 + x0] + rmY[row1 + x0 + 1]);
+              if (mc <= 1e-4) continue;
+              const ci = cRow + ux;
+              uFinal[ci] = uOut[ci] * (1 - mc) + uBridged[ci] * mc;
+              vFinal[ci] = vOut[ci] * (1 - mc) + vBridged[ci] * mc;
+            }
           }
         }
       }
@@ -2999,8 +3241,8 @@ export function applyMatteToFramePatch(
           const idx = row + x;
           const cidx = cRow + (x >> 1);
           const dY = (yFinal[idx] - yuvIn.y[idx]) * yScale;
-          const dU = (uOut[cidx] - yuvIn.u[cidx]) * cScale;
-          const dV = (vOut[cidx] - yuvIn.v[cidx]) * cScale;
+          const dU = (uFinal[cidx] - yuvIn.u[cidx]) * cScale;
+          const dV = (vFinal[cidx] - yuvIn.v[cidx]) * cScale;
           if (Math.abs(dY) < 1e-4 && Math.abs(dU) < 1e-4 && Math.abs(dV) < 1e-4) continue;
           const p4 = idx << 2;
           work[p4] = clamp255(srcPatchRgba[p4] + dY + 1.402 * dV);
@@ -3828,22 +4070,32 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               pngBytes: encodeLosslessRgbaPng(y12.rimMaskRgba, matte.padW, matte.padH),
             });
             const rimIdx = nextInputIdx++;
-            filterChains.push(`[uy${i}]format=gray,split=2[uy8a${i}][uy8b${i}]`);
-            filterChains.push(`[uy8b${i}]bilateral=sigmaS=1.5:sigmaR=0.06[uy8p${i}]`);
-            filterChains.push(`[${rimIdx}:v]setsar=1,format=gray,split=2[rmy${i}][rmc0${i}]`);
-            filterChains.push(`[uy8a${i}][uy8p${i}][rmy${i}]maskedmerge[uy8f${i}]`);
-            // Also apply gentle edge-preserving bilateral strictly on the 1px chroma rim (U & V)
-            // to eliminate faint yellowish/cyan 4:2:0 chroma block ringing on bright uniform highlights!
+            // Hollow-contour mask-excluded edge-preserving rim bridge:
+            // `removelogo` bridges ONLY the thin ringing contour strictly from clean unblended interior +
+            // clean untouched exterior; `blend` takes 100% bridged rim where |A-B| <= 10 Y (erasing H.264
+            // contour etch) and smoothly reverts to razor-sharp unblend where |A-B| >= 22 Y (preserving
+            // stone cracks, rain ripples & plant leaves!), composited via proper 3-plane yuv420p mask!
             filterChains.push(
-              `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,lut=y='if(gt(val,32),255,0)',split=2[rmu${i}][rmv${i}]`
+              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
             );
-            filterChains.push(`[uu${i}]format=gray,split=2[uu8a${i}][uu8b${i}]`);
-            filterChains.push(`[uu8b${i}]bilateral=sigmaS=1.3:sigmaR=0.045[uu8p${i}]`);
-            filterChains.push(`[uu8a${i}][uu8p${i}][rmu${i}]maskedmerge[uu8f${i}]`);
-            filterChains.push(`[uv${i}]format=gray,split=2[uv8a${i}][uv8b${i}]`);
-            filterChains.push(`[uv8b${i}]bilateral=sigmaS=1.3:sigmaR=0.045[uv8p${i}]`);
-            filterChains.push(`[uv8a${i}][uv8p${i}][rmv${i}]maskedmerge[uv8f${i}]`);
-            filterChains.push(`[uy8f${i}][uu8f${i}][uv8f${i}]mergeplanes=0x001020:yuv420p[unb${i}]`);
+            filterChains.push(
+              `[ub${i}]removelogo=filename=${rimName},gblur=sigma=0.55[ur${i}]`
+            );
+            filterChains.push(
+              `[ua1${i}][ur${i}]blend=c0_expr='A+(B-A)*clip((22-abs(A-B))/12,0,1)':c1_expr='B':c2_expr='B'[uep${i}]`
+            );
+            filterChains.push(
+              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.6,split=2[rmy${i}][rmc0${i}]`
+            );
+            filterChains.push(
+              `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[rmu${i}][rmv${i}]`
+            );
+            filterChains.push(
+              `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p[rm_yuv${i}]`
+            );
+            filterChains.push(
+              `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7[unb${i}]`
+            );
           } else {
             filterChains.push(
               `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p[unb${i}]`
