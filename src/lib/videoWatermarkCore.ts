@@ -193,17 +193,18 @@ function enforceEvenPadding(
 
   // FFmpeg yuv420p crop/removelogo/blend/alphamerge strictly require even dimensions
   // so cropped video frames ALWAYS match generated lossless PNG sizes 1:1!
+  // Prefer adjusting right/bottom padding BEFORE left/top so even crop origins (rx - pl, ry - pt) stay intact!
   if ((iw + pl + pr) % 2 !== 0) {
     if (pr < headroomRight) pr += 1;
-    else if (pl < headroomLeft) pl += 1;
     else if (pr > 0) pr -= 1;
+    else if (pl < headroomLeft) pl += 1;
     else if (pl > 0) pl -= 1;
     else if (iw > 4) iw -= 1;
   }
   if ((ih + pt + pb) % 2 !== 0) {
     if (pb < headroomBottom) pb += 1;
-    else if (pt < headroomTop) pt += 1;
     else if (pb > 0) pb -= 1;
+    else if (pt < headroomTop) pt += 1;
     else if (pt > 0) pt -= 1;
     else if (ih > 4) ih -= 1;
   }
@@ -247,11 +248,28 @@ export function computeRoiPadding(
   const headroomRight = Math.max(0, videoW - (rx + innerW));
   const headroomBottom = Math.max(0, videoH - (ry + innerH));
 
+  let pl = Math.min(desiredPad, headroomLeft);
+  let pt = Math.min(desiredPad, headroomTop);
+  const pr = Math.min(desiredPad, headroomRight);
+  const pb = Math.min(desiredPad, headroomBottom);
+
+  // CRITICAL: Keep crop origin (rx - pl, ry - pt) strictly EVEN on the yuv420p chroma grid!
+  // Otherwise FFmpeg `crop(exact=1)` vs `overlay` on yuv420p can shift by 1px vertically/horizontally,
+  // leaving a razor-sharp 1px bright outline along the bottom/right contour of logos (e.g. Gemini star)!
+  if ((rx - pl) % 2 !== 0) {
+    if (pl < headroomLeft) pl += 1;
+    else if (pl > 0) pl -= 1;
+  }
+  if ((ry - pt) % 2 !== 0) {
+    if (pt < headroomTop) pt += 1;
+    else if (pt > 0) pt -= 1;
+  }
+
   return enforceEvenPadding(
-    Math.min(desiredPad, headroomLeft),
-    Math.min(desiredPad, headroomTop),
-    Math.min(desiredPad, headroomRight),
-    Math.min(desiredPad, headroomBottom),
+    pl,
+    pt,
+    pr,
+    pb,
     innerW,
     innerH,
     headroomLeft,
@@ -391,13 +409,14 @@ export function buildPiecewiseLinearExpr(
   offset: number,
   maxCoord: number
 ): string {
+  const evenMax = Math.max(0, Math.floor(maxCoord / 2) * 2);
   if (points.length === 0) return '0';
   if (points.length === 1) {
-    return String(clamp(Math.round(points[0].v + offset), 0, maxCoord));
+    return String(Math.floor(clamp(Math.round(points[0].v + offset), 0, evenMax) / 2) * 2);
   }
   const vals = points.map((p) => ({
     t: Math.max(0, p.t),
-    v: clamp(p.v + offset, 0, maxCoord),
+    v: clamp(p.v + offset, 0, evenMax),
   }));
   // Check if all coordinates are effectively constant
   const firstV = Math.round(vals[0].v);
@@ -408,9 +427,11 @@ export function buildPiecewiseLinearExpr(
       break;
     }
   }
-  if (isConst) return String(clamp(firstV, 0, maxCoord));
+  if (isConst) return String(Math.floor(clamp(firstV, 0, evenMax) / 2) * 2);
 
   // Build nested if(lt(t, t_{i+1}), seg_i, ...) right-to-left (strictly single-valued!)
+  // Snap drifting coordinates to even 2px grid (`2*floor(.../2)`) so `crop` and `overlay` on yuv420p
+  // NEVER experience 1px odd-coordinate misalignment on any frame!
   let expr = fmtNum(vals[vals.length - 1].v);
   for (let i = vals.length - 2; i >= 0; i--) {
     const a = vals[i];
@@ -424,7 +445,7 @@ export function buildPiecewiseLinearExpr(
     expr = `if(lt(t,${fmtNum(b.t)}),${segExpr},${expr})`;
   }
   expr = `if(lte(t,${fmtNum(vals[0].t)}),${fmtNum(vals[0].v)},${expr})`;
-  return `clip(${expr},0,${Math.max(0, Math.round(maxCoord))})`;
+  return `2*floor(clip(${expr},0,${evenMax})/2)`;
 }
 
 // ============================================================================
@@ -1118,21 +1139,41 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // Estimate background motion level from clean padding ring (or full box fallback)
+  // Estimate background motion level AND true per-frame local spatial smoothness from clean padding ring
+  // (Measure spatial roughness on a single real frame rather than `medR/G/B`, because temporal median
+  // smears moving high-frequency textures smooth and would under-estimate true texture roughness!)
   let ringStdSum = 0;
+  let ringGradSum = 0;
   let ringCnt = 0;
+  const refSample = samples[Math.floor(N / 2)];
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
       const inside =
         x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH;
       if (!inside) {
-        ringStdSum += stdLum[row + x];
+        const idx = row + x;
+        ringStdSum += stdLum[idx];
+        const p = idx << 2;
+        const l0 = 0.299 * refSample[p] + 0.587 * refSample[p + 1] + 0.114 * refSample[p + 2];
+        let g = 0;
+        if (x + 1 < w) {
+          const pr = (idx + 1) << 2;
+          const lr = 0.299 * refSample[pr] + 0.587 * refSample[pr + 1] + 0.114 * refSample[pr + 2];
+          g += Math.abs(lr - l0);
+        }
+        if (y + 1 < h) {
+          const pd = (idx + w) << 2;
+          const ld = 0.299 * refSample[pd] + 0.587 * refSample[pd + 1] + 0.114 * refSample[pd + 2];
+          g += Math.abs(ld - l0);
+        }
+        ringGradSum += g;
         ringCnt++;
       }
     }
   }
   let motionStd = ringCnt > 0 ? ringStdSum / ringCnt : 0;
+  const ringSpatialRoughness = ringCnt > 0 ? ringGradSum / ringCnt : 6;
   if (ringCnt === 0) {
     // Box touched all 4 video edges — estimate from top 50% temporal std inside ROI
     const tmpStd = new Float32Array(stdLum);
@@ -1147,7 +1188,8 @@ export function estimateVideoWatermarkMatte(
 
   // Also compute spatial top-hat + bottom-hat on temporal median frame (essential for static scenes
   // or when a watermark sits on a low-motion background!)
-  const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.14), 5, 11);
+  // O(N) monotonic-deque morphology handles larger radii cleanly even for 1080p/4K logos.
+  const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.16), 5, 18);
   const openR = morphBox2D(morphBox2D(medR, w, h, morphRadius, false), w, h, morphRadius, true);
   const openG = morphBox2D(morphBox2D(medG, w, h, morphRadius, false), w, h, morphRadius, true);
   const openB = morphBox2D(morphBox2D(medB, w, h, morphRadius, false), w, h, morphRadius, true);
@@ -1159,25 +1201,40 @@ export function estimateVideoWatermarkMatte(
   // when camera is static (motionStd < 8), blend smoothly with spatial top-hat/bottom-hat!
   const tempTrust = N >= 4 ? clamp((motionStd - 3) / 10, 0, 1) : 0;
 
-  // Threshold scales inversely with sensitivity (higher sensitivity catches fainter watermarks & thin star tips)
-  const poissonThresh = 12.5 - sensitivity * 8.5; // ~7.0 at 0.65, ~4.0 at 1.0
-  const spatialThresh = 18 - sensitivity * 11; // ~10.8 at 0.65
-  const rawMask = new Uint8Array(n);
+  // Dual-threshold hysteresis discovery (like Canny):
+  //  - Strong seeds: confident watermark body
+  //  - Weak skirt: faint anti-aliased outer curves, glow halo & drop-shadow fringe connected to strong seeds!
+  // Scale weak thresholds smoothly with `ringSpatialRoughness` so smooth walls capture 100% of faint
+  // Gemini star tips/skirts while busy moving textures keep crisp separated letters!
+  const poissonThresh = 12.0 - sensitivity * 8.0; // ~6.8 at 0.65
+  const spatialThresh = 17.5 - sensitivity * 10.5; // ~10.7 at 0.65
+  const weakMagThresh = clamp(1.8 + ringSpatialRoughness * 0.55, 2.2, 6.5);
+  const weakGradThresh = clamp(2.6 + ringSpatialRoughness * 0.75, 3.2, 9.5);
+  const strongMask = new Uint8Array(n);
+  const weakMask = new Uint8Array(n);
 
   for (let y = innerY; y < innerY + innerH; y++) {
     const row = y * w;
     for (let x = innerX; x < innerX + innerW; x++) {
       const idx = row + x;
-      // Signal A: Temporal Poisson residual magnitude (max channel + luminance)
+      // Signal A: Temporal Poisson residual magnitude (max channel + symmetric gradient)
       const pMag = Math.max(Math.abs(resR[idx]), Math.abs(resG[idx]), Math.abs(resB[idx]));
-      const pGrad =
+      const gFwd =
         Math.max(Math.abs(gxR[idx]), Math.abs(gxG[idx]), Math.abs(gxB[idx])) +
         Math.max(Math.abs(gyR[idx]), Math.abs(gyG[idx]), Math.abs(gyB[idx]));
+      const gBwd =
+        (x > 0
+          ? Math.max(Math.abs(gxR[idx - 1]), Math.abs(gxG[idx - 1]), Math.abs(gxB[idx - 1]))
+          : 0) +
+        (y > 0
+          ? Math.max(Math.abs(gyR[idx - w]), Math.abs(gyG[idx - w]), Math.abs(gyB[idx - w]))
+          : 0);
+      const pGrad = Math.max(gFwd, gBwd);
 
       // Signal B: Temporal variance suppression (catches opaque logos even if average color == scene avg)
       const varDrop =
-        motionStd >= 10 && N >= 5
-          ? clamp(1 - stdLum[idx] / Math.max(10, motionStd), 0, 1)
+        motionStd >= 8 && N >= 5
+          ? clamp(1 - stdLum[idx] / Math.max(8, motionStd), 0, 1)
           : 0;
 
       // Signal C: Spatial top-hat / bottom-hat stroke contrast on temporal median
@@ -1193,26 +1250,68 @@ export function estimateVideoWatermarkMatte(
       );
       const sMag = Math.max(topHat, botHat);
 
-      const hitTemporal =
-        tempTrust > 0.25 &&
-        (pMag >= poissonThresh ||
-          pGrad >= poissonThresh * 1.15 ||
-          (pMag >= poissonThresh * 0.55 && pGrad >= poissonThresh * 0.65) ||
-          (varDrop >= 0.45 - sensitivity * 0.14 && (pMag >= 2.8 || pGrad >= 4 || varDrop >= 0.58)));
+      const hitStrong =
+        (tempTrust > 0.2 &&
+          (pMag >= poissonThresh ||
+            pGrad >= poissonThresh * 1.15 ||
+            (pMag >= poissonThresh * 0.55 && pGrad >= poissonThresh * 0.65) ||
+            (varDrop >= 0.45 - sensitivity * 0.14 && (pMag >= 2.8 || pGrad >= 4 || varDrop >= 0.58)))) ||
+        ((1 - tempTrust) > 0.2 && sMag >= spatialThresh);
 
-      const hitSpatial =
-        (1 - tempTrust) > 0.25 && sMag >= spatialThresh;
+      const hitWeak =
+        hitStrong ||
+        (tempTrust > 0.15 && (pMag >= weakMagThresh || pGrad >= weakGradThresh)) ||
+        ((1 - tempTrust) > 0.25 && sMag >= 4.5);
 
-      if (hitTemporal || hitSpatial) {
-        rawMask[idx] = 1;
+      if (hitStrong) strongMask[idx] = 1;
+      if (hitWeak) weakMask[idx] = 1;
+    }
+  }
+
+  // Hysteresis region growing: keep weak skirt pixels ONLY if connected (8-neighbor) to strong seeds
+  // within a tight reach (2px on smooth low-motion walls/skies for Gemini star glow/tips;
+  // 1px on textured/moving scenes so 3px letter gaps in Douyin/Bilibili/LIVE stay razor-separated!)
+  const isSmoothScene = ringSpatialRoughness < 2.2 && motionStd < 14;
+  const seedReach = isSmoothScene ? 2 : 1;
+  const seedRegion = dilateBinaryMask(pruneSmallComponents(strongMask, w, h, 3), w, h, seedReach);
+  const rawMask = new Uint8Array(n);
+  const qHyst = new Int32Array(n);
+  let qh = 0;
+  let qt = 0;
+  for (let i = 0; i < n; i++) {
+    if (strongMask[i] && seedRegion[i]) {
+      rawMask[i] = 1;
+      qHyst[qt++] = i;
+    }
+  }
+  while (qh < qt) {
+    const idx = qHyst[qh++];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < innerY || ny >= innerY + innerH) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < innerX || nx >= innerX + innerW) continue;
+        const ni = ny * w + nx;
+        if (!rawMask[ni] && weakMask[ni] && seedRegion[ni]) {
+          rawMask[ni] = 1;
+          qHyst[qt++] = ni;
+        }
       }
     }
   }
 
-  // Clean tiny speckles and expand strictly once (1px for crisp separated strokes; 2px only at very high sensitivity)
+  // Hysteresis ALREADY captures the real 1px anti-aliased skirt on textured/text scenes;
+  // only add +1px safety margin on smooth walls/skies (or very high sensitivity) so 3px gaps
+  // between text letters (Douyin/Bilibili/LIVE) NEVER fuse into a solid block!
   let supportMask = pruneSmallComponents(rawMask, w, h, 3);
-  const expandPx = options.alignPatches ? 1 : sensitivity >= 0.8 ? 2 : 1;
-  supportMask = dilateBinaryMask(supportMask, w, h, expandPx);
+  const expandPx =
+    !options.alignPatches && (isSmoothScene || sensitivity >= 0.85) ? 1 : 0;
+  if (expandPx > 0) {
+    supportMask = dilateBinaryMask(supportMask, w, h, expandPx);
+  }
 
   // Strictly clip supportMask to inner box (keep clean border ring strictly unmasked!)
   // Also enforce >= 1px black border around padded image edge for `removelogo` safety.
@@ -1563,19 +1662,19 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // ---- Pass 3: Closed-Loop Self-Verification Residual Polish ----
+    // ---- Pass 3: Closed-Loop Self-Verification Residual & Edge-Gradient Polish ----
     // Simulate the EXACT 8-bit FFmpeg `subtract` + `divide` unblend on the sampled frames
-    // and detect any remaining 1-2px YUV 4:2:0 chroma rings / under-estimated stroke edges!
-    // Only those exact stubborn residual pixels are promoted into `coreMaskBin` -> `removelogo`,
-    // eliminating faint outlines while keeping cleanly unblended interior & background 100% razor-sharp!
+    // and adapt threshold to local background smoothness (`ringSpatialRoughness`):
+    // on smooth walls/skies, even a +4.5 gray-level residual contour pops out visually, so
+    // any lingering 1px star/letter rim is promoted into `coreMaskBin` -> `removelogo`!
     if (N >= 4 && maskedCount > 0) {
       const rBufR = new Float32Array(N);
       const rBufG = new Float32Array(N);
       const rBufB = new Float32Array(N);
       const residualHits = new Uint8Array(n);
       let hitCount = 0;
-      // Stricter residual threshold catches faint 1px edge halos without over-masking clean unblended body
-      const resErrThresh = 12.5 - sensitivity * 5.0; // ~9.25 at 0.65
+      const smoothAdaptive = clamp(4.2 + ringSpatialRoughness * 0.75, 4.2, 11.5);
+      const resErrThresh = smoothAdaptive * (1.25 - sensitivity * 0.45); // ~4.2 on smooth walls, ~9.2 on busy textures
 
       for (let mi = 0; mi < maskedCount; mi++) {
         const idx = maskedIndices[mi];

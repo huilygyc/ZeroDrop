@@ -272,8 +272,13 @@ export async function analyzeVideoRegionMatte(params: {
       const t = timestamps[i];
       await seekVideoTo(video, t, signal);
       const pos = interpolateRegionPosition(region, t, videoW, videoH);
-      const sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
-      const sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
+      let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
+      let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
+      // Match FFmpeg's even 2px chroma grid snapping on drifting trajectories (`2*floor(.../2)`)
+      if (isDrifting) {
+        sx = Math.floor(sx / 2) * 2;
+        sy = Math.floor(sy / 2) * 2;
+      }
       ctx.clearRect(0, 0, padding.padW, padding.padH);
       ctx.drawImage(video, sx, sy, padding.padW, padding.padH, 0, 0, padding.padW, padding.padH);
       const img = ctx.getImageData(0, 0, padding.padW, padding.padH);
@@ -461,8 +466,12 @@ export async function renderSingleFrameBeforeAfter(params: {
       const cached = matteCache.get(reg.id);
       const padding = cached?.padding ?? computeRegionUniformPadding(reg, videoW, videoH, 10);
       const pos = interpolateRegionPosition(reg, currentTime, videoW, videoH);
-      const sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
-      const sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
+      let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
+      let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
+      if (getSortedKeyframes(reg).length >= 2) {
+        sx = Math.floor(sx / 2) * 2;
+        sy = Math.floor(sy / 2) * 2;
+      }
 
       const srcImg = aCtx.getImageData(sx, sy, padding.padW, padding.padH);
       const fallbackMatte: VideoWatermarkMatteResult = cached?.matte ?? {
