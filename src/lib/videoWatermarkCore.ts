@@ -243,15 +243,18 @@ export function computeRoiPadding(
   const rx = clamp(Math.round(x), 0, Math.max(0, videoW - innerW));
   const ry = clamp(Math.round(y), 0, Math.max(0, videoH - innerH));
 
+  // Scale padding proportionally for larger 1080p/4K boxes so Poisson/removelogo always have a wide clean ring
+  const effPad = clamp(Math.round(Math.max(innerW, innerH) * 0.18), desiredPad, 24);
+
   const headroomLeft = rx;
   const headroomTop = ry;
   const headroomRight = Math.max(0, videoW - (rx + innerW));
   const headroomBottom = Math.max(0, videoH - (ry + innerH));
 
-  let pl = Math.min(desiredPad, headroomLeft);
-  let pt = Math.min(desiredPad, headroomTop);
-  const pr = Math.min(desiredPad, headroomRight);
-  const pb = Math.min(desiredPad, headroomBottom);
+  let pl = Math.min(effPad, headroomLeft);
+  let pt = Math.min(effPad, headroomTop);
+  const pr = Math.min(effPad, headroomRight);
+  const pb = Math.min(effPad, headroomBottom);
 
   // CRITICAL: Keep crop origin (rx - pl, ry - pt) strictly EVEN on the yuv420p chroma grid!
   // Otherwise FFmpeg `crop(exact=1)` vs `overlay` on yuv420p can shift by 1px vertically/horizontally,
@@ -1182,14 +1185,16 @@ export function estimateVideoWatermarkMatte(
   }
 
   // Solve 2D Poisson integration from temporal median gradients -> isolates stationary watermark!
-  const resR = solvePoissonFromGradients(gxR, gyR, w, h, innerX, innerY, innerW, innerH, 70);
-  const resG = solvePoissonFromGradients(gxG, gyG, w, h, innerX, innerY, innerW, innerH, 70);
-  const resB = solvePoissonFromGradients(gxB, gyB, w, h, innerX, innerY, innerW, innerH, 70);
+  // Scale iterations proportionally with ROI size so 1080p/4K 90-140px logos converge completely in the interior!
+  const poissonIters = clamp(Math.round(Math.max(w, h) * 1.4), 90, 220);
+  const resR = solvePoissonFromGradients(gxR, gyR, w, h, innerX, innerY, innerW, innerH, poissonIters);
+  const resG = solvePoissonFromGradients(gxG, gyG, w, h, innerX, innerY, innerW, innerH, poissonIters);
+  const resB = solvePoissonFromGradients(gxB, gyB, w, h, innerX, innerY, innerW, innerH, poissonIters);
 
   // Also compute spatial top-hat + bottom-hat on temporal median frame (essential for static scenes
   // or when a watermark sits on a low-motion background!)
-  // O(N) monotonic-deque morphology handles larger radii cleanly even for 1080p/4K logos.
-  const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.16), 5, 18);
+  // Keep radius tight enough (~16%, max 20px) so smooth wall shadows never get mistaken for watermarks.
+  const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.16), 5, 20);
   const openR = morphBox2D(morphBox2D(medR, w, h, morphRadius, false), w, h, morphRadius, true);
   const openG = morphBox2D(morphBox2D(medG, w, h, morphRadius, false), w, h, morphRadius, true);
   const openB = morphBox2D(morphBox2D(medB, w, h, morphRadius, false), w, h, morphRadius, true);
@@ -1406,8 +1411,9 @@ export function estimateVideoWatermarkMatte(
 
   // ---- Pass 2: Per-Frame Clean Background B_k + Regularized Huber-IRLS Regression ----
   // Compute harmonic clean background behind `supportMask` for each sampled frame k
+  // Scale SOR iterations with ROI span so large 70-120px 1080p/4K watermarks converge accurately in the center!
   const bgPerFrame: Array<{ r: Float32Array; g: Float32Array; b: Float32Array }> = new Array(N);
-  const harmonicIters = maskedCount > innerArea * 0.55 ? 55 : 35;
+  const harmonicIters = clamp(Math.round(Math.max(w, h) * 1.15), 55, 160);
   for (let k = 0; k < N; k++) {
     bgPerFrame[k] = solveHarmonicRgbInpaint(samples[k], supportMask, w, h, maskedIndices, harmonicIters);
   }
@@ -1623,6 +1629,11 @@ export function estimateVideoWatermarkMatte(
     }
   }
   const hasFilledBody = filledBodyPixels >= 10;
+  let filledCompTotal = 0;
+  for (let i = 0; i < n; i++) {
+    if (filledCompMask[i]) filledCompTotal++;
+  }
+  const filledShare = maskedCount > 0 ? filledCompTotal / maskedCount : 0;
 
   const meanAlpha = activeCount > 0 ? alphaSum / activeCount : 0;
   const opaqueRatio =
@@ -1632,21 +1643,25 @@ export function estimateVideoWatermarkMatte(
         ? opaqueCoreCount / activeCount
         : 0;
 
-  // Decide strategy:
-  // - Drifting tracks (`alignPatches === true`) in `auto` mode route cleanly to jitter-tolerant
-  //   exact stroke `silhouette` (`removelogo`), preventing 1-2px sub-pixel tracking jitter from
-  //   creating embossed unblend ghosts while preserving ~70% untouched background!
-  // - `silhouette`: force exact stroke silhouette `removelogo` (best for solid opaque text/icons & drifting)
-  // - `translucent`: force exact unblend (+ closed-loop residual & steep-rim edge cleanup)
-  // - `auto`: if >= 58% of strong body pixels are nearly opaque (e.g. bright 85-95% Gemini star or solid logo),
-  //   route cleanly to `silhouette`; otherwise `unblend` or `hybrid`!
+  // Decide strategy with strict physical reliability guarantees:
+  // Linear `unblend` ((I - o) / (1 - α)) is ONLY reliable on genuinely moving, thin translucent text/logos.
+  // On filled icons/stars (e.g., Gemini/Veo 4-point star, TikTok/Sora/Kling badge), low-motion cameras
+  // (`motionStd < 11`), or shimmering/non-linear watermarks, `unblend` risks ghosts/hollow outlines,
+  // whereas halo-free Studio Silhouette Inpainting erases the watermark 100% cleanly regardless of blend mode!
   let effectiveStrategy: VideoWatermarkMatteResult['effectiveStrategy'];
   if (mode === 'silhouette') {
     effectiveStrategy = 'silhouette';
   } else if (mode === 'translucent') {
     effectiveStrategy = opaqueCoreCount > 0 ? 'hybrid' : 'unblend';
   } else {
-    if (options.alignPatches || activeCount === 0 || opaqueRatio >= 0.58) {
+    const isPredominantlyFilledIcon = hasFilledBody && filledShare >= 0.65;
+    if (
+      options.alignPatches ||
+      activeCount === 0 ||
+      opaqueRatio >= 0.55 ||
+      isPredominantlyFilledIcon ||
+      motionStd < 11
+    ) {
       effectiveStrategy = 'silhouette';
     } else if (opaqueCoreCount >= 4) {
       effectiveStrategy = 'hybrid';
@@ -1659,30 +1674,91 @@ export function estimateVideoWatermarkMatte(
   const featherFloat = new Float32Array(n);
   let hasCoreMask = false;
 
-  if (effectiveStrategy === 'silhouette') {
-    // Route ALL detected stroke pixels cleanly to `removelogo`!
-    // Add +1px ringing margin ONLY on filled icons/stars (or smooth scenes) so `removelogo` samples 100% pure
-    // untouched background outside any H.264 DCT ringing / chroma 4:2:0 halo, while keeping thin text letter gaps open!
-    const filledDil =
-      hasFilledBody || isSmoothScene
-        ? dilateBinaryMask(isSmoothScene ? supportMask : filledCompMask, w, h, 1)
-        : null;
-    const safeMinX = Math.max(2, innerX);
-    const safeMinY = Math.max(2, innerY);
-    const safeMaxX = Math.min(w - 2, innerX + innerW);
-    const safeMaxY = Math.min(h - 2, innerY + innerH);
+  // Helper: Closed-loop halo-free boundary expansion for silhouette masks.
+  // Inspects the 1-2px outer ring immediately surrounding `baseMask` using temporal Poisson residual
+  // & spatial top-hat/bottom-hat contrast, expanding up to `maxExtraPx` until the sampling ring
+  // is 100% pure uncontaminated background (eliminates soft glow, drop shadow & H.264 ringing copy-in!).
+  const populateCleanSilhouette = () => {
+    coreMaskBin.fill(0);
+    featherFloat.fill(0);
+    offsetRgba.fill(0);
+    keepRgba.fill(255);
+    for (let i = 0; i < n; i++) offsetRgba[(i << 2) + 3] = 255;
 
+    let silMask: Uint8Array = new Uint8Array(supportMask);
+    const shouldExpandHalo = hasFilledBody || isSmoothScene;
+    if (shouldExpandHalo) {
+      // Add tight 1px ringing clearance (enough to clear H.264 4:2:0 chroma & DCT halo without chewing into clean background!)
+      const seedExpand = isSmoothScene
+        ? silMask
+        : filledCompTotal > 0
+          ? filledCompMask
+          : silMask;
+      const exp = dilateBinaryMask(seedExpand, w, h, 1);
+      for (let i = 0; i < n; i++) {
+        if (exp[i]) silMask[i] = 1;
+      }
+
+      // Closed-loop boundary check: expand at most +1px further ONLY if the 2px ring immediately
+      // outside `silMask` still shows unmistakable watermark glow/halo bias (p85 >= 4.5 gray levels)!
+      const ringBuf: number[] = [];
+      const nextRing = dilateBinaryMask(silMask, w, h, 2);
+      for (let y = 3; y < h - 3; y++) {
+        const row = y * w;
+        for (let x = 3; x < w - 3; x++) {
+          const idx = row + x;
+          if (!nextRing[idx] || silMask[idx]) continue;
+          const pMag = Math.max(Math.abs(resR[idx]), Math.abs(resG[idx]), Math.abs(resB[idx]));
+          const topHat = Math.max(
+            medR[idx] - openR[idx],
+            medG[idx] - openG[idx],
+            medB[idx] - openB[idx]
+          );
+          const botHat = Math.max(
+            closeR[idx] - medR[idx],
+            closeG[idx] - medG[idx],
+            closeB[idx] - medB[idx]
+          );
+          const sMag = Math.max(topHat, botHat);
+          const sig = tempTrust * pMag + (1 - tempTrust) * sMag;
+          ringBuf.push(sig);
+        }
+      }
+      if (ringBuf.length >= 12) {
+        ringBuf.sort((a, b) => a - b);
+        const p85 = ringBuf[Math.floor(ringBuf.length * 0.85)];
+        if (p85 >= 4.5 || sensitivity >= 0.85) {
+          silMask = dilateBinaryMask(silMask, w, h, 1);
+        }
+      } else if (sensitivity >= 0.85) {
+        silMask = dilateBinaryMask(silMask, w, h, 1);
+      }
+    }
+
+    // Allow halo clearance to reach up to 2px past user's drawn box (handles tight boxes around star tips!)
+    // while ALWAYS keeping a strict >= 3px untouched border around padded ROI for `removelogo` safety.
+    const marginPastBox = shouldExpandHalo ? 2 : 0;
+    const safeMinX = Math.max(3, innerX - marginPastBox);
+    const safeMinY = Math.max(3, innerY - marginPastBox);
+    const safeMaxX = Math.min(w - 3, innerX + innerW + marginPastBox);
+    const safeMaxY = Math.min(h - 3, innerY + innerH + marginPastBox);
+
+    hasCoreMask = false;
     for (let y = safeMinY; y < safeMaxY; y++) {
       const row = y * w;
       for (let x = safeMinX; x < safeMaxX; x++) {
         const idx = row + x;
-        if (supportMask[idx] || (filledDil && filledDil[idx])) {
+        if (silMask[idx]) {
           coreMaskBin[idx] = 1;
           featherFloat[idx] = 1;
           hasCoreMask = true;
         }
       }
     }
+  };
+
+  if (effectiveStrategy === 'silhouette') {
+    populateCleanSilhouette();
   } else {
     // `unblend` or `hybrid`:
     // Translucent interior pixels -> exact inverse unblend via `offsetRgba` & `keepRgba`!
@@ -1719,19 +1795,12 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // ---- Steep-Rim Contour Erasure (for filled stars/icons & smooth scenes) ----
-    // In real H.264/yuv420p videos, steep watermark boundaries (|∇α| large) ALWAYS exhibit
-    // 1-2px DCT ringing, 4:2:0 chroma bleed & browser-vs-FFmpeg sub-pixel phase mismatch,
-    // which `unblend` amplifies into a faint hollow diamond/logo outline even when the interior
-    // is spotless! Routing ONLY that 2-3px steep-contour ribbon to Stage B `removelogo`
-    // (after Stage A unblends the interior cleanly) bridges the 3px ribbon from BOTH clean
-    // unblended interior and clean untouched exterior, eliminating the hollow outline 100%!
+    // ---- Mixed Icon + Thin Text: route any filled icon component cleanly to Stage B `removelogo` ----
     if (hasFilledBody || isSmoothScene) {
       let rimCount = 0;
       const rimMask = new Uint8Array(n);
       for (let mi = 0; mi < maskedCount; mi++) {
         const idx = maskedIndices[mi];
-        // On textured scenes, only apply steep-rim erasure to filled star/icon components (keep separate thin letters crisp!)
         if (!isSmoothScene && !filledCompMask[idx]) continue;
         const x = idx % w;
         const y = (idx - x) / w;
@@ -1760,8 +1829,6 @@ export function estimateVideoWatermarkMatte(
         }
       }
       if (rimCount >= 6) {
-        // Put rim pixels directly into `coreMaskBin`; `finalCore` applies a SINGLE clean +1px dilation
-        // (producing a tight 3-4px hollow ribbon without over-widening shadows or fusing nearby text!)
         for (let y = safeMinY; y < safeMaxY; y++) {
           const row = y * w;
           for (let x = safeMinX; x < safeMaxX; x++) {
@@ -1779,19 +1846,27 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    // ---- Pass 3: Closed-Loop Self-Verification Residual & Edge-Gradient Polish ----
-    // Simulate the EXACT 8-bit FFmpeg `subtract` + `divide` unblend on the sampled frames
-    // and adapt threshold to local background smoothness (`ringSpatialRoughness`):
-    // on smooth walls/skies, even a +4.5 gray-level residual contour pops out visually, so
-    // any lingering 1px star/letter rim is promoted into `coreMaskBin` -> `removelogo`!
+    // ---- Pass 3: Closed-Loop Self-Verification (Signed Residual + Shimmer/Model-Fit MAE Gate) ----
+    // Simulate the EXACT 8-bit FFmpeg `subtract` + `divide` unblend across all N sampled frames:
+    //  1) Detect signed DC bias (`|median(err)|`) -> promote stubborn edge pixels to `coreMaskBin`.
+    //  2) Detect per-frame absolute fit error (`median(|err|)`) -> catches shimmering, contrast-adaptive,
+    //     or non-linear blended watermarks where signed median cancels to 0! If `auto` mode fails the
+    //     real-frame fit proof, automatically switch cleanly to halo-free `silhouette`!
     if (N >= 4 && maskedCount > 0) {
       const rBufR = new Float32Array(N);
       const rBufG = new Float32Array(N);
       const rBufB = new Float32Array(N);
+      const absErrBuf = new Float32Array(N);
       const residualHits = new Uint8Array(n);
       let hitCount = 0;
+      let checkedStrongCount = 0;
+      let highMaeCount = 0;
+      let sumMae = 0;
+      let sumRawDiff = 0;
       const smoothAdaptive = clamp(4.2 + ringSpatialRoughness * 0.75, 4.2, 11.5);
-      const resErrThresh = smoothAdaptive * (1.25 - sensitivity * 0.45); // ~4.2 on smooth walls, ~9.2 on busy textures
+      const resErrThresh = smoothAdaptive * (1.25 - sensitivity * 0.45);
+      const maeFailThresh = clamp(9.5 + ringSpatialRoughness * 1.25, 9.5, 18.0);
+      const rawDiffBuf = new Float32Array(N);
 
       for (let mi = 0; mi < maskedCount; mi++) {
         const idx = maskedIndices[mi];
@@ -1813,21 +1888,51 @@ export function estimateVideoWatermarkMatte(
           const ur = kR === 0 ? 255 : Math.min(255, Math.floor((Math.max(0, s[p4] - oR) * 255) / kR));
           const ug = kG === 0 ? 255 : Math.min(255, Math.floor((Math.max(0, s[p4 + 1] - oG) * 255) / kG));
           const ub = kB === 0 ? 255 : Math.min(255, Math.floor((Math.max(0, s[p4 + 2] - oB) * 255) / kB));
-          rBufR[k] = ur - bg.r[idx];
-          rBufG[k] = ug - bg.g[idx];
-          rBufB[k] = ub - bg.b[idx];
+          const er = ur - bg.r[idx];
+          const eg = ug - bg.g[idx];
+          const eb = ub - bg.b[idx];
+          rBufR[k] = er;
+          rBufG[k] = eg;
+          rBufB[k] = eb;
+          absErrBuf[k] = (Math.abs(er) + Math.abs(eg) + Math.abs(eb)) / 3;
+          rawDiffBuf[k] =
+            (Math.abs(s[p4] - bg.r[idx]) +
+              Math.abs(s[p4 + 1] - bg.g[idx]) +
+              Math.abs(s[p4 + 2] - bg.b[idx])) /
+            3;
         }
         const mR = Math.abs(medianOfArray(rBufR, N));
         const mG = Math.abs(medianOfArray(rBufG, N));
         const mB = Math.abs(medianOfArray(rBufB, N));
         const maxResid = Math.max(mR, mG, mB);
-        if (maxResid >= resErrThresh) {
+        const pixMae = medianOfArray(absErrBuf, N);
+        const pixRaw = medianOfArray(rawDiffBuf, N);
+        if (strongMask[idx]) {
+          checkedStrongCount++;
+          sumMae += pixMae;
+          sumRawDiff += pixRaw;
+          if (pixMae > Math.max(maeFailThresh, pixRaw * 0.42)) highMaeCount++;
+        }
+        if (maxResid >= resErrThresh || (pixMae > Math.max(maeFailThresh * 1.15, pixRaw * 0.52) && strongMask[idx])) {
           residualHits[idx] = 1;
           hitCount++;
         }
       }
 
-      if (hitCount >= 3) {
+      const avgStrongMae = checkedStrongCount > 0 ? sumMae / checkedStrongCount : 0;
+      const avgStrongRaw = checkedStrongCount > 0 ? sumRawDiff / checkedStrongCount : 0;
+      const badMaeFrac = checkedStrongCount > 0 ? highMaeCount / checkedStrongCount : 0;
+
+      // Auto-gate: if linear unblend fails closed-loop fit (shimmer/adaptive/non-linear watermark!),
+      // reject unblend and cleanly route to halo-free `silhouette`!
+      if (
+        mode === 'auto' &&
+        checkedStrongCount >= 16 &&
+        ((avgStrongMae > maeFailThresh && avgStrongMae > avgStrongRaw * 0.36) || badMaeFrac > 0.35)
+      ) {
+        effectiveStrategy = 'silhouette';
+        populateCleanSilhouette();
+      } else if (hitCount >= 3) {
         const cleanedHits = pruneSmallComponents(residualHits, w, h, 2);
         for (let mi = 0; mi < maskedCount; mi++) {
           const idx = maskedIndices[mi];
@@ -1844,7 +1949,7 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // Only dilate `coreMaskBin` by 1px for sparse hybrid cores (NEVER double-dilate `silhouette` or already-dilated rim!)
+  // Only dilate `coreMaskBin` by 1px for sparse hybrid cores (NEVER double-dilate `silhouette` which already auto-expanded!)
   const finalCore =
     hasCoreMask && effectiveStrategy !== 'silhouette'
       ? dilateBinaryMask(coreMaskBin, w, h, 1)
@@ -1882,15 +1987,20 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // Smooth the feather mask by 1px so non-watermark pixels remain 100% untouched original video
-  // with zero hard boundary edge!
-  const smoothFeather = blurFloat2D(featherFloat, w, h, 1);
+  // Smooth the feather mask (2px on silhouette for seamless blend into surrounding video;
+  // 1px on crisp unblend text so surrounding pixels remain 100% untouched original video!)
+  const featherRad = effectiveStrategy === 'silhouette' && (hasFilledBody || isSmoothScene) ? 2 : 1;
+  const smoothFeather = blurFloat2D(featherFloat, w, h, featherRad);
+  const fMargin = effectiveStrategy === 'silhouette' && (hasFilledBody || isSmoothScene) ? 3 : 0;
+  const fMinX = Math.max(1, innerX - fMargin);
+  const fMinY = Math.max(1, innerY - fMargin);
+  const fMaxX = Math.min(w - 1, innerX + innerW + fMargin);
+  const fMaxY = Math.min(h - 1, innerY + innerH + fMargin);
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
       const idx = row + x;
-      const inside =
-        x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH;
+      const inside = x >= fMinX && x < fMaxX && y >= fMinY && y < fMaxY;
       // Take max of original stroke core (1.0) and blurred halo so stroke centers stay 100% opaque in composite
       const f = inside ? Math.max(featherFloat[idx], smoothFeather[idx]) : 0;
       const fv = clamp255(f * 255);
@@ -2064,13 +2174,27 @@ export function applyMatteToFramePatch(
       }
     }
     if (idxs.length > 0) {
-      const filled = solveHarmonicRgbInpaint(work, coreBin, w, h, new Int32Array(idxs), 55);
-      for (let k = 0; k < idxs.length; k++) {
-        const idx = idxs[k];
-        const p4 = idx << 2;
-        work[p4] = clamp255(filled.r[idx]);
-        work[p4 + 1] = clamp255(filled.g[idx]);
-        work[p4 + 2] = clamp255(filled.b[idx]);
+      const previewIters = clamp(Math.round(Math.max(w, h) * 1.15), 55, 160);
+      const filled = solveHarmonicRgbInpaint(work, coreBin, w, h, new Int32Array(idxs), previewIters);
+      if (matte.effectiveStrategy === 'silhouette') {
+        const br = blurFloat2D(filled.r, w, h, 1);
+        const bg = blurFloat2D(filled.g, w, h, 1);
+        const bb = blurFloat2D(filled.b, w, h, 1);
+        for (let k = 0; k < idxs.length; k++) {
+          const idx = idxs[k];
+          const p4 = idx << 2;
+          work[p4] = clamp255(br[idx]);
+          work[p4 + 1] = clamp255(bg[idx]);
+          work[p4 + 2] = clamp255(bb[idx]);
+        }
+      } else {
+        for (let k = 0; k < idxs.length; k++) {
+          const idx = idxs[k];
+          const p4 = idx << 2;
+          work[p4] = clamp255(filled.r[idx]);
+          work[p4 + 1] = clamp255(filled.g[idx]);
+          work[p4 + 2] = clamp255(filled.b[idx]);
+        }
       }
     }
   }
@@ -2805,7 +2929,9 @@ export function buildVideoWatermarkFFmpegPlan(params: {
           name: coreName,
           pngBytes: encodeLosslessRgbaPng(matte.coreMaskRgba, matte.padW, matte.padH),
         });
-        const postSil = matte.effectiveStrategy === 'silhouette' ? ',gblur=sigma=1.2' : '';
+        const silSigma = clamp(0.9 + Math.min(matte.padW, matte.padH) * 0.005, 0.95, 1.45);
+        const postSil =
+          matte.effectiveStrategy === 'silhouette' ? `,gblur=sigma=${silSigma.toFixed(2)}` : '';
         filterChains.push(
           `${pipeLbl}format=yuv420p,removelogo=filename=${coreName}${postSil}[rem${i}]`
         );
