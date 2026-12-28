@@ -201,6 +201,7 @@ const localServerToken = crypto.randomBytes(24).toString('hex');
 let mainWindow = null;
 let rendererReady = false;
 let pendingRevealWindow = null;
+let pendingSecondInstanceFocus = false;
 let willDownloadRegistered = false;
 let currentUiLocale = 'zh';
 const pendingOpenFilePaths = [];
@@ -2039,9 +2040,14 @@ async function createWindow() {
       revealFallbackTimer = null;
     }
     mainWindow.show();
+    if (pendingSecondInstanceFocus) {
+      pendingSecondInstanceFocus = false;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
   };
   const tryRevealWhenPainted = () => {
-    if (readyToShowFired && rendererReady) {
+    if (readyToShowFired && (rendererReady || pendingSecondInstanceFocus)) {
       revealWindow();
     }
   };
@@ -2202,9 +2208,12 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, commandLine) => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
+    } else {
+      pendingSecondInstanceFocus = true;
     }
     const extraFiles = extractFilePathsFromArgv(commandLine);
     if (extraFiles.length > 0) {

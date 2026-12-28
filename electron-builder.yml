@@ -59,6 +59,7 @@ nsis:
 
 portable:
   artifactName: ZeroDrop-Windows-Portable-${version}.exe
+  splashImage: build/portable-splash.bmp
 
 mac:
   icon: build/icon.png

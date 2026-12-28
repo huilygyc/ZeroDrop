@@ -1565,7 +1565,11 @@ export function estimateVideoWatermarkMatte(
   }
 
   // ---- Step 3: Classify & Populate Unblend / Core-Silhouette / Feather Maps ----
+  // Measure body opacity over confident `strongMask` pixels (not diluted by faint outer-skirt pixels!)
+  // and detect filled icon/star geometry (`hasFilledBody`) via morphological erosion (radius 2).
   let activeCount = 0;
+  let strongActiveCount = 0;
+  let strongOpaqueCount = 0;
   let opaqueCoreCount = 0;
   let alphaSum = 0;
   for (let mi = 0; mi < maskedCount; mi++) {
@@ -1575,26 +1579,74 @@ export function estimateVideoWatermarkMatte(
       activeCount++;
       alphaSum += a;
       if (a > maxUnblendAlpha) opaqueCoreCount++;
+      if (strongMask[idx]) {
+        strongActiveCount++;
+        if (a > maxUnblendAlpha) strongOpaqueCount++;
+      }
     }
   }
 
+  // Detect connected components that contain a filled body (e.g., Gemini star, solid badge/icon >= 5px thick)
+  // vs purely thin 2-3px text letters: erode `strongMask` by 2px, then flood-fill through `supportMask`
+  // so an icon's entire silhouette (including razor star tips!) is tagged WITHOUT affecting separate thin letters!
+  const invStrong = new Uint8Array(n);
+  for (let i = 0; i < n; i++) invStrong[i] = strongMask[i] ? 0 : 1;
+  const dilInvStrong = dilateBinaryMask(invStrong, w, h, 2);
+  const filledCompMask = new Uint8Array(n);
+  const qFill = new Int32Array(n);
+  let qfh = 0;
+  let qft = 0;
+  let filledBodyPixels = 0;
+  for (let i = 0; i < n; i++) {
+    if (!dilInvStrong[i] && supportMask[i]) {
+      filledBodyPixels++;
+      filledCompMask[i] = 1;
+      qFill[qft++] = i;
+    }
+  }
+  while (qfh < qft) {
+    const idx = qFill[qfh++];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const ni = ny * w + nx;
+        if (!filledCompMask[ni] && supportMask[ni]) {
+          filledCompMask[ni] = 1;
+          qFill[qft++] = ni;
+        }
+      }
+    }
+  }
+  const hasFilledBody = filledBodyPixels >= 10;
+
   const meanAlpha = activeCount > 0 ? alphaSum / activeCount : 0;
-  const opaqueRatio = activeCount > 0 ? opaqueCoreCount / activeCount : 0;
+  const opaqueRatio =
+    strongActiveCount >= 8
+      ? strongOpaqueCount / strongActiveCount
+      : activeCount > 0
+        ? opaqueCoreCount / activeCount
+        : 0;
 
   // Decide strategy:
   // - Drifting tracks (`alignPatches === true`) in `auto` mode route cleanly to jitter-tolerant
   //   exact stroke `silhouette` (`removelogo`), preventing 1-2px sub-pixel tracking jitter from
   //   creating embossed unblend ghosts while preserving ~70% untouched background!
   // - `silhouette`: force exact stroke silhouette `removelogo` (best for solid opaque text/icons & drifting)
-  // - `translucent`: force exact unblend (+ closed-loop residual edge cleanup)
-  // - `auto`: if >= 68% of stroke pixels are nearly opaque, use clean `silhouette`; otherwise `unblend` or `hybrid`!
+  // - `translucent`: force exact unblend (+ closed-loop residual & steep-rim edge cleanup)
+  // - `auto`: if >= 58% of strong body pixels are nearly opaque (e.g. bright 85-95% Gemini star or solid logo),
+  //   route cleanly to `silhouette`; otherwise `unblend` or `hybrid`!
   let effectiveStrategy: VideoWatermarkMatteResult['effectiveStrategy'];
   if (mode === 'silhouette') {
     effectiveStrategy = 'silhouette';
   } else if (mode === 'translucent') {
     effectiveStrategy = opaqueCoreCount > 0 ? 'hybrid' : 'unblend';
   } else {
-    if (options.alignPatches || activeCount === 0 || opaqueRatio >= 0.68) {
+    if (options.alignPatches || activeCount === 0 || opaqueRatio >= 0.58) {
       effectiveStrategy = 'silhouette';
     } else if (opaqueCoreCount >= 4) {
       effectiveStrategy = 'hybrid';
@@ -1608,8 +1660,13 @@ export function estimateVideoWatermarkMatte(
   let hasCoreMask = false;
 
   if (effectiveStrategy === 'silhouette') {
-    // Route ALL detected stroke pixels cleanly to `removelogo` WITHOUT double-dilating
-    // (keeps individual letters separated so `removelogo` bridges thin 3-4px strokes with zero medial-axis crease!).
+    // Route ALL detected stroke pixels cleanly to `removelogo`!
+    // Add +1px ringing margin ONLY on filled icons/stars (or smooth scenes) so `removelogo` samples 100% pure
+    // untouched background outside any H.264 DCT ringing / chroma 4:2:0 halo, while keeping thin text letter gaps open!
+    const filledDil =
+      hasFilledBody || isSmoothScene
+        ? dilateBinaryMask(isSmoothScene ? supportMask : filledCompMask, w, h, 1)
+        : null;
     const safeMinX = Math.max(2, innerX);
     const safeMinY = Math.max(2, innerY);
     const safeMaxX = Math.min(w - 2, innerX + innerW);
@@ -1619,7 +1676,7 @@ export function estimateVideoWatermarkMatte(
       const row = y * w;
       for (let x = safeMinX; x < safeMaxX; x++) {
         const idx = row + x;
-        if (supportMask[idx]) {
+        if (supportMask[idx] || (filledDil && filledDil[idx])) {
           coreMaskBin[idx] = 1;
           featherFloat[idx] = 1;
           hasCoreMask = true;
@@ -1628,7 +1685,7 @@ export function estimateVideoWatermarkMatte(
     }
   } else {
     // `unblend` or `hybrid`:
-    // Translucent pixels -> exact inverse unblend via `offsetRgba` & `keepRgba`!
+    // Translucent interior pixels -> exact inverse unblend via `offsetRgba` & `keepRgba`!
     // Sparse near-opaque core pixels (alpha > cap) -> `coreMaskBin` (`removelogo` runs AFTER unblend!)
     const cap = mode === 'translucent' ? Math.max(maxUnblendAlpha, 0.84) : maxUnblendAlpha;
     const safeMinX = Math.max(2, innerX);
@@ -1659,6 +1716,66 @@ export function estimateVideoWatermarkMatte(
         keepRgba[p4 + 1] = keepByte;
         keepRgba[p4 + 2] = keepByte;
         featherFloat[idx] = a >= 0.05 ? 1.0 : clamp((a - 0.025) / 0.025, 0, 1);
+      }
+    }
+
+    // ---- Steep-Rim Contour Erasure (for filled stars/icons & smooth scenes) ----
+    // In real H.264/yuv420p videos, steep watermark boundaries (|∇α| large) ALWAYS exhibit
+    // 1-2px DCT ringing, 4:2:0 chroma bleed & browser-vs-FFmpeg sub-pixel phase mismatch,
+    // which `unblend` amplifies into a faint hollow diamond/logo outline even when the interior
+    // is spotless! Routing ONLY that 2-3px steep-contour ribbon to Stage B `removelogo`
+    // (after Stage A unblends the interior cleanly) bridges the 3px ribbon from BOTH clean
+    // unblended interior and clean untouched exterior, eliminating the hollow outline 100%!
+    if (hasFilledBody || isSmoothScene) {
+      let rimCount = 0;
+      const rimMask = new Uint8Array(n);
+      for (let mi = 0; mi < maskedCount; mi++) {
+        const idx = maskedIndices[mi];
+        // On textured scenes, only apply steep-rim erasure to filled star/icon components (keep separate thin letters crisp!)
+        if (!isSmoothScene && !filledCompMask[idx]) continue;
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (x < safeMinX || x >= safeMaxX || y < safeMinY || y >= safeMaxY) continue;
+        let minA = 1;
+        let maxA = 0;
+        let minO = 255;
+        let maxO = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const rOff = (y + dy) * w;
+          for (let dx = -1; dx <= 1; dx++) {
+            const ni = rOff + (x + dx);
+            const na = estAlpha[ni];
+            if (na < minA) minA = na;
+            if (na > maxA) maxA = na;
+            const no = 0.299 * estOffR[ni] + 0.587 * estOffG[ni] + 0.114 * estOffB[ni];
+            if (no < minO) minO = no;
+            if (no > maxO) maxO = no;
+          }
+        }
+        const aRange = maxA - minA;
+        const oRange = maxO - minO;
+        if ((aRange >= 0.14 || oRange >= 22) && maxA >= 0.14) {
+          rimMask[idx] = 1;
+          rimCount++;
+        }
+      }
+      if (rimCount >= 6) {
+        // Put rim pixels directly into `coreMaskBin`; `finalCore` applies a SINGLE clean +1px dilation
+        // (producing a tight 3-4px hollow ribbon without over-widening shadows or fusing nearby text!)
+        for (let y = safeMinY; y < safeMaxY; y++) {
+          const row = y * w;
+          for (let x = safeMinX; x < safeMaxX; x++) {
+            const idx = row + x;
+            if (rimMask[idx]) {
+              coreMaskBin[idx] = 1;
+              featherFloat[idx] = 1.0;
+              hasCoreMask = true;
+            }
+          }
+        }
+        if (hasCoreMask && effectiveStrategy === 'unblend') {
+          effectiveStrategy = 'hybrid';
+        }
       }
     }
 
@@ -1727,7 +1844,7 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // Only dilate `coreMaskBin` by 1px for sparse hybrid cores (NEVER double-dilate `silhouette` which already expanded!)
+  // Only dilate `coreMaskBin` by 1px for sparse hybrid cores (NEVER double-dilate `silhouette` or already-dilated rim!)
   const finalCore =
     hasCoreMask && effectiveStrategy !== 'silhouette'
       ? dilateBinaryMask(coreMaskBin, w, h, 1)
@@ -1744,6 +1861,23 @@ export function estimateVideoWatermarkMatte(
         coreMaskRgba[p4 + 2] = 255;
         featherFloat[idx] = 1.0;
         hasCoreMask = true;
+      }
+    }
+  }
+
+  // CRITICAL for rim-clean `hybrid`: clear weak outer-skirt `unblend` right outside `finalCore`
+  // so Stage B `removelogo` samples 100% uncorrupted clean background outside the logo contour!
+  if (effectiveStrategy === 'hybrid' && hasCoreMask && (hasFilledBody || isSmoothScene)) {
+    for (let mi = 0; mi < maskedCount; mi++) {
+      const idx = maskedIndices[mi];
+      if (!finalCore[idx] && estAlpha[idx] < 0.18) {
+        const p4 = idx << 2;
+        offsetRgba[p4] = 0;
+        offsetRgba[p4 + 1] = 0;
+        offsetRgba[p4 + 2] = 0;
+        keepRgba[p4] = 255;
+        keepRgba[p4 + 1] = 255;
+        keepRgba[p4 + 2] = 255;
       }
     }
   }
