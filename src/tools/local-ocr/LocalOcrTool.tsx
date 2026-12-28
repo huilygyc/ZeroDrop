@@ -27,7 +27,7 @@ import { downloadBlob, formatBytes, getBaseName } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   jpg: 'image/jpeg',
@@ -47,7 +47,32 @@ function ensureImageTypedBlob(file: File): Blob {
   return guessed ? file.slice(0, file.size, guessed) : file;
 }
 
-async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function decodeImageFileToCanvas(file: File, locale: 'zh' | 'en'): Promise<HTMLCanvasElement> {
   const typedBlob = ensureImageTypedBlob(file);
   const maxSide =
     typeof window !== 'undefined' && window.innerWidth <= 768 ? 2200 : 3600;
@@ -58,7 +83,11 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     canvas.width = Math.max(1, Math.round(w * scale));
     canvas.height = Math.max(1, Math.round(h * scale));
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas 2D context unavailable');
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      throw new Error('Canvas 2D context unavailable');
+    }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
@@ -89,7 +118,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     const img = new Image();
     const timer = setTimeout(() => {
       URL.revokeObjectURL(url);
-      reject(new Error('图片解码超时，请换一张 JPG/PNG/WebP 图片重试'));
+      reject(
+        new Error(
+          locale === 'zh'
+            ? '图片解码超时，请换一张 JPG/PNG/WebP 图片重试'
+            : 'Image decode timed out. Please try a JPG/PNG/WebP image.'
+        )
+      );
     }, 12000);
     img.onload = () => {
       clearTimeout(timer);
@@ -97,7 +132,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (!w || !h) {
-        reject(new Error('无法读取该图片尺寸，请检查图片是否损坏'));
+        reject(
+          new Error(
+            locale === 'zh'
+              ? '无法读取该图片尺寸，请检查图片是否损坏'
+              : 'Unable to read image dimensions. The file may be corrupted.'
+          )
+        );
         return;
       }
       try {
@@ -109,7 +150,13 @@ async function decodeImageFileToCanvas(file: File): Promise<HTMLCanvasElement> {
     img.onerror = () => {
       clearTimeout(timer);
       URL.revokeObjectURL(url);
-      reject(new Error('当前浏览器/系统不支持解码该图片格式，建议先转换为 PNG/JPG 后识别'));
+      reject(
+        new Error(
+          locale === 'zh'
+            ? '当前浏览器/系统不支持解码该图片格式，建议先转换为 PNG/JPG 后识别'
+            : 'This browser cannot decode this image format. Convert to PNG/JPG and try again.'
+        )
+      );
     };
     img.src = url;
   });
@@ -161,6 +208,8 @@ export default function LocalOcrTool({
   const resultPanelRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
   const cancelRequestedRef = useRef(false);
+  const abortCtrlRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
   const pdfBytesRef = useRef<Uint8Array | null>(null);
   const previewPageRef = useRef<number>(1);
   previewPageRef.current = previewPage;
@@ -173,9 +222,19 @@ export default function LocalOcrTool({
       baseCanvasRef.current.height = 0;
       baseCanvasRef.current = null;
     }
+    if (previewCanvasRef.current) {
+      previewCanvasRef.current.width = 0;
+      previewCanvasRef.current.height = 0;
+    }
   }, []);
 
-  useEffect(() => () => releaseBaseCanvas(), [releaseBaseCanvas]);
+  useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    cancelRequestedRef.current = true;
+    abortCtrlRef.current?.abort();
+    pdfBytesRef.current = null;
+    releaseBaseCanvas();
+  });
 
   const paintPreview = useCallback(
     (lines: OcrBoxLine[], activeCrop: CropRect | null) => {
@@ -239,13 +298,6 @@ export default function LocalOcrTool({
     paintPreview(detectedLines, cropRect);
   }, [detectedLines, cropRect, paintPreview]);
 
-  useEffect(() => {
-    return () => {
-      cancelRequestedRef.current = true;
-      releaseBaseCanvas();
-    };
-  }, [releaseBaseCanvas]);
-
   const renderPdfPreviewPage = useCallback(
     async (bytes: Uint8Array, pageNum: number, expectedSeq: number) => {
       setImageLoading(true);
@@ -284,6 +336,7 @@ export default function LocalOcrTool({
       const f = incoming[0];
       if (!f) return;
       cancelRequestedRef.current = true;
+      abortCtrlRef.current?.abort();
       const seq = ++loadSeqRef.current;
       releaseBaseCanvas();
       pdfBytesRef.current = null;
@@ -328,7 +381,7 @@ export default function LocalOcrTool({
             await doc.destroy();
           }
         } else {
-          canvas = await decodeImageFileToCanvas(f);
+          canvas = await decodeImageFileToCanvas(f, locale);
         }
         if (seq !== loadSeqRef.current) {
           canvas.width = 0;
@@ -346,7 +399,7 @@ export default function LocalOcrTool({
         }
       }
     },
-    [paintPreview, releaseBaseCanvas]
+    [locale, paintPreview, releaseBaseCanvas]
   );
 
   const handleSwitchPreviewPage = (nextPage: number) => {
@@ -372,11 +425,12 @@ export default function LocalOcrTool({
   const handleStopOcr = () => {
     if (!running) return;
     cancelRequestedRef.current = true;
+    abortCtrlRef.current?.abort();
     setStopping(true);
     setStatusLabel(
       locale === 'zh'
-        ? '正在停止，当前页完成后立即保留已识别结果...'
-        : 'Stopping after current page — keeping completed results...'
+        ? '正在中止当前识别并保留已完成结果...'
+        : 'Stopping OCR — keeping any completed pages...'
     );
   };
 
@@ -448,17 +502,22 @@ export default function LocalOcrTool({
     if (!cropRect || Math.abs(cropRect.w) < 12 || Math.abs(cropRect.h) < 12) {
       return { canvas: base, offsetX: 0, offsetY: 0 };
     }
-    const rx = Math.max(0, Math.round(cropRect.w < 0 ? cropRect.x + cropRect.w : cropRect.x));
-    const ry = Math.max(0, Math.round(cropRect.h < 0 ? cropRect.y + cropRect.h : cropRect.y));
-    const rw = Math.min(base.width - rx, Math.round(Math.abs(cropRect.w)));
-    const rh = Math.min(base.height - ry, Math.round(Math.abs(cropRect.h)));
+    const x0 = Math.max(0, Math.min(base.width, Math.round(Math.min(cropRect.x, cropRect.x + cropRect.w))));
+    const x1 = Math.max(0, Math.min(base.width, Math.round(Math.max(cropRect.x, cropRect.x + cropRect.w))));
+    const y0 = Math.max(0, Math.min(base.height, Math.round(Math.min(cropRect.y, cropRect.y + cropRect.h))));
+    const y1 = Math.max(0, Math.min(base.height, Math.round(Math.max(cropRect.y, cropRect.y + cropRect.h))));
+    const rw = x1 - x0;
+    const rh = y1 - y0;
+    if (rw < 8 || rh < 8) {
+      return { canvas: base, offsetX: 0, offsetY: 0 };
+    }
 
     const sub = document.createElement('canvas');
-    sub.width = Math.max(1, rw);
-    sub.height = Math.max(1, rh);
+    sub.width = rw;
+    sub.height = rh;
     const ctx = sub.getContext('2d')!;
-    ctx.drawImage(base, rx, ry, rw, rh, 0, 0, rw, rh);
-    return { canvas: sub, offsetX: rx, offsetY: ry };
+    ctx.drawImage(base, x0, y0, rw, rh, 0, 0, rw, rh);
+    return { canvas: sub, offsetX: x0, offsetY: y0 };
   };
 
   const runOcr = async () => {
@@ -473,6 +532,8 @@ export default function LocalOcrTool({
     }
 
     cancelRequestedRef.current = false;
+    const controller = new AbortController();
+    abortCtrlRef.current = controller;
     setRunning(true);
     setStopping(false);
     setWasStopped(false);
@@ -549,26 +610,37 @@ export default function LocalOcrTool({
               }
               const res =
                 engineMode === 'ppocr-v4'
-                  ? await runPaddleOcrOnCanvas(canvas, minConfidence / 100, (pct, st, detail) => {
-                      if (cancelRequestedRef.current) return;
-                      const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
-                      setProgress(Math.max(5, Math.min(99, overall)));
-                      setStatusLabel(
-                        locale === 'zh'
-                          ? `${stageText(st, detail)} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
-                          : `${stageText(st, detail)} · Page ${p} (${idx + 1}/${totalToRun})`
-                      );
-                    })
-                  : await runTesseractOcrOnCanvas(canvas, 'jpn+eng', 0.25, (pct, st) => {
-                      if (cancelRequestedRef.current) return;
-                      const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
-                      setProgress(Math.max(5, Math.min(99, overall)));
-                      setStatusLabel(
-                        locale === 'zh'
-                          ? `${st === 'recognizing' ? '正在识别日语/英文' : '正在加载日语模型'} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
-                          : `${st === 'recognizing' ? 'Recognizing JP/EN' : 'Loading JP model'} · Page ${p} (${idx + 1}/${totalToRun})`
-                      );
-                    });
+                  ? await runPaddleOcrOnCanvas(
+                      canvas,
+                      minConfidence / 100,
+                      (pct, st, detail) => {
+                        if (cancelRequestedRef.current || controller.signal.aborted) return;
+                        const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
+                        setProgress(Math.max(5, Math.min(99, overall)));
+                        setStatusLabel(
+                          locale === 'zh'
+                            ? `${stageText(st, detail)} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
+                            : `${stageText(st, detail)} · Page ${p} (${idx + 1}/${totalToRun})`
+                        );
+                      },
+                      { signal: controller.signal }
+                    )
+                  : await runTesseractOcrOnCanvas(
+                      canvas,
+                      'jpn+eng',
+                      0.25,
+                      (pct, st) => {
+                        if (cancelRequestedRef.current || controller.signal.aborted) return;
+                        const overall = Math.round(((idx + pct / 100) / totalToRun) * 100);
+                        setProgress(Math.max(5, Math.min(99, overall)));
+                        setStatusLabel(
+                          locale === 'zh'
+                            ? `${st === 'recognizing' ? '正在识别日语/英文' : '正在加载日语模型'} · 第 ${p} 页 (${idx + 1}/${totalToRun})`
+                            : `${st === 'recognizing' ? 'Recognizing JP/EN' : 'Loading JP model'} · Page ${p} (${idx + 1}/${totalToRun})`
+                        );
+                      },
+                      { signal: controller.signal }
+                    );
 
               if (res.engine === 'tesseract' && engineMode === 'ppocr-v4') {
                 setUsedCompatEngine(true);
@@ -643,10 +715,13 @@ export default function LocalOcrTool({
             canvas,
             minConfidence / 100,
             (pct, st, detail) => {
+              if (controller.signal.aborted || unmountedRef.current) return;
               setProgress(pct);
               setStatusLabel(stageText(st, detail));
-            }
+            },
+            { signal: controller.signal }
           );
+          if (controller.signal.aborted || unmountedRef.current) return;
           if (res.engine === 'tesseract') setUsedCompatEngine(true);
           const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
             ...line,
@@ -679,6 +754,7 @@ export default function LocalOcrTool({
             'jpn+eng',
             0.25,
             (pct, st) => {
+              if (controller.signal.aborted || unmountedRef.current) return;
               setProgress(pct);
               setStatusLabel(
                 st === 'recognizing'
@@ -689,8 +765,10 @@ export default function LocalOcrTool({
                     ? '正在加载日语 OCR 模型...'
                     : 'Loading Japanese OCR model...'
               );
-            }
+            },
+            { signal: controller.signal }
           );
+          if (controller.signal.aborted || unmountedRef.current) return;
           const shiftedLines: OcrBoxLine[] = res.lines.map((line) => ({
             ...line,
             box: line.box.map(([x, y]) => [x + offsetX, y + offsetY]) as OcrBoxLine['box'],
@@ -713,31 +791,36 @@ export default function LocalOcrTool({
         }, 120);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (!unmountedRef.current) {
+          setWasStopped(true);
+        }
+      } else if (!unmountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setRunning(false);
-      setStopping(false);
+      if (abortCtrlRef.current === controller) abortCtrlRef.current = null;
+      if (!unmountedRef.current) {
+        setRunning(false);
+        setStopping(false);
+      }
     }
   };
 
   const handleCopyText = async () => {
     if (!extractedText) return;
-    try {
-      await navigator.clipboard.writeText(extractedText);
+    const ok = await copyTextSafe(extractedText);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore
     }
   };
 
   const handleCopyLine = async (text: string, idx: number) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafe(text);
+    if (ok) {
       setCopiedLineIdx(idx);
       setTimeout(() => setCopiedLineIdx((cur) => (cur === idx ? null : cur)), 1400);
-    } catch {
-      // ignore
     }
   };
 
@@ -759,6 +842,7 @@ export default function LocalOcrTool({
 
   const handleReset = () => {
     cancelRequestedRef.current = true;
+    abortCtrlRef.current?.abort();
     loadSeqRef.current++;
     releaseBaseCanvas();
     pdfBytesRef.current = null;
@@ -1106,7 +1190,7 @@ export default function LocalOcrTool({
               </span>
             </button>
 
-            {running && isPdf && (
+            {running && (
               <button
                 type="button"
                 disabled={stopping}

@@ -111,7 +111,47 @@ export default function DevAssetsTool({
         // Fallback to HTMLImageElement + canvas for older Android WebViews
       }
     }
-    const objUrl = URL.createObjectURL(file);
+
+    let sourceBlob: Blob = file;
+    let svgAspect: { w: number; h: number } | null = null;
+    if (isSvg) {
+      try {
+        const rawText = await file.text();
+        const doc = new DOMParser().parseFromString(rawText, 'image/svg+xml');
+        const svgEl = doc.documentElement;
+        if (svgEl && svgEl.tagName.toLowerCase() === 'svg') {
+          const vb = (svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+          const parseLen = (v: string | null) => {
+            if (!v || v.includes('%')) return NaN;
+            return parseFloat(v);
+          };
+          const attrW = parseLen(svgEl.getAttribute('width'));
+          const attrH = parseLen(svgEl.getAttribute('height'));
+          let baseW = vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? vb[2] : attrW > 0 ? attrW : 1024;
+          let baseH = vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? vb[3] : attrH > 0 ? attrH : 1024;
+          if (!Number.isFinite(baseW) || baseW <= 0) baseW = 1024;
+          if (!Number.isFinite(baseH) || baseH <= 0) baseH = 1024;
+          const sc = 1024 / Math.max(baseW, baseH);
+          const targetW = Math.max(1, Math.round(baseW * sc));
+          const targetH = Math.max(1, Math.round(baseH * sc));
+          svgAspect = { w: targetW, h: targetH };
+          if (!svgEl.getAttribute('xmlns')) {
+            svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+          }
+          if (!(vb.length === 4 && vb[2] > 0 && vb[3] > 0) && attrW > 0 && attrH > 0) {
+            svgEl.setAttribute('viewBox', `0 0 ${attrW} ${attrH}`);
+          }
+          svgEl.setAttribute('width', String(targetW));
+          svgEl.setAttribute('height', String(targetH));
+          const serialized = new XMLSerializer().serializeToString(svgEl);
+          sourceBlob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+        }
+      } catch {
+        sourceBlob = file;
+      }
+    }
+
+    const objUrl = URL.createObjectURL(sourceBlob);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const el = new Image();
@@ -128,8 +168,8 @@ export default function DevAssetsTool({
         canvas.height = 0;
         throw new Error('Canvas 2D context unavailable');
       }
-      const nw = Math.max(1, img.naturalWidth || 1024);
-      const nh = Math.max(1, img.naturalHeight || 1024);
+      const nw = Math.max(1, svgAspect?.w || img.naturalWidth || 1024);
+      const nh = Math.max(1, svgAspect?.h || img.naturalHeight || 1024);
       const scale = Math.min(1024 / nw, 1024 / nh);
       const w = nw * scale;
       const h = nh * scale;
@@ -150,7 +190,7 @@ export default function DevAssetsTool({
     void handleIncomingFiles(files);
   });
 
-  // Live SVGO browser optimization
+  // Live SVGO browser optimization (debounced 150ms to prevent typing jank on large SVGs)
   useEffect(() => {
     if (tab !== 'svg') return;
     let cancelled = false;
@@ -161,7 +201,7 @@ export default function DevAssetsTool({
       return;
     }
 
-    const run = async () => {
+    const timer = window.setTimeout(async () => {
       try {
         const { optimize } = await import('svgo/browser');
         const res = optimize(trimmed, {
@@ -182,11 +222,11 @@ export default function DevAssetsTool({
           setSvgError(err instanceof Error ? err.message : String(err));
         }
       }
-    };
+    }, 150);
 
-    void run();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [tab, rawSvg, svgPrecision, svgPretty]);
 
@@ -358,8 +398,8 @@ export default function DevAssetsTool({
 
                 <div className="checkerboard grid grid-cols-3 gap-4 rounded-2xl border border-slate-900/[0.07] p-6 dark:border-white/[0.07]">
                   {[
-                    { label: 'Desktop / macOS', sizeClass: 'h-24 w-24' },
-                    { label: 'PWA 192px', sizeClass: 'h-16 w-16' },
+                    { label: 'Desktop / macOS', sizeClass: 'h-20 w-20 sm:h-24 sm:w-24' },
+                    { label: 'PWA 192px', sizeClass: 'h-14 w-14 sm:h-16 sm:w-16' },
                     { label: 'Favicon 32px', sizeClass: 'h-10 w-10' },
                   ].map((prev) => (
                     <div key={prev.label} className="flex flex-col items-center justify-center gap-2.5">
@@ -598,9 +638,34 @@ export default function DevAssetsTool({
                     type="button"
                     disabled={!optimizedSvg}
                     onClick={async () => {
-                      await navigator.clipboard.writeText(optimizedSvg);
-                      setCopiedSvg(true);
-                      setTimeout(() => setCopiedSvg(false), 1800);
+                      let ok = false;
+                      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                        try {
+                          await navigator.clipboard.writeText(optimizedSvg);
+                          ok = true;
+                        } catch {
+                          // Fallback below
+                        }
+                      }
+                      if (!ok) {
+                        try {
+                          const ta = document.createElement('textarea');
+                          ta.value = optimizedSvg;
+                          ta.setAttribute('readonly', 'true');
+                          ta.style.position = 'fixed';
+                          ta.style.opacity = '0';
+                          document.body.appendChild(ta);
+                          ta.select();
+                          ok = document.execCommand('copy');
+                          document.body.removeChild(ta);
+                        } catch {
+                          ok = false;
+                        }
+                      }
+                      if (ok) {
+                        setCopiedSvg(true);
+                        setTimeout(() => setCopiedSvg(false), 1800);
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-well-light px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
                   >

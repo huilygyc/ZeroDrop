@@ -6,7 +6,9 @@ const OCR_CDN_BASES = [
   `https://cdn.jsdelivr.net/npm/@gutenye/ocr-models@${OCR_MODEL_VERSION}/assets`,
   `https://unpkg.com/@gutenye/ocr-models@${OCR_MODEL_VERSION}/assets`,
 ];
-const OCR_CACHE_NAME = `zerodrop-ppocr-v4-${OCR_MODEL_VERSION}`;
+const OCR_CACHE_PREFIX = 'zerodrop-ppocr-v4-';
+const OCR_CACHE_NAME = `${OCR_CACHE_PREFIX}${OCR_MODEL_VERSION}`;
+let prunedOldOcrCaches = false;
 
 const DET_FILE = 'ch_PP-OCRv4_det_infer.onnx';
 const REC_FILE = 'ch_PP-OCRv4_rec_infer.onnx';
@@ -112,6 +114,16 @@ function hasLocalBundledAssets(): boolean {
   );
 }
 
+function hasLocalBundledTesseract(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.zeroDropDesktop?.isDesktop) {
+    return Boolean(window.zeroDropDesktop.hasBundledTesseract);
+  }
+  const isLocalHost =
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  return Boolean(Capacitor.isNativePlatform() || isLocalHost);
+}
+
 /**
  * Builds Tesseract.js worker options that use classic non-module workers and bundled local
  * non-SIMD LSTM cores on Android 7-9 / offline environments.
@@ -126,7 +138,7 @@ export function getTesseractWorkerOptions(forceNonSimd = false): {
     ? 'tesseract-core-lstm.wasm.js'
     : 'tesseract-core-simd-lstm.wasm.js';
 
-  if (hasLocalBundledAssets() && typeof window !== 'undefined') {
+  if (hasLocalBundledTesseract() && typeof window !== 'undefined') {
     const base = `${window.location.origin}/tesseract`;
     return {
       workerPath: `${base}/worker.min.js`,
@@ -197,6 +209,51 @@ async function fetchWithTimeout(
   }
 }
 
+function isValidModelAssetBytes(filename: string, bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  if (filename.endsWith('.onnx')) {
+    if (bytes.byteLength < 100_000) return false;
+    const head = new TextDecoder('utf-8').decode(bytes.subarray(0, 64)).trimStart().toLowerCase();
+    if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head')) {
+      return false;
+    }
+    return true;
+  }
+  if (filename.endsWith('.txt')) {
+    if (bytes.byteLength < 1_000) return false;
+    const sample = new TextDecoder('utf-8').decode(bytes.subarray(0, 512)).trimStart();
+    const lower = sample.toLowerCase();
+    if (
+      sample.startsWith('<') ||
+      lower.startsWith('<!doctype') ||
+      lower.includes('<html') ||
+      lower.includes('<head') ||
+      lower.includes('<body') ||
+      lower.includes('<script')
+    ) {
+      return false;
+    }
+    const lines = sample.split(/\r\n|\r|\n/).filter(Boolean);
+    return lines.length >= 10;
+  }
+  return true;
+}
+
+async function pruneStaleOcrCaches(): Promise<void> {
+  if (prunedOldOcrCaches || typeof caches === 'undefined') return;
+  prunedOldOcrCaches = true;
+  try {
+    const names = await caches.keys();
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith(OCR_CACHE_PREFIX) && name !== OCR_CACHE_NAME)
+        .map((name) => caches.delete(name))
+    );
+  } catch {
+    // ignore cache cleanup failures
+  }
+}
+
 async function fetchModelAsset(
   filename: string,
   onFraction?: (fraction: number) => void
@@ -208,17 +265,23 @@ async function fetchModelAsset(
 
   const bases = [...(localBase ? [localBase] : []), ...OCR_CDN_BASES];
 
-  // Check browser Cache API for remote downloads (skipped when local bundled /ocr/ is present)
+  // Localhost can serve /ocr/ online but a PWA still needs models when its server is offline.
+  const bundled = Boolean(window.zeroDropDesktop?.hasBundledOcr || Capacitor.isNativePlatform());
   const cacheSupported = typeof caches !== 'undefined';
   const cacheKey = `https://zerodrop.local/ppocr-v4/${OCR_MODEL_VERSION}/${filename}`;
-  if (!localBase && cacheSupported) {
+  if (!bundled && cacheSupported) {
+    void pruneStaleOcrCaches();
     try {
       const cache = await caches.open(OCR_CACHE_NAME);
       const cached = await cache.match(cacheKey);
       if (cached) {
         const buf = new Uint8Array(await cached.arrayBuffer());
-        onFraction?.(1);
-        return buf;
+        if (isValidModelAssetBytes(filename, buf)) {
+          onFraction?.(1);
+          return buf;
+        }
+        // Evict corrupted or SPA-HTML-poisoned cache entry and refetch cleanly.
+        await cache.delete(cacheKey).catch(() => undefined);
       }
     } catch {
       // Cache API unavailable
@@ -239,10 +302,10 @@ async function fetchModelAsset(
       );
       if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
 
-      // Guard against SPA HTML fallback returning text/html 200 for missing /ocr/ binary assets
+      // Guard against SPA HTML fallback returning text/html 200 for any missing /ocr/ asset (.onnx or .txt)
       const ct = (resp.headers.get('content-type') || '').toLowerCase();
-      if (filename.endsWith('.onnx') && ct.includes('text/html')) {
-        throw new Error(`Unexpected HTML response for binary model ${url}`);
+      if (ct.includes('text/html')) {
+        throw new Error(`Unexpected HTML response for OCR asset ${url}`);
       }
 
       const contentLength = Number(resp.headers.get('content-length') || 0);
@@ -272,15 +335,21 @@ async function fetchModelAsset(
         onFraction?.(1);
       }
 
-      if (filename.endsWith('.onnx') && bytes.byteLength < 100_000) {
-        throw new Error(`Invalid truncated ONNX model (${bytes.byteLength} bytes)`);
+      if (!isValidModelAssetBytes(filename, bytes)) {
+        throw new Error(`Invalid or corrupted OCR asset (${filename}, ${bytes.byteLength} bytes)`);
       }
 
-      // Persist remote CDN downloads in Cache Storage so future runs are instant & offline
-      if (!isSameOrigin && cacheSupported) {
+      // Include local web servers. Native apps already ship the models.
+      if (!bundled && cacheSupported) {
         try {
           const cache = await caches.open(OCR_CACHE_NAME);
-          await cache.put(cacheKey, new Response(bytes as BlobPart));
+          const contentType = filename.endsWith('.txt')
+            ? 'text/plain; charset=utf-8'
+            : 'application/octet-stream';
+          await cache.put(
+            cacheKey,
+            new Response(bytes as BlobPart, { headers: { 'Content-Type': contentType } })
+          );
         } catch {
           // ignore cache write failure
         }
@@ -299,7 +368,7 @@ async function fetchModelAsset(
         : lastError.message
       : String(lastError);
   throw new Error(
-    `OCR 模型加载失败 (${filename})，请检查网络或刷新页面重试。详情: ${detail}`
+    `Failed to load OCR model (${filename}). Check network or reload. Details: ${detail}`
   );
 }
 
@@ -755,10 +824,14 @@ async function runTurboRecBatched(
   sourceCanvas: HTMLCanvasElement,
   rects: DetectedRect[],
   minConfidence: number,
-  onRecProgress?: (done: number, total: number) => void
+  onRecProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<OcrBoxLine[]> {
   const total = rects.length;
   if (total === 0) return [];
+  if (signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
 
   // Prepare width-sorted crop descriptors so mini-batches have minimal right-padding waste
   interface CropItem {
@@ -802,7 +875,11 @@ async function runTurboRecBatched(
   cropCanvas.height = REC_IMG_HEIGHT;
   cropCanvas.width = 64;
   const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-  if (!cropCtx) throw new Error('Canvas 2D context unavailable');
+  if (!cropCtx) {
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
+    throw new Error('Canvas 2D context unavailable');
+  }
 
   const inputName = engine.recSession.inputNames[0];
   const outputName = engine.recSession.outputNames[0];
@@ -904,18 +981,30 @@ async function runTurboRecBatched(
 
   try {
     for (const batch of batches) {
+      if (signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
       if (batch.length > 1 && engine.supportsDynamicBatch) {
         try {
           await runSingleBatch(batch);
         } catch {
+          if (signal?.aborted) {
+            throw new DOMException('OCR aborted', 'AbortError');
+          }
           // Safe fallback if a runtime/model ever rejects dynamic batch > 1
           engine.supportsDynamicBatch = false;
           for (const single of batch) {
+            if (signal?.aborted) {
+              throw new DOMException('OCR aborted', 'AbortError');
+            }
             await runSingleBatch([single]);
           }
         }
       } else {
         for (const single of batch) {
+          if (signal?.aborted) {
+            throw new DOMException('OCR aborted', 'AbortError');
+          }
           await runSingleBatch([single]);
         }
       }
@@ -942,10 +1031,16 @@ export async function runTesseractOcrOnCanvas(
   lang = 'chi_sim+eng',
   minConfidence = 0.25,
   onProgress?: (percent: number, stage: string, detail?: string) => void,
-  options?: { psm?: string }
+  options?: { psm?: string; signal?: AbortSignal }
 ): Promise<OcrRunResult> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
   onProgress?.(6, 'compat-fallback');
   await yieldToUi(32);
+  if (options?.signal?.aborted) {
+    throw new DOMException('OCR aborted', 'AbortError');
+  }
 
   const mobile = isMobileViewport();
   const maxCap = mobile ? 1400 : 1800;
@@ -962,25 +1057,28 @@ export async function runTesseractOcrOnCanvas(
   workCanvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
   workCanvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
 
-  const { createWorker } = await import('tesseract.js');
-  const baseOpts = getTesseractWorkerOptions(!supportsWasmSimd());
-
-  const makeLogger = () => (m: { status?: string; progress?: number }) => {
-    const p = typeof m.progress === 'number' ? m.progress : 0;
-    if (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') {
-      onProgress?.(Math.max(8, Math.min(24, Math.round(8 + p * 16))), 'compat-fallback');
-    } else if (m.status === 'loading language traineddata') {
-      onProgress?.(Math.max(24, Math.min(55, Math.round(24 + p * 31))), 'downloading');
-    } else if (m.status === 'initializing api') {
-      onProgress?.(58, 'initializing');
-    } else if (m.status === 'recognizing text') {
-      onProgress?.(Math.max(60, Math.min(98, Math.round(60 + p * 38))), 'recognizing');
-    }
-  };
-
-  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  let worker: { setParameters: Function; recognize: Function; terminate: () => Promise<unknown> } | null = null;
 
   try {
+    const { createWorker } = await import('tesseract.js');
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    const baseOpts = getTesseractWorkerOptions(!supportsWasmSimd());
+
+    const makeLogger = () => (m: { status?: string; progress?: number }) => {
+      const p = typeof m.progress === 'number' ? m.progress : 0;
+      if (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') {
+        onProgress?.(Math.max(8, Math.min(24, Math.round(8 + p * 16))), 'compat-fallback');
+      } else if (m.status === 'loading language traineddata') {
+        onProgress?.(Math.max(24, Math.min(55, Math.round(24 + p * 31))), 'downloading');
+      } else if (m.status === 'initializing api') {
+        onProgress?.(58, 'initializing');
+      } else if (m.status === 'recognizing text') {
+        onProgress?.(Math.max(60, Math.min(98, Math.round(60 + p * 38))), 'recognizing');
+      }
+    };
+
     const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
     if (!wCtx) throw new Error('Canvas 2D context unavailable');
     wCtx.fillStyle = '#FFFFFF';
@@ -996,16 +1094,52 @@ export async function runTesseractOcrOnCanvas(
     ];
     let lastWorkerErr: unknown = null;
     for (const langPath of langPaths) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
+      let timeoutId: number | undefined;
+      let timedOut = false;
       try {
-        worker = await createWorker(lang, 1, {
+        const createPromise = createWorker(lang, 1, {
           ...baseOpts,
           ...(langPath ? { langPath } : {}),
           logger: makeLogger(),
         });
+        void createPromise
+          .then((lateWorker) => {
+            if (timedOut || options?.signal?.aborted) {
+              void lateWorker.terminate().catch(() => {});
+            }
+          })
+          .catch(() => {});
+        const created = await Promise.race([
+          createPromise,
+          new Promise<never>((_, reject) => {
+            timeoutId = window.setTimeout(() => {
+              timedOut = true;
+              reject(new Error('Tesseract worker initialization timed out'));
+            }, 25000);
+          }),
+        ]);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        if (options?.signal?.aborted) {
+          void created.terminate().catch(() => {});
+          throw new DOMException('OCR aborted', 'AbortError');
+        }
+        worker = created;
         lastWorkerErr = null;
         break;
       } catch (err) {
-        lastWorkerErr = err;
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        if (timedOut) {
+          // Ensure late-resolving worker terminates if timeout won the race
+          lastWorkerErr = err;
+        } else {
+          lastWorkerErr = err;
+        }
+        if (options?.signal?.aborted) {
+          throw new DOMException('OCR aborted', 'AbortError');
+        }
       }
     }
     if (!worker) {
@@ -1016,13 +1150,19 @@ export async function runTesseractOcrOnCanvas(
 
     if (options?.psm) {
       await worker.setParameters({
-        tessedit_pageseg_mode: options.psm as unknown as Parameters<
-          typeof worker.setParameters
-        >[0]['tessedit_pageseg_mode'],
+        tessedit_pageseg_mode: options.psm,
       });
     }
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
-    const { data } = await worker.recognize(workCanvas, {}, { text: true, blocks: true });
+    const { data } = (await worker.recognize(workCanvas, {}, { text: true, blocks: true })) as Awaited<
+      ReturnType<Awaited<ReturnType<(typeof import('tesseract.js'))['createWorker']>>['recognize']>
+    >;
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
     const lines: OcrBoxLine[] = [];
     const minConfPct = Math.max(0, Math.min(95, minConfidence * 100));
@@ -1181,16 +1321,20 @@ export async function runPaddleOcrOnCanvas(
     maxDetSide?: number;
     targetMinDetSide?: number;
     splitGridLines?: { horizontal: number[]; vertical: number[] };
+    signal?: AbortSignal;
   }
 ): Promise<OcrRunResult> {
   const runTask = async (): Promise<OcrRunResult> => {
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
     if (!supportsWasmSimd()) {
       return runTesseractOcrOnCanvas(
         sourceCanvas,
         'chi_sim+eng',
         Math.min(minConfidence, 0.2),
         onProgress,
-        options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+        { psm: options?.tesseractPsm, signal: options?.signal }
       );
     }
 
@@ -1198,7 +1342,7 @@ export async function runPaddleOcrOnCanvas(
     try {
       const alreadyLoaded = Boolean(cachedOcrEngine);
       engine = await loadPaddleOcr((pct, stage) => {
-        if (!alreadyLoaded) {
+        if (!alreadyLoaded && !options?.signal?.aborted) {
           onProgress?.(Math.round(pct * 0.55), stage);
         }
       });
@@ -1211,14 +1355,21 @@ export async function runPaddleOcrOnCanvas(
           'chi_sim+eng',
           Math.min(minConfidence, 0.2),
           onProgress,
-          options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+          { psm: options?.tesseractPsm, signal: options?.signal }
         );
       }
       throw err;
     }
 
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+
     onProgress?.(58, 'detecting');
     await yieldToUi(24);
+    if (options?.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
 
     try {
       const rawRects = await runTurboDet(
@@ -1227,6 +1378,9 @@ export async function runPaddleOcrOnCanvas(
         options?.maxDetSide,
         options?.targetMinDetSide
       );
+      if (options?.signal?.aborted) {
+        throw new DOMException('OCR aborted', 'AbortError');
+      }
       const rects = splitRectsByGridLines(rawRects, options?.splitGridLines);
       onProgress?.(68, 'recognizing', `0/${rects.length}`);
       await yieldToUi(0);
@@ -1240,7 +1394,8 @@ export async function runPaddleOcrOnCanvas(
           const safeTotal = Math.max(1, total);
           const pct = Math.min(98, 68 + Math.round((done / safeTotal) * 30));
           onProgress?.(pct, 'recognizing', `${done}/${safeTotal}`);
-        }
+        },
+        options?.signal
       );
 
       // Sort cleanly in natural reading order (strictly transitive 2-pass row clustering)
@@ -1254,6 +1409,9 @@ export async function runPaddleOcrOnCanvas(
         engine: 'pp-ocrv4',
       };
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/WebAssembly SIMD|no available backend found|wasm.*simd/i.test(msg)) {
         cachedWasmSimdSupport = false;
@@ -1262,7 +1420,7 @@ export async function runPaddleOcrOnCanvas(
           'chi_sim+eng',
           Math.min(minConfidence, 0.2),
           onProgress,
-          options?.tesseractPsm ? { psm: options.tesseractPsm } : undefined
+          { psm: options?.tesseractPsm, signal: options?.signal }
         );
       }
       throw err;

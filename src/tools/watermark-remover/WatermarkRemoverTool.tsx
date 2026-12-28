@@ -62,6 +62,11 @@ interface LastAppliedRequest {
 const MAX_WORKING_SIDE = 2800;
 const MAX_MOBILE_WORKING_SIDE = 1600;
 const MAX_HISTORY = 20;
+const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
+
+function getHistoryEntryBytes(entry: RoiHistoryEntry): number {
+  return entry.before.data.byteLength + entry.after.data.byteLength;
+}
 
 async function decodeFileToCanvas(
   file: File,
@@ -282,8 +287,41 @@ export default function WatermarkRemoverTool({
     schedulePaint();
   }, [schedulePaint]);
 
+  const cleanupRestoreDraft = useCallback((revertPixels: boolean) => {
+    const pre = restoreBeforeRef.current;
+    if (pre) {
+      if (revertPixels && workingCanvasRef.current && workingCanvasRef.current.width > 0) {
+        const wCtx = workingCanvasRef.current.getContext('2d', { willReadFrequently: true });
+        if (wCtx) {
+          wCtx.clearRect(0, 0, workingCanvasRef.current.width, workingCanvasRef.current.height);
+          wCtx.drawImage(pre, 0, 0);
+        }
+      }
+      pre.width = 0;
+      pre.height = 0;
+      restoreBeforeRef.current = null;
+    }
+    restoreBoundsRef.current = null;
+    restorePatternRef.current = null;
+  }, []);
+
+  const pushHistory = useCallback((entry: RoiHistoryEntry) => {
+    historyRef.current.push(entry);
+    while (historyRef.current.length > MAX_HISTORY) {
+      historyRef.current.shift();
+    }
+    // Bound undo stack memory (~64 MB) while always preserving the latest entry
+    let totalBytes = historyRef.current.reduce((sum, e) => sum + getHistoryEntryBytes(e), 0);
+    while (historyRef.current.length > 1 && totalBytes > MAX_HISTORY_BYTES) {
+      const removed = historyRef.current.shift()!;
+      totalBytes -= getHistoryEntryBytes(removed);
+    }
+    redoRef.current = [];
+  }, []);
+
   const disposeBuffers = useCallback(() => {
     cancelActiveWatermarkJobs();
+    cleanupRestoreDraft(false);
     for (const ref of [originalCanvasRef, workingCanvasRef, maskCanvasRef, restoreBeforeRef]) {
       if (ref.current) {
         ref.current.width = 0;
@@ -295,7 +333,7 @@ export default function WatermarkRemoverTool({
     historyRef.current = [];
     redoRef.current = [];
     lastAppliedRef.current = null;
-  }, []);
+  }, [cleanupRestoreDraft]);
 
   useUnmountCleanup(() => {
     loadSeqRef.current += 1;
@@ -341,6 +379,7 @@ export default function WatermarkRemoverTool({
 
         setFile(f);
         setDims({ w: decoded.width, h: decoded.height });
+        setProcessing(false);
         setZoom(1);
         setDrawTool('brush');
         setHistoryLen(0);
@@ -436,6 +475,7 @@ export default function WatermarkRemoverTool({
       return;
     }
 
+    const seq = loadSeqRef.current;
     setProcessing(true);
     setStatusNotice(null);
     setProcessingLabel(locale === 'zh' ? '后台线程正在智能修补纹理...' : 'Inpainting in background worker...');
@@ -456,17 +496,17 @@ export default function WatermarkRemoverTool({
         seedOffset: 0,
       });
 
+      if (seq !== loadSeqRef.current || !workingCanvasRef.current || workingCanvasRef.current.width === 0) {
+        return;
+      }
+
       const afterSnap = wCtx.getImageData(sx0, sy0, sw, sh);
-      historyRef.current.push({
+      pushHistory({
         roi: { x: sx0, y: sy0, w: sw, h: sh },
         before: beforeSnap,
         after: afterSnap,
         retryable: true,
       });
-      if (historyRef.current.length > MAX_HISTORY) {
-        historyRef.current.shift();
-      }
-      redoRef.current = [];
       lastAppliedRef.current = {
         binMask,
         roi: { x: sx0, y: sy0, w: sw, h: sh },
@@ -491,13 +531,14 @@ export default function WatermarkRemoverTool({
       setEditRev((r) => r + 1);
       paintDisplay();
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (!(err instanceof Error && err.message === 'CANCELLED')) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setProcessing(false);
+      if (seq === loadSeqRef.current) setProcessing(false);
     }
-  }, [clearMaskBuffer, locale, paintDisplay, polarity, processing, removeMode, sensitivity]);
+  }, [clearMaskBuffer, locale, paintDisplay, polarity, processing, pushHistory, removeMode, sensitivity]);
 
   // Retry last removal with fresh PatchMatch random seed & slightly wider texture search context!
   const handleRetryTexture = useCallback(async () => {
@@ -509,6 +550,7 @@ export default function WatermarkRemoverTool({
     const wCtx = work.getContext('2d', { willReadFrequently: true });
     if (!wCtx) return;
 
+    const seq = loadSeqRef.current;
     setProcessing(true);
     setStatusNotice(null);
     setProcessingLabel(locale === 'zh' ? '正在切换采样纹理重新修补...' : 'Retrying with fresh texture samples...');
@@ -523,6 +565,10 @@ export default function WatermarkRemoverTool({
         sensitivity: lastReq.sensitivity,
         seedOffset: nextSeed,
       });
+
+      if (seq !== loadSeqRef.current || !workingCanvasRef.current || workingCanvasRef.current.width === 0) {
+        return;
+      }
 
       const afterSnap = wCtx.getImageData(topHist.roi.x, topHist.roi.y, topHist.roi.w, topHist.roi.h);
       topHist.after = afterSnap;
@@ -544,14 +590,17 @@ export default function WatermarkRemoverTool({
         paintDisplay();
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       // Always restore previous committed snapshot if retry fails or is cancelled
-      wCtx.putImageData(topHist.after, topHist.roi.x, topHist.roi.y);
-      paintDisplay();
+      if (workingCanvasRef.current && workingCanvasRef.current.width > 0) {
+        wCtx.putImageData(topHist.after, topHist.roi.x, topHist.roi.y);
+        paintDisplay();
+      }
       if (!(err instanceof Error && err.message === 'CANCELLED')) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setProcessing(false);
+      if (seq === loadSeqRef.current) setProcessing(false);
     }
   }, [locale, paintDisplay, processing, splitCompare]);
 
@@ -562,6 +611,7 @@ export default function WatermarkRemoverTool({
     const wCtx = work.getContext('2d', { willReadFrequently: true });
     if (!wCtx) return;
 
+    const seq = loadSeqRef.current;
     setProcessing(true);
     setStatusNotice(null);
     setProcessingLabel(
@@ -573,6 +623,10 @@ export default function WatermarkRemoverTool({
       const beforeSnap = wCtx.getImageData(0, 0, w, h);
 
       const res = await removeFullImageTiledWatermarkAsync(work, polarity, sensitivity / 100);
+      if (seq !== loadSeqRef.current || !workingCanvasRef.current || workingCanvasRef.current.width === 0) {
+        return;
+      }
+
       if (res.repairedPixels === 0) {
         setStatusNotice(
           locale === 'zh'
@@ -583,16 +637,12 @@ export default function WatermarkRemoverTool({
       }
 
       const afterSnap = wCtx.getImageData(0, 0, w, h);
-      historyRef.current.push({
+      pushHistory({
         roi: { x: 0, y: 0, w, h },
         before: beforeSnap,
         after: afterSnap,
         retryable: false,
       });
-      if (historyRef.current.length > MAX_HISTORY) {
-        historyRef.current.shift();
-      }
-      redoRef.current = [];
       lastAppliedRef.current = null;
       setHistoryLen(historyRef.current.length);
       setRedoLen(0);
@@ -617,21 +667,28 @@ export default function WatermarkRemoverTool({
         paintDisplay();
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (!(err instanceof Error && err.message === 'CANCELLED')) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setProcessing(false);
+      if (seq === loadSeqRef.current) setProcessing(false);
     }
-  }, [locale, paintDisplay, polarity, processing, sensitivity, splitCompare]);
+  }, [locale, paintDisplay, polarity, processing, pushHistory, sensitivity, splitCompare]);
 
   const handleUndo = useCallback(() => {
+    if (processing) return;
     const work = workingCanvasRef.current;
     const entry = historyRef.current.pop();
     if (!work || !entry) return;
     const wCtx = work.getContext('2d', { willReadFrequently: true });
     wCtx?.putImageData(entry.before, entry.roi.x, entry.roi.y);
     redoRef.current.push(entry);
+    let redoBytes = redoRef.current.reduce((sum, e) => sum + getHistoryEntryBytes(e), 0);
+    while (redoRef.current.length > 1 && redoBytes > MAX_HISTORY_BYTES) {
+      const removed = redoRef.current.shift()!;
+      redoBytes -= getHistoryEntryBytes(removed);
+    }
     setHistoryLen(historyRef.current.length);
     setRedoLen(redoRef.current.length);
     setCanRetry(false);
@@ -647,15 +704,21 @@ export default function WatermarkRemoverTool({
     } else {
       paintDisplay();
     }
-  }, [drawTool, paintDisplay, splitCompare]);
+  }, [drawTool, paintDisplay, processing, splitCompare]);
 
   const handleRedo = useCallback(() => {
+    if (processing) return;
     const work = workingCanvasRef.current;
     const entry = redoRef.current.pop();
     if (!work || !entry) return;
     const wCtx = work.getContext('2d', { willReadFrequently: true });
     wCtx?.putImageData(entry.after, entry.roi.x, entry.roi.y);
     historyRef.current.push(entry);
+    let histBytes = historyRef.current.reduce((sum, e) => sum + getHistoryEntryBytes(e), 0);
+    while (historyRef.current.length > 1 && histBytes > MAX_HISTORY_BYTES) {
+      const removed = historyRef.current.shift()!;
+      histBytes -= getHistoryEntryBytes(removed);
+    }
     setHistoryLen(historyRef.current.length);
     setRedoLen(redoRef.current.length);
     setCanRetry(false);
@@ -668,12 +731,16 @@ export default function WatermarkRemoverTool({
     } else {
       paintDisplay();
     }
-  }, [paintDisplay, splitCompare]);
+  }, [paintDisplay, processing, splitCompare]);
 
   const handleResetOriginal = useCallback(() => {
     const orig = originalCanvasRef.current;
     const work = workingCanvasRef.current;
     if (!orig || !work) return;
+    loadSeqRef.current++;
+    cancelActiveWatermarkJobs();
+    cleanupRestoreDraft(false);
+    setProcessing(false);
     const wCtx = work.getContext('2d', { willReadFrequently: true });
     if (wCtx) {
       wCtx.clearRect(0, 0, work.width, work.height);
@@ -692,25 +759,39 @@ export default function WatermarkRemoverTool({
     setSplitCompare(false);
     setEditRev((r) => r + 1);
     paintDisplay();
-  }, [clearMaskBuffer, drawTool, paintDisplay]);
+  }, [cleanupRestoreDraft, clearMaskBuffer, drawTool, paintDisplay]);
 
-  // Keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z + Spacebar temporary hand pan when zoomed!
+  // Keyboard shortcuts: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y + Spacebar temporary hand pan when zoomed!
   useEffect(() => {
     if (!file) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
+        if (processing) return;
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        if (processing) return;
+        handleRedo();
       } else if (e.code === 'Space' && zoom > 1 && !splitCompare) {
         e.preventDefault();
-        if (drawingRef.current || rectStartRef.current) {
+        if (drawingRef.current || rectStartRef.current || restoreBeforeRef.current) {
           drawingRef.current = false;
           rectStartRef.current = null;
           rectCurrentRef.current = null;
           lastPtRef.current = null;
+          cleanupRestoreDraft(true);
           schedulePaint();
         }
         setSpacePanning(true);
@@ -732,7 +813,7 @@ export default function WatermarkRemoverTool({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [file, handleRedo, handleUndo, schedulePaint, splitCompare, zoom]);
+  }, [cleanupRestoreDraft, file, handleRedo, handleUndo, processing, schedulePaint, splitCompare, zoom]);
 
   const toggleSplitCompare = () => {
     if (splitCompare) {
@@ -870,6 +951,7 @@ export default function WatermarkRemoverTool({
     } else if (effectiveTool === 'restore') {
       const work = workingCanvasRef.current;
       if (work) {
+        cleanupRestoreDraft(false);
         const snap = document.createElement('canvas');
         snap.width = work.width;
         snap.height = work.height;
@@ -959,14 +1041,12 @@ export default function WatermarkRemoverTool({
         if (preCtx && wCtx && sw > 0 && sh > 0) {
           const beforeSnap = preCtx.getImageData(b.minX, b.minY, sw, sh);
           const afterSnap = wCtx.getImageData(b.minX, b.minY, sw, sh);
-          historyRef.current.push({
+          pushHistory({
             roi: { x: b.minX, y: b.minY, w: sw, h: sh },
             before: beforeSnap,
             after: afterSnap,
             retryable: false,
           });
-          if (historyRef.current.length > MAX_HISTORY) historyRef.current.shift();
-          redoRef.current = [];
           lastAppliedRef.current = null;
           setHistoryLen(historyRef.current.length);
           setRedoLen(0);
@@ -1020,22 +1100,46 @@ export default function WatermarkRemoverTool({
 
   const handleExport = async (format: 'png' | 'jpg') => {
     const work = workingCanvasRef.current;
-    if (!work || !file) return;
-    const blob =
-      format === 'png'
-        ? await canvasToBlob(work, 'image/png')
-        : await canvasToBlob(work, 'image/jpeg', 0.94);
-    downloadBlob(blob, `${getBaseName(file.name)}-clean.${format}`);
+    if (!work || !file || processing) return;
+    try {
+      let blob: Blob;
+      if (format === 'png') {
+        blob = await canvasToBlob(work, 'image/png');
+      } else {
+        // Composite onto white matte before JPG export so transparent PNGs never turn black
+        const matte = document.createElement('canvas');
+        matte.width = work.width;
+        matte.height = work.height;
+        try {
+          const mCtx = matte.getContext('2d');
+          if (!mCtx) throw new Error('Canvas 2D context unavailable');
+          mCtx.fillStyle = '#FFFFFF';
+          mCtx.fillRect(0, 0, matte.width, matte.height);
+          mCtx.drawImage(work, 0, 0);
+          blob = await canvasToBlob(matte, 'image/jpeg', 0.94);
+        } finally {
+          matte.width = 0;
+          matte.height = 0;
+        }
+      }
+      downloadBlob(blob, `${getBaseName(file.name)}-clean.${format}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleCopy = async () => {
     const work = workingCanvasRef.current;
-    if (!work) return;
-    const blob = await canvasToBlob(work, 'image/png');
-    const ok = await copyImageBlobToClipboard(blob);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+    if (!work || processing) return;
+    try {
+      const blob = await canvasToBlob(work, 'image/png');
+      const ok = await copyImageBlobToClipboard(blob);
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1570,8 +1674,9 @@ export default function WatermarkRemoverTool({
           <div className="space-y-2 border-t border-slate-900/[0.07] pt-3.5 dark:border-white/[0.07]">
             <button
               type="button"
+              disabled={processing}
               onClick={() => void handleExport('png')}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-45"
             >
               <Download className="h-4 w-4" />
               <span>{locale === 'zh' ? '导出高清无损 PNG' : 'Export Lossless PNG'}</span>
@@ -1580,8 +1685,9 @@ export default function WatermarkRemoverTool({
             <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
+                disabled={processing}
                 onClick={() => void handleExport('jpg')}
-                className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
                 <Download className="h-3.5 w-3.5 text-emerald-600" />
                 <span>JPG</span>
@@ -1589,8 +1695,9 @@ export default function WatermarkRemoverTool({
 
               <button
                 type="button"
+                disabled={processing}
                 onClick={() => void handleCopy()}
-                className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
                 <span>{copied ? (locale === 'zh' ? '已复制' : 'Copied') : locale === 'zh' ? '复制' : 'Copy'}</span>
@@ -1598,7 +1705,7 @@ export default function WatermarkRemoverTool({
 
               <button
                 type="button"
-                disabled={historyLen === 0}
+                disabled={historyLen === 0 || processing}
                 onClick={handleResetOriginal}
                 className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-900/10 bg-well-light px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 dark:border-white/10 dark:bg-[#1A1D24] dark:text-slate-200"
               >
@@ -1610,6 +1717,7 @@ export default function WatermarkRemoverTool({
             {/* Save Locally button (writes to configured folder on Desktop, Documents/Vault on Mobile) */}
             <MobileSaveToVaultButton
               sourceToolId="watermark-remover"
+              disabled={processing}
               resetKey={`wm-${editRev}`}
               labelZh="保存去水印图片到本地"
               labelEn="Save Cleaned Image Locally"
@@ -1625,6 +1733,7 @@ export default function WatermarkRemoverTool({
             <div className="pt-1">
               <NextToolHandoff
                 targetToolIds={['image-compressor', 'image-studio', 'id-photo', 'privacy-blur']}
+                disabled={processing}
                 getFiles={async () => {
                   const work = workingCanvasRef.current;
                   if (!work || !file) return [];

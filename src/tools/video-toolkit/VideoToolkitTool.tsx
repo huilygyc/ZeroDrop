@@ -173,6 +173,91 @@ export default function VideoToolkitTool({
     abortRef.current?.abort();
   };
 
+  // Fast container header sniff (head 2 MB + tail 2 MB) to detect silent clips without decoding or loading multi-GB files
+  const detectClipHasAudio = async (clipFile: File): Promise<'yes' | 'no' | 'unknown'> => {
+    const ext = (getFileExtension(clipFile.name) || '').toLowerCase();
+    const sliceLimit = 2 * 1024 * 1024;
+    const chunks: Uint8Array[] = [];
+    try {
+      const headEnd = Math.min(clipFile.size, sliceLimit);
+      chunks.push(new Uint8Array(await clipFile.slice(0, headEnd).arrayBuffer()));
+      if (clipFile.size > sliceLimit) {
+        const tailStart = Math.max(headEnd, clipFile.size - sliceLimit);
+        chunks.push(new Uint8Array(await clipFile.slice(tailStart, clipFile.size).arrayBuffer()));
+      }
+    } catch {
+      return 'unknown';
+    }
+
+    if (['mp4', 'mov', 'm4v', '3gp'].includes(ext)) {
+      let sawVideo = false;
+      let sawAudio = false;
+      for (const buf of chunks) {
+        for (let i = 0; i + 16 <= buf.length; i++) {
+          // ISOBMFF 'hdlr' box: [0..3]='hdlr', [4..7]=version+flags, [8..11]=pre_defined, [12..15]=handler_type
+          if (
+            buf[i] === 0x68 &&
+            buf[i + 1] === 0x64 &&
+            buf[i + 2] === 0x6c &&
+            buf[i + 3] === 0x72
+          ) {
+            const h0 = buf[i + 12];
+            const h1 = buf[i + 13];
+            const h2 = buf[i + 14];
+            const h3 = buf[i + 15];
+            if (h0 === 0x73 && h1 === 0x6f && h2 === 0x75 && h3 === 0x6e) sawAudio = true; // 'soun'
+            else if (h0 === 0x76 && h1 === 0x69 && h2 === 0x64 && h3 === 0x65) sawVideo = true; // 'vide'
+          }
+        }
+      }
+      if (sawAudio) return 'yes';
+      if (sawVideo) return 'no';
+      return 'unknown';
+    }
+
+    if (['webm', 'mkv'].includes(ext)) {
+      let sawVideo = false;
+      let sawAudio = false;
+      for (const buf of chunks) {
+        for (let i = 0; i + 3 <= buf.length; i++) {
+          // EBML TrackType (0x83, length 0x81, value: 0x01=video, 0x02=audio)
+          if (buf[i] === 0x83 && buf[i + 1] === 0x81) {
+            if (buf[i + 2] === 0x02) sawAudio = true;
+            else if (buf[i + 2] === 0x01) sawVideo = true;
+          }
+        }
+      }
+      if (sawAudio) return 'yes';
+      if (sawVideo) return 'no';
+      return 'unknown';
+    }
+
+    return 'unknown';
+  };
+
+  const probeClipDuration = (clipFile: File): Promise<number> =>
+    new Promise((resolve) => {
+      const url = URL.createObjectURL(clipFile);
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.muted = true;
+      let settled = false;
+      const done = (dur: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        v.onloadedmetadata = null;
+        v.onerror = null;
+        v.src = '';
+        URL.revokeObjectURL(url);
+        resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
+      };
+      const timer = window.setTimeout(() => done(0), 2500);
+      v.onloadedmetadata = () => done(v.duration);
+      v.onerror = () => done(0);
+      v.src = url;
+    });
+
   const runTrim = async () => {
     if (!file || running) return;
     const hasKnownDuration = duration > 0 || endSec > startSec;
@@ -196,7 +281,7 @@ export default function VideoToolkitTool({
     if (dur > 0) args.push('-t', dur.toFixed(2));
 
     if (useCopy) {
-      args.push('-c', 'copy');
+      args.push('-c', 'copy', '-sn', '-dn');
       if (muteAudio) args.push('-an');
       args.push('-avoid_negative_ts', 'make_zero');
       if (outExt === 'mp4' || outExt === 'mov') args.push('-movflags', '+faststart');
@@ -209,7 +294,7 @@ export default function VideoToolkitTool({
       // Always guarantee even dimensions for libx264 yuv420p (prevents crash on odd-dimension screen recordings!)
       filters.push('pad=ceil(iw/2)*2:ceil(ih/2)*2');
       args.push('-vf', filters.join(','));
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-sn', '-dn');
       if (muteAudio) args.push('-an');
       else args.push('-c:a', 'aac', '-b:a', '128k');
       args.push('-movflags', '+faststart');
@@ -237,7 +322,7 @@ export default function VideoToolkitTool({
     if (convertTarget === 'mp4-copy') {
       outExt = 'mp4';
       outMime = 'video/mp4';
-      args.push('-c', 'copy');
+      args.push('-c', 'copy', '-sn', '-dn');
       if (convertMute) args.push('-an');
       args.push('-movflags', '+faststart');
     } else if (convertTarget === 'webm') {
@@ -248,7 +333,7 @@ export default function VideoToolkitTool({
           ? `scale='if(lte(iw,ih),min(${resCap},iw),-2)':'if(lte(iw,ih),-2,min(${resCap},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`
           : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
       args.push('-vf', scaleFilter);
-      args.push('-c:v', 'libvpx', '-b:v', '1.8M', '-crf', '28');
+      args.push('-c:v', 'libvpx', '-b:v', '1.8M', '-crf', '28', '-sn', '-dn');
       if (convertMute) args.push('-an');
       else args.push('-c:a', 'libvorbis', '-b:a', '128k');
     } else {
@@ -259,7 +344,7 @@ export default function VideoToolkitTool({
           ? `scale='if(lte(iw,ih),min(${resCap},iw),-2)':'if(lte(iw,ih),-2,min(${resCap},ih))',pad=ceil(iw/2)*2:ceil(ih/2)*2`
           : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
       args.push('-vf', scaleFilter);
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-sn', '-dn');
       if (convertMute) args.push('-an');
       else args.push('-c:a', 'aac', '-b:a', '128k');
       if (outExt === 'mp4' || outExt === 'mov') args.push('-movflags', '+faststart');
@@ -296,70 +381,111 @@ export default function VideoToolkitTool({
     if (mergeMode === 'lossless') {
       const listBlob = new Blob([listLines.join('\n') + '\n'], { type: 'text/plain' });
       inputs.push({ name: 'concat_list.txt', file: listBlob });
-      args = ['-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-c', 'copy', '-movflags', '+faststart', outName];
+      args = [
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        'concat_list.txt',
+        '-c',
+        'copy',
+        '-sn',
+        '-dn',
+        '-movflags',
+        '+faststart',
+        outName,
+      ];
     } else {
-      // Compatible re-encode normalizing every clip to 1280x720 30fps + stereo 44.1kHz AAC so audio is PRESERVED!
-      // Includes automatic fallback to video-only concat if one or more clips contain no audio track.
+      // Compatible re-encode normalizing every clip to 1280x720 30fps + stereo 44.1kHz AAC!
+      // Synthesizes bounded silence via `anullsrc` for any silent clip so audible clips KEEP their audio!
+      const audioStates = await Promise.all(mergeClips.map((c) => detectClipHasAudio(c.file)));
+      const silentDurations = await Promise.all(
+        mergeClips.map((c, idx) => (audioStates[idx] === 'no' ? probeClipDuration(c.file) : Promise.resolve(0)))
+      );
+
       const inputArgs: string[] = [];
       const videoFilterParts: string[] = [];
       const audioFilterParts: string[] = [];
       const concatWithAudio: string[] = [];
       const concatVideoOnly: string[] = [];
+      let allSilent = true;
+      let canSynthesizeAllSilent = true;
+
       mergeClips.forEach((_c, idx) => {
         inputArgs.push('-i', inputs[idx].name);
         videoFilterParts.push(
           `[${idx}:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v${idx}]`
         );
-        audioFilterParts.push(
-          `[${idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a${idx}]`
-        );
+        if (audioStates[idx] === 'no') {
+          const dur = silentDurations[idx];
+          if (dur > 0) {
+            audioFilterParts.push(
+              `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:${dur.toFixed(3)},asetpts=PTS-STARTPTS[a${idx}]`
+            );
+          } else {
+            canSynthesizeAllSilent = false;
+          }
+        } else {
+          allSilent = false;
+          audioFilterParts.push(
+            `[${idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a${idx}]`
+          );
+        }
         concatWithAudio.push(`[v${idx}][a${idx}]`);
         concatVideoOnly.push(`[v${idx}]`);
       });
 
-      const filterWithAudio = `${videoFilterParts.join(';')};${audioFilterParts.join(';')};${concatWithAudio.join('')}concat=n=${mergeClips.length}:v=1:a=1[vout][aout]`;
       const filterVideoOnly = `${videoFilterParts.join(';')};${concatVideoOnly.join('')}concat=n=${mergeClips.length}:v=1:a=0[vout]`;
-
-      args = [
+      const videoOnlyArgs = [
         ...inputArgs,
         '-filter_complex',
-        filterWithAudio,
+        filterVideoOnly,
         '-map',
         '[vout]',
-        '-map',
-        '[aout]',
         '-c:v',
         'libx264',
         '-preset',
         'veryfast',
         '-crf',
         '23',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
+        '-sn',
+        '-dn',
         '-movflags',
         '+faststart',
         outName,
       ];
-      fallbackArgs = [
-        [
+
+      if (allSilent || !canSynthesizeAllSilent) {
+        args = videoOnlyArgs;
+      } else {
+        const filterWithAudio = `${videoFilterParts.join(';')};${audioFilterParts.join(';')};${concatWithAudio.join('')}concat=n=${mergeClips.length}:v=1:a=1[vout][aout]`;
+        args = [
           ...inputArgs,
           '-filter_complex',
-          filterVideoOnly,
+          filterWithAudio,
           '-map',
           '[vout]',
+          '-map',
+          '[aout]',
           '-c:v',
           'libx264',
           '-preset',
           'veryfast',
           '-crf',
           '23',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-sn',
+          '-dn',
           '-movflags',
           '+faststart',
           outName,
-        ],
-      ];
+        ];
+        fallbackArgs = [videoOnlyArgs];
+      }
     }
 
     await executeFFmpegJob(
@@ -436,16 +562,30 @@ export default function VideoToolkitTool({
           throw primaryErr;
         }
       }
+      if (controller.signal.aborted) {
+        media.release();
+        return;
+      }
       setResult(media, downloadFilename);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setError(locale === 'zh' ? '已取消当前视频处理任务。' : 'Video processing canceled.');
       } else {
         const msg = err instanceof Error ? err.message : String(err);
+        const hintZh =
+          tab === 'convert' && convertTarget === 'mp4-copy'
+            ? '（源编码不兼容 MP4 直接换壳，请改选「通用 MP4 重编码」）'
+            : tab === 'merge' && mergeMode === 'lossless'
+              ? '（片段编码/分辨率不一致，请切换「兼容统一模式」重试）'
+              : '';
+        const hintEn =
+          tab === 'convert' && convertTarget === 'mp4-copy'
+            ? ' (Source codec is incompatible with MP4 remux — try "MP4 (Universal H.264 + AAC)" instead.)'
+            : tab === 'merge' && mergeMode === 'lossless'
+              ? ' (Clips have mismatched codecs/resolutions — try "Compatible Normalized Merge" instead.)'
+              : '';
         setError(
-          locale === 'zh'
-            ? `处理失败：${msg}${tab === 'convert' && convertTarget === 'mp4-copy' ? '（源编码不兼容 MP4 直接换壳，请改选「通用 MP4 重编码」）' : tab === 'merge' && mergeMode === 'lossless' ? '（片段编码/分辨率不一致，请切换「兼容统一模式」重试）' : ''}`
-            : `Processing failed: ${msg}`
+          locale === 'zh' ? `处理失败：${msg}${hintZh}` : `Processing failed: ${msg}${hintEn}`
         );
       }
     } finally {
@@ -551,19 +691,21 @@ export default function VideoToolkitTool({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={running}
                     onClick={() => mergeAddRef.current?.click()}
-                    className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                    className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>{locale === 'zh' ? '添加片段' : 'Add Clips'}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={running}
                     onClick={() => {
                       setMergeClips([]);
                       clearResult();
                     }}
-                    className="rounded-xl border border-slate-900/10 px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-500 dark:border-white/10"
+                    className="rounded-xl border border-slate-900/10 px-2.5 py-1.5 text-xs text-slate-500 hover:text-rose-500 disabled:opacity-40 dark:border-white/10"
                   >
                     {locale === 'zh' ? '清空' : 'Clear'}
                   </button>
@@ -592,7 +734,7 @@ export default function VideoToolkitTool({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        disabled={idx === 0}
+                        disabled={running || idx === 0}
                         onClick={() => moveClip(idx, -1)}
                         className="rounded-lg p-1 text-slate-500 hover:bg-slate-200 disabled:opacity-30 dark:hover:bg-white/10"
                       >
@@ -600,7 +742,7 @@ export default function VideoToolkitTool({
                       </button>
                       <button
                         type="button"
-                        disabled={idx === mergeClips.length - 1}
+                        disabled={running || idx === mergeClips.length - 1}
                         onClick={() => moveClip(idx, 1)}
                         className="rounded-lg p-1 text-slate-500 hover:bg-slate-200 disabled:opacity-30 dark:hover:bg-white/10"
                       >
@@ -608,10 +750,11 @@ export default function VideoToolkitTool({
                       </button>
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() =>
                           setMergeClips((prev) => prev.filter((c) => c.id !== clip.id))
                         }
-                        className="rounded-lg p-1 text-slate-400 hover:text-rose-500"
+                        className="rounded-lg p-1 text-slate-400 hover:text-rose-500 disabled:opacity-30"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -623,8 +766,9 @@ export default function VideoToolkitTool({
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <button
                   type="button"
+                  disabled={running}
                   onClick={() => setMergeMode('lossless')}
-                  className={`rounded-xl border p-3 text-left text-xs transition-colors ${
+                  className={`rounded-xl border p-3 text-left text-xs transition-colors disabled:opacity-50 ${
                     mergeMode === 'lossless'
                       ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:text-blue-200'
                       : 'border-slate-900/10 bg-well-light/70 text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -639,8 +783,9 @@ export default function VideoToolkitTool({
                 </button>
                 <button
                   type="button"
+                  disabled={running}
                   onClick={() => setMergeMode('compatible')}
-                  className={`rounded-xl border p-3 text-left text-xs transition-colors ${
+                  className={`rounded-xl border p-3 text-left text-xs transition-colors disabled:opacity-50 ${
                     mergeMode === 'compatible'
                       ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:text-blue-200'
                       : 'border-slate-900/10 bg-well-light/70 text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -735,7 +880,8 @@ export default function VideoToolkitTool({
                   controls
                   playsInline
                   onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration || 0;
+                    const rawDur = e.currentTarget.duration;
+                    const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
                     setDuration(dur);
                     setStartSec(0);
                     setEndSec(dur);
@@ -744,7 +890,7 @@ export default function VideoToolkitTool({
                   style={{
                     transform:
                       tab === 'trim'
-                        ? `rotate(${rotation}deg) scaleX(${flipH ? -1 : 1})`
+                        ? `scaleX(${flipH ? -1 : 1}) rotate(${rotation}deg)`
                         : undefined,
                   }}
                   className="mx-auto max-h-[380px] w-full transition-transform"
@@ -764,21 +910,23 @@ export default function VideoToolkitTool({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => {
                           const s = Math.min(currentTime, Math.max(0, endSec - 0.5));
                           setStartSec(Number(s.toFixed(1)));
                         }}
-                        className="rounded-lg bg-blue-600/12 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-600/20 dark:text-blue-300"
+                        className="rounded-lg bg-blue-600/12 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-600/20 disabled:opacity-40 dark:text-blue-300"
                       >
                         {locale === 'zh' ? '设为起点' : 'Set Start'}
                       </button>
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => {
                           const en = Math.max(currentTime, Math.min(duration, startSec + 0.5));
                           setEndSec(Number(en.toFixed(1)));
                         }}
-                        className="rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20 dark:text-emerald-300"
+                        className="rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-600/20 disabled:opacity-40 dark:text-emerald-300"
                       >
                         {locale === 'zh' ? '设为终点' : 'Set End'}
                       </button>
@@ -797,6 +945,7 @@ export default function VideoToolkitTool({
                         max={Math.max(0.5, endSec - 0.2)}
                         step={0.1}
                         value={startSec}
+                        disabled={running}
                         onChange={(e) => {
                           const val = Number(e.target.value);
                           setStartSec(val);
@@ -816,6 +965,7 @@ export default function VideoToolkitTool({
                         max={duration}
                         step={0.1}
                         value={endSec}
+                        disabled={running}
                         onChange={(e) => {
                           const val = Number(e.target.value);
                           setEndSec(val);
@@ -843,7 +993,7 @@ export default function VideoToolkitTool({
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
-                        disabled={rotation !== 0 || flipH}
+                        disabled={running || rotation !== 0 || flipH}
                         onClick={() => setTrimLossless(true)}
                         className={`rounded-xl border p-2.5 text-left text-xs transition-colors disabled:opacity-40 ${
                           trimLossless
@@ -858,8 +1008,9 @@ export default function VideoToolkitTool({
                       </button>
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => setTrimLossless(false)}
-                        className={`rounded-xl border p-2.5 text-left text-xs transition-colors ${
+                        className={`rounded-xl border p-2.5 text-left text-xs transition-colors disabled:opacity-40 ${
                           !trimLossless
                             ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:text-blue-200'
                             : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -881,8 +1032,9 @@ export default function VideoToolkitTool({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => setRotation(((rotation + 90) % 360) as 0 | 90 | 180 | 270)}
-                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium ${
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium disabled:opacity-40 ${
                           rotation !== 0
                             ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:text-blue-300'
                             : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -893,8 +1045,9 @@ export default function VideoToolkitTool({
                       </button>
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => setFlipH((v) => !v)}
-                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium ${
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium disabled:opacity-40 ${
                           flipH
                             ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:text-blue-300'
                             : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -905,8 +1058,9 @@ export default function VideoToolkitTool({
                       </button>
                       <button
                         type="button"
+                        disabled={running}
                         onClick={() => setMuteAudio((v) => !v)}
-                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium ${
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium disabled:opacity-40 ${
                           muteAudio
                             ? 'border-rose-500 bg-rose-500/10 text-rose-600 dark:text-rose-300'
                             : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -964,8 +1118,9 @@ export default function VideoToolkitTool({
                         <button
                           key={opt.id}
                           type="button"
+                          disabled={running}
                           onClick={() => setConvertTarget(opt.id)}
-                          className={`w-full rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors ${
+                          className={`w-full rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors disabled:opacity-45 ${
                             convertTarget === opt.id
                               ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-400 dark:text-blue-200'
                               : 'border-slate-900/[0.08] bg-well-light/70 text-slate-700 dark:border-white/[0.08] dark:bg-well-dark dark:text-slate-300'
@@ -993,8 +1148,9 @@ export default function VideoToolkitTool({
                           <button
                             key={r.id}
                             type="button"
+                            disabled={running}
                             onClick={() => setResCap(r.id)}
-                            className={`rounded-lg border py-1.5 text-xs font-semibold ${
+                            className={`rounded-lg border py-1.5 text-xs font-semibold disabled:opacity-45 ${
                               resCap === r.id
                                 ? 'border-blue-600 bg-blue-600 text-white'
                                 : 'border-slate-900/10 bg-well-light text-slate-700 dark:border-white/10 dark:bg-well-dark dark:text-slate-300'
@@ -1011,6 +1167,7 @@ export default function VideoToolkitTool({
                     <input
                       type="checkbox"
                       checked={convertMute}
+                      disabled={running}
                       onChange={(e) => setConvertMute(e.target.checked)}
                       className="rounded text-blue-600"
                     />

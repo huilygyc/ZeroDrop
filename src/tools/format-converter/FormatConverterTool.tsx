@@ -55,6 +55,8 @@ import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
 import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
+import { createDownscaledThumb, revokeThumbUrl } from '../../lib/thumbnail';
+import { getBatchConcurrency, runBoundedPool } from '../../lib/concurrency';
 
 type ConverterTab = 'image' | 'audio' | 'ebook';
 
@@ -202,12 +204,15 @@ export default function FormatConverterTool({
   const imgInputRef = useRef<HTMLInputElement>(null);
   const audInputRef = useRef<HTMLInputElement>(null);
   const ebookInputRef = useRef<HTMLInputElement>(null);
+  const imgAbortRef = useRef<AbortController | null>(null);
   const audAbortRef = useRef<AbortController | null>(null);
   const imgItemsRef = useRef<ImageQueueItem[]>([]);
   const audItemsRef = useRef<AudioQueueItem[]>([]);
+  const removedImgIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
   const imgClearSeqRef = useRef(0);
   const audClearSeqRef = useRef(0);
+  const ebookClearSeqRef = useRef(0);
   imgItemsRef.current = imgItems;
   audItemsRef.current = audItems;
 
@@ -219,9 +224,11 @@ export default function FormatConverterTool({
     unmountedRef.current = true;
     imgClearSeqRef.current += 1;
     audClearSeqRef.current += 1;
+    ebookClearSeqRef.current += 1;
+    imgAbortRef.current?.abort();
     audAbortRef.current?.abort();
     for (const item of imgItemsRef.current) {
-      URL.revokeObjectURL(item.thumbUrl);
+      revokeThumbUrl(item.thumbUrl);
     }
     for (const item of audItemsRef.current) {
       URL.revokeObjectURL(item.srcUrl);
@@ -233,58 +240,91 @@ export default function FormatConverterTool({
   const addImageFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
     const seq = imgClearSeqRef.current;
-    const created: ImageQueueItem[] = [];
-    for (const file of files) {
-      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-        return;
-      }
-      const id = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const srcExt = (getFileExtension(file.name) || file.type.split('/')[1] || 'img').toUpperCase();
-      let width = 0;
-      let height = 0;
-      let isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
-      try {
-        const meta = await decodeImageFile(file, 1);
-        try {
-          width = meta.width;
-          height = meta.height;
-          isSvg = meta.isSvg;
-        } finally {
-          meta.cleanup();
-        }
-      } catch {
-        // Keep 0x0 if preview metadata decode fails
-      }
-      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-        for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-        return;
-      }
-      const thumbUrl = URL.createObjectURL(file);
-      created.push({
-        id,
-        file,
-        srcExt,
-        thumbUrl,
-        width,
-        height,
-        isSvg,
-        status: 'idle',
-        outBlob: null,
-        outExt: '',
-        outWidth: 0,
-        outHeight: 0,
-      });
-    }
-    if (unmountedRef.current || seq !== imgClearSeqRef.current) {
-      for (const it of created) URL.revokeObjectURL(it.thumbUrl);
-      return;
-    }
+    const created: ImageQueueItem[] = files.map((file, idx) => ({
+      id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      srcExt: (getFileExtension(file.name) || file.type.split('/')[1] || 'img').toUpperCase(),
+      thumbUrl: '',
+      width: 0,
+      height: 0,
+      isSvg: file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg'),
+      status: 'idle',
+      outBlob: null,
+      outExt: '',
+      outWidth: 0,
+      outHeight: 0,
+    }));
+
     setImgItems((prev) => [...prev, ...created]);
+
+    // Populate compact 192px thumbnails & natural dimensions in small yielded chunks
+    const CHUNK_SIZE = 4;
+    for (let start = 0; start < created.length; start += CHUNK_SIZE) {
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) return;
+      const slice = created.slice(start, start + CHUNK_SIZE);
+      const updates = new Map<string, { thumbUrl: string; width: number; height: number; isSvg: boolean }>();
+
+      for (const item of slice) {
+        if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+          for (const u of updates.values()) revokeThumbUrl(u.thumbUrl);
+          return;
+        }
+        if (removedImgIdsRef.current.has(item.id)) continue;
+
+        let width = 0;
+        let height = 0;
+        let isSvg = item.isSvg;
+        const thumb = await createDownscaledThumb(item.file, 192);
+        width = thumb.width;
+        height = thumb.height;
+
+        if (isSvg && (width === 0 || height === 0)) {
+          try {
+            const meta = await decodeImageFile(item.file, 1);
+            try {
+              width = meta.width;
+              height = meta.height;
+              isSvg = meta.isSvg;
+            } finally {
+              meta.cleanup();
+            }
+          } catch {
+            // Keep 0x0 if SVG intrinsic size unavailable
+          }
+        }
+
+        if (
+          unmountedRef.current ||
+          seq !== imgClearSeqRef.current ||
+          removedImgIdsRef.current.has(item.id)
+        ) {
+          revokeThumbUrl(thumb.thumbUrl);
+          continue;
+        }
+        updates.set(item.id, { thumbUrl: thumb.thumbUrl, width, height, isSvg });
+      }
+
+      if (unmountedRef.current || seq !== imgClearSeqRef.current) {
+        for (const u of updates.values()) revokeThumbUrl(u.thumbUrl);
+        return;
+      }
+      if (updates.size > 0) {
+        setImgItems((prev) =>
+          prev.map((it) => {
+            const u = updates.get(it.id);
+            return u ? { ...it, ...u } : it;
+          })
+        );
+      }
+      if (start + CHUNK_SIZE < created.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
   }, []);
 
   const addAudioFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
+    const seq = audClearSeqRef.current;
     const created: AudioQueueItem[] = files.map((file) => ({
       id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       file,
@@ -302,7 +342,7 @@ export default function FormatConverterTool({
     // Probe durations lazily without blocking UI
     for (const item of created) {
       void probeAudioDuration(item.srcUrl).then((dur) => {
-        if (dur === null) return;
+        if (dur === null || unmountedRef.current || seq !== audClearSeqRef.current) return;
         setAudItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, duration: dur } : it)));
       });
     }
@@ -310,6 +350,7 @@ export default function FormatConverterTool({
 
   const addEbookFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
+    const seq = ebookClearSeqRef.current;
     const created: EbookQueueItem[] = files.map((file) => ({
       id: `ebk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       file,
@@ -331,8 +372,10 @@ export default function FormatConverterTool({
     else if (firstExt === 'txt' || firstExt === 'md') setEbookFormat('epub');
 
     for (const item of created) {
+      if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
       try {
         const parsed = await parseEbookFile(item.file, true);
+        if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
         setEbookItems((prev) =>
           prev.map((it) =>
             it.id === item.id
@@ -349,6 +392,7 @@ export default function FormatConverterTool({
           )
         );
       } catch (err) {
+        if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
         setEbookItems((prev) =>
           prev.map((it) =>
             it.id === item.id
@@ -415,68 +459,131 @@ export default function FormatConverterTool({
   }, [tab, addImageFiles]);
 
   // ── Image Batch Conversion ────────────────────────────────────────
+  const handleSelectImgFormat = (fmt: ImageOutputFormat) => {
+    if (fmt === imgFormat) return;
+    setImgFormat(fmt);
+    setImgItems((prev) =>
+      prev.map((it) =>
+        it.status === 'done' || it.status === 'error'
+          ? {
+              ...it,
+              status: 'idle',
+              outBlob: null,
+              outExt: '',
+              outWidth: 0,
+              outHeight: 0,
+              error: undefined,
+            }
+          : it
+      )
+    );
+  };
+
   const handleConvertImages = async () => {
     if (imgItems.length === 0 || imgConverting) return;
+    const seq = imgClearSeqRef.current;
+    imgAbortRef.current?.abort();
+    const controller = new AbortController();
+    imgAbortRef.current = controller;
     setImgConverting(true);
     const snapshot = [...imgItems];
 
-    for (const item of snapshot) {
-      setImgItems((prev) =>
-        prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
+    try {
+      await runBoundedPool(
+        snapshot,
+        getBatchConcurrency(false),
+        async (item) => {
+          if (
+            unmountedRef.current ||
+            seq !== imgClearSeqRef.current ||
+            removedImgIdsRef.current.has(item.id)
+          ) {
+            return;
+          }
+          setImgItems((prev) =>
+            prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
+          );
+          try {
+            const res = await convertImageFile(item.file, {
+              format: imgFormat,
+              quality: imgQuality / 100,
+              matteColor,
+              resizeMode,
+              maxSide,
+              scalePercent,
+              svgScale,
+              icoSize,
+            });
+            if (
+              unmountedRef.current ||
+              seq !== imgClearSeqRef.current ||
+              removedImgIdsRef.current.has(item.id)
+            ) {
+              return;
+            }
+            setImgItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      status: 'done',
+                      outBlob: res.blob,
+                      outExt: res.ext,
+                      outWidth: res.width,
+                      outHeight: res.height,
+                      error: undefined,
+                    }
+                  : it
+              )
+            );
+          } catch (err) {
+            if (
+              unmountedRef.current ||
+              seq !== imgClearSeqRef.current ||
+              removedImgIdsRef.current.has(item.id)
+            ) {
+              return;
+            }
+            setImgItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      status: 'error',
+                      outBlob: null,
+                      error: err instanceof Error ? err.message : String(err),
+                    }
+                  : it
+              )
+            );
+          }
+        },
+        controller.signal
       );
-      try {
-        const res = await convertImageFile(item.file, {
-          format: imgFormat,
-          quality: imgQuality / 100,
-          matteColor,
-          resizeMode,
-          maxSide,
-          scalePercent,
-          svgScale,
-          icoSize,
-        });
-        setImgItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  status: 'done',
-                  outBlob: res.blob,
-                  outExt: res.ext,
-                  outWidth: res.width,
-                  outHeight: res.height,
-                  error: undefined,
-                }
-              : it
-          )
-        );
-      } catch (err) {
-        setImgItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  status: 'error',
-                  outBlob: null,
-                  error: err instanceof Error ? err.message : String(err),
-                }
-              : it
-          )
-        );
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
       }
+    } finally {
+      if (imgAbortRef.current === controller) {
+        imgAbortRef.current = null;
+      }
+      if (!unmountedRef.current) setImgConverting(false);
     }
-    setImgConverting(false);
   };
 
   const removeImgItem = (id: string) => {
+    removedImgIdsRef.current.add(id);
     const target = imgItemsRef.current.find((it) => it.id === id);
-    if (target) URL.revokeObjectURL(target.thumbUrl);
+    if (target) revokeThumbUrl(target.thumbUrl);
     setImgItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const clearImgItems = () => {
     imgClearSeqRef.current += 1;
-    for (const it of imgItemsRef.current) URL.revokeObjectURL(it.thumbUrl);
+    imgAbortRef.current?.abort();
+    removedImgIdsRef.current.clear();
+    for (const it of imgItemsRef.current) revokeThumbUrl(it.thumbUrl);
     setImgItems([]);
   };
 
@@ -514,6 +621,29 @@ export default function FormatConverterTool({
   };
 
   // ── Audio Batch Conversion ────────────────────────────────────────
+  const handleSelectAudFormat = (fmt: AudioOutputFormat) => {
+    if (fmt === audFormat) return;
+    setAudFormat(fmt);
+    for (const it of audItemsRef.current) {
+      if (it.outUrl) URL.revokeObjectURL(it.outUrl);
+    }
+    setAudItems((prev) =>
+      prev.map((it) =>
+        it.status === 'done' || it.status === 'error'
+          ? {
+              ...it,
+              status: 'idle',
+              progress: 0,
+              outBlob: null,
+              outUrl: null,
+              outExt: '',
+              error: undefined,
+            }
+          : it
+      )
+    );
+  };
+
   const handleConvertAudios = async () => {
     if (audItems.length === 0 || audConverting) return;
     audAbortRef.current?.abort();
@@ -525,111 +655,116 @@ export default function FormatConverterTool({
     const snapshot = [...audItems];
     setAudBatchTotal(snapshot.length);
 
-    for (let idx = 0; idx < snapshot.length; idx++) {
-      if (controller.signal.aborted) break;
-      const item = snapshot[idx];
-      setAudBatchIndex(idx + 1);
+    try {
+      for (let idx = 0; idx < snapshot.length; idx++) {
+        if (controller.signal.aborted || unmountedRef.current || seq !== audClearSeqRef.current) break;
+        const item = snapshot[idx];
+        setAudBatchIndex(idx + 1);
 
-      const initialStatus =
-        audFormat === 'wav' || isNativeFFmpegAvailable() || isFFmpegLoaded()
-          ? 'converting'
-          : 'loading-core';
+        const initialStatus =
+          audFormat === 'wav' || isNativeFFmpegAvailable() || isFFmpegLoaded()
+            ? 'converting'
+            : 'loading-core';
 
-      setAudItems((prev) =>
-        prev.map((it) =>
-          it.id === item.id
-            ? { ...it, status: initialStatus, progress: 0, error: undefined }
-            : it
-        )
-      );
-
-      try {
-        const res = await convertAudioFile(
-          item.file,
-          {
-            format: audFormat,
-            bitrate: audBitrate,
-            sampleRate: audSampleRate,
-            channels: audChannels,
-          },
-          {
-            signal: controller.signal,
-            onLoadProgress: (pct) => {
-              setAudItems((prev) =>
-                prev.map((it) =>
-                  it.id === item.id
-                    ? {
-                        ...it,
-                        status: pct >= 100 ? 'converting' : 'loading-core',
-                        progress: pct >= 100 ? 0 : pct,
-                      }
-                    : it
-                )
-              );
-            },
-            onProgress: (pct) => {
-              setAudItems((prev) =>
-                prev.map((it) =>
-                  it.id === item.id ? { ...it, status: 'converting', progress: pct } : it
-                )
-              );
-            },
-          }
-        );
-
-        if (
-          unmountedRef.current ||
-          seq !== audClearSeqRef.current ||
-          !audItemsRef.current.some((it) => it.id === item.id)
-        ) {
-          continue;
-        }
-        const prevItem = audItemsRef.current.find((it) => it.id === item.id);
-        const oldOutUrl = prevItem?.outUrl ?? null;
-        const nextOutUrl = URL.createObjectURL(res.blob);
-        if (oldOutUrl) URL.revokeObjectURL(oldOutUrl);
-        setAudItems((prev) =>
-          prev.map((it) => {
-            if (it.id !== item.id) return it;
-            return {
-              ...it,
-              status: 'done',
-              progress: 100,
-              outBlob: res.blob,
-              outUrl: nextOutUrl,
-              outExt: res.ext,
-              error: undefined,
-            };
-          })
-        );
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          setAudItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id && (it.status === 'converting' || it.status === 'loading-core')
-                ? { ...it, status: 'idle', progress: 0 }
-                : it
-            )
-          );
-          break;
-        }
         setAudItems((prev) =>
           prev.map((it) =>
             it.id === item.id
-              ? {
-                  ...it,
-                  status: 'error',
-                  progress: 0,
-                  error: err instanceof Error ? err.message : String(err),
-                }
+              ? { ...it, status: initialStatus, progress: 0, error: undefined }
               : it
           )
         );
-      }
-    }
 
-    audAbortRef.current = null;
-    setAudConverting(false);
+        try {
+          const res = await convertAudioFile(
+            item.file,
+            {
+              format: audFormat,
+              bitrate: audBitrate,
+              sampleRate: audSampleRate,
+              channels: audChannels,
+            },
+            {
+              signal: controller.signal,
+              onLoadProgress: (pct) => {
+                if (unmountedRef.current || seq !== audClearSeqRef.current) return;
+                setAudItems((prev) =>
+                  prev.map((it) =>
+                    it.id === item.id
+                      ? {
+                          ...it,
+                          status: pct >= 100 ? 'converting' : 'loading-core',
+                          progress: pct >= 100 ? 0 : pct,
+                        }
+                      : it
+                  )
+                );
+              },
+              onProgress: (pct) => {
+                if (unmountedRef.current || seq !== audClearSeqRef.current) return;
+                setAudItems((prev) =>
+                  prev.map((it) =>
+                    it.id === item.id ? { ...it, status: 'converting', progress: pct } : it
+                  )
+                );
+              },
+            }
+          );
+
+          if (
+            unmountedRef.current ||
+            seq !== audClearSeqRef.current ||
+            !audItemsRef.current.some((it) => it.id === item.id)
+          ) {
+            continue;
+          }
+          const prevItem = audItemsRef.current.find((it) => it.id === item.id);
+          const oldOutUrl = prevItem?.outUrl ?? null;
+          const nextOutUrl = URL.createObjectURL(res.blob);
+          if (oldOutUrl) URL.revokeObjectURL(oldOutUrl);
+          setAudItems((prev) =>
+            prev.map((it) => {
+              if (it.id !== item.id) return it;
+              return {
+                ...it,
+                status: 'done',
+                progress: 100,
+                outBlob: res.blob,
+                outUrl: nextOutUrl,
+                outExt: res.ext,
+                error: undefined,
+              };
+            })
+          );
+        } catch (err) {
+          if (unmountedRef.current || seq !== audClearSeqRef.current) break;
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            setAudItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id && (it.status === 'converting' || it.status === 'loading-core')
+                  ? { ...it, status: 'idle', progress: 0 }
+                  : it
+              )
+            );
+            break;
+          }
+          setAudItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'error',
+                    progress: 0,
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                : it
+            )
+          );
+        }
+      }
+    } finally {
+      audAbortRef.current = null;
+      if (!unmountedRef.current) setAudConverting(false);
+    }
   };
 
   const handleCancelAudio = () => {
@@ -687,56 +822,76 @@ export default function FormatConverterTool({
   };
 
   // ── E-Book Batch Conversion ───────────────────────────────────────
+  const handleSelectEbookFormat = (fmt: EbookOutputFormat) => {
+    if (fmt === ebookFormat) return;
+    setEbookFormat(fmt);
+    setEbookItems((prev) =>
+      prev.map((it) =>
+        it.status === 'done' || it.status === 'error'
+          ? { ...it, status: 'idle', outBlob: null, outExt: '', error: undefined }
+          : it
+      )
+    );
+  };
+
   const handleConvertEbooks = async () => {
     if (ebookItems.length === 0 || ebookConverting) return;
+    const seq = ebookClearSeqRef.current;
     setEbookConverting(true);
     const snapshot = [...ebookItems];
     const applyCustomTitle = snapshot.length === 1 && ebookCustomTitle.trim().length > 0;
 
-    for (const item of snapshot) {
-      setEbookItems((prev) =>
-        prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
-      );
-      try {
-        const res = await convertEbookFile(item.file, {
-          format: ebookFormat,
-          autoSplitChapters: ebookAutoSplit,
-          title: applyCustomTitle ? ebookCustomTitle.trim() : undefined,
-          author: ebookCustomAuthor.trim() ? ebookCustomAuthor.trim() : undefined,
-        });
+    try {
+      for (const item of snapshot) {
+        if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
         setEbookItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  detectedTitle: res.book.title,
-                  detectedAuthor: res.book.author,
-                  chapterCount: res.book.chapters.length,
-                  totalChars: res.book.totalChars,
-                  status: 'done',
-                  outBlob: res.blob,
-                  outExt: res.ext,
-                  error: undefined,
-                }
-              : it
-          )
+          prev.map((it) => (it.id === item.id ? { ...it, status: 'converting', error: undefined } : it))
         );
-      } catch (err) {
-        setEbookItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  status: 'error',
-                  outBlob: null,
-                  error: err instanceof Error ? err.message : String(err),
-                }
-              : it
-          )
-        );
+        try {
+          const res = await convertEbookFile(item.file, {
+            format: ebookFormat,
+            autoSplitChapters: ebookAutoSplit,
+            title: applyCustomTitle ? ebookCustomTitle.trim() : undefined,
+            author: ebookCustomAuthor.trim() ? ebookCustomAuthor.trim() : undefined,
+            locale,
+          });
+          if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
+          setEbookItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    detectedTitle: res.book.title,
+                    detectedAuthor: res.book.author,
+                    chapterCount: res.book.chapters.length,
+                    totalChars: res.book.totalChars,
+                    status: 'done',
+                    outBlob: res.blob,
+                    outExt: res.ext,
+                    error: undefined,
+                  }
+                : it
+            )
+          );
+        } catch (err) {
+          if (unmountedRef.current || seq !== ebookClearSeqRef.current) break;
+          setEbookItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'error',
+                    outBlob: null,
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                : it
+            )
+          );
+        }
       }
+    } finally {
+      if (!unmountedRef.current) setEbookConverting(false);
     }
-    setEbookConverting(false);
   };
 
   const removeEbookItem = (id: string) => {
@@ -744,6 +899,7 @@ export default function FormatConverterTool({
   };
 
   const clearEbookItems = () => {
+    ebookClearSeqRef.current += 1;
     setEbookItems([]);
     setEbookCustomTitle('');
     setEbookCustomAuthor('');
@@ -966,11 +1122,15 @@ export default function FormatConverterTool({
                         <div
                           className="h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-slate-900/[0.08] bg-[length:12px_12px] bg-[linear-gradient(45deg,#e2e8f0_25%,transparent_25%,transparent_75%,#e2e8f0_75%),linear-gradient(45deg,#e2e8f0_25%,transparent_25%,transparent_75%,#e2e8f0_75%)] bg-[position:0_0,6px_6px] dark:border-white/10 dark:bg-[linear-gradient(45deg,#262b36_25%,transparent_25%,transparent_75%,#262b36_75%),linear-gradient(45deg,#262b36_25%,transparent_25%,transparent_75%,#262b36_75%)]"
                         >
-                          <img
-                            src={item.thumbUrl}
-                            alt={item.file.name}
-                            className="h-full w-full object-contain"
-                          />
+                          {item.thumbUrl ? (
+                            <img
+                              src={item.thumbUrl}
+                              alt={item.file.name}
+                              className="h-full w-full object-contain"
+                            />
+                          ) : (
+                            <div className="h-full w-full bg-slate-200/50 dark:bg-white/5" />
+                          )}
                         </div>
 
                         {/* Metadata */}
@@ -1082,8 +1242,8 @@ export default function FormatConverterTool({
                       <button
                         key={fmt}
                         type="button"
-                        disabled={disabled}
-                        onClick={() => setImgFormat(fmt)}
+                        disabled={disabled || imgConverting}
+                        onClick={() => handleSelectImgFormat(fmt)}
                         className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-all ${
                           active
                             ? 'border-blue-500 bg-blue-500/[0.08] ring-1 ring-blue-500/30 dark:border-blue-400 dark:bg-blue-500/15'
@@ -1628,7 +1788,7 @@ export default function FormatConverterTool({
                         key={fmt}
                         type="button"
                         disabled={audConverting}
-                        onClick={() => setAudFormat(fmt)}
+                        onClick={() => handleSelectAudFormat(fmt)}
                         className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-all ${
                           active
                             ? 'border-violet-500 bg-violet-500/[0.08] ring-1 ring-violet-500/30 dark:border-violet-400 dark:bg-violet-500/15'
@@ -1959,7 +2119,9 @@ export default function FormatConverterTool({
                             {item.totalChars > 0 && (
                               <span>
                                 · {item.totalChars >= 10000
-                                  ? `${(item.totalChars / 10000).toFixed(1)}万字`
+                                  ? locale === 'zh'
+                                    ? `${(item.totalChars / 10000).toFixed(1)}万字`
+                                    : `${(item.totalChars / 1000).toFixed(1)}k chars`
                                   : `${item.totalChars} ${locale === 'zh' ? '字' : 'chars'}`}
                               </span>
                             )}
@@ -2031,7 +2193,7 @@ export default function FormatConverterTool({
                         key={fmt}
                         type="button"
                         disabled={ebookConverting}
-                        onClick={() => setEbookFormat(fmt)}
+                        onClick={() => handleSelectEbookFormat(fmt)}
                         className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-all ${
                           active
                             ? 'border-amber-500 bg-amber-500/[0.08] ring-1 ring-amber-500/30 dark:border-amber-400 dark:bg-amber-500/15'

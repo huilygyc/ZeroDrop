@@ -1,5 +1,6 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, shell } = require('electron');
 const { spawn, execFile, execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -195,16 +196,25 @@ const MIME_TYPES = {
 };
 
 let staticServer = null;
+let localServerPort = null;
+const localServerToken = crypto.randomBytes(24).toString('hex');
 let mainWindow = null;
 let rendererReady = false;
 let pendingRevealWindow = null;
+let willDownloadRegistered = false;
+let currentUiLocale = 'zh';
 const pendingOpenFilePaths = [];
 const activeFFmpegJobs = new Map();
 const canceledFFmpegTasks = new Set();
 const nativeFFmpegStagingDirs = new Map();
 const nativeFFmpegOutputs = new Map();
 const openFileTokens = new Map();
+const inFlightDownloadPaths = new Set();
+const activeBatchSaveDirs = new Map();
 const MAX_CACHED_FFMPEG_OUTPUTS = 10;
+const MAX_FFMPEG_STAGING_DIRS = 16;
+const FFMPEG_STAGING_TTL_MS = 30 * 60 * 1000;
+const MAX_FFMPEG_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB cap per staged file
 
 function safeRemoveDir(dirPath) {
   if (!dirPath) return;
@@ -223,6 +233,34 @@ function safeRemoveDir(dirPath) {
   }
 }
 
+function pruneStaleFFmpegStagingDirs() {
+  const cutoff = Date.now() - FFMPEG_STAGING_TTL_MS;
+  for (const [taskId, entry] of nativeFFmpegStagingDirs.entries()) {
+    if (!entry || entry.createdAt < cutoff) {
+      nativeFFmpegStagingDirs.delete(taskId);
+      if (entry?.dir) safeRemoveDir(entry.dir);
+    }
+  }
+  while (nativeFFmpegStagingDirs.size >= MAX_FFMPEG_STAGING_DIRS) {
+    const oldestKey = nativeFFmpegStagingDirs.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = nativeFFmpegStagingDirs.get(oldestKey);
+    nativeFFmpegStagingDirs.delete(oldestKey);
+    if (oldest?.dir) safeRemoveDir(oldest.dir);
+  }
+}
+
+function killAllActiveFFmpegJobs() {
+  for (const child of activeFFmpegJobs.values()) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+  activeFFmpegJobs.clear();
+}
+
 function releaseFFmpegOutputToken(token) {
   if (!token) return;
   const entry = nativeFFmpegOutputs.get(token);
@@ -232,23 +270,113 @@ function releaseFFmpegOutputToken(token) {
 }
 
 function cleanupAllFFmpegTempDirs() {
-  for (const dir of nativeFFmpegStagingDirs.values()) safeRemoveDir(dir);
+  for (const entry of nativeFFmpegStagingDirs.values()) {
+    if (entry?.dir) safeRemoveDir(entry.dir);
+  }
   nativeFFmpegStagingDirs.clear();
   for (const entry of nativeFFmpegOutputs.values()) safeRemoveDir(entry.tempDir);
   nativeFFmpegOutputs.clear();
 }
 
-function sanitizeOutputFilename(name) {
-  return String(name || 'zerodrop-output.mp4').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'zerodrop-output.mp4';
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const PREFERRED_LOCAL_PORT = 47821;
+const MAX_PREF_VALUE_BYTES = 2 * 1024 * 1024;
+const MAX_PREFS_TOTAL_BYTES = 4 * 1024 * 1024;
+const TESSERACT_ALLOWED_FILES = new Set([
+  'worker.min.js',
+  'tesseract-core-simd-lstm.wasm.js',
+  'tesseract-core-lstm.wasm.js',
+]);
+
+function clipUtf8Name(value, budget) {
+  if (budget <= 0) return '';
+  let used = 0;
+  let out = '';
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    used += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+    if (used > budget) break;
+    out += ch;
+  }
+  return out;
+}
+
+function sanitizeOutputFilename(name, suffix = '', fallback = 'zerodrop-output.mp4') {
+  const raw = String(name || fallback)
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]/g, '_')
+    .trim()
+    .replace(/[. ]+$/, '');
+  const clean = raw || fallback;
+  const dot = clean.lastIndexOf('.');
+  const hasExt = dot >= 0 && clean.length - dot > 1 && clean.length - dot <= 16;
+  const ext = hasExt ? clean.slice(dot) : '';
+  let stem = (hasExt ? clean.slice(0, dot) : clean)
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim();
+  if (!stem) stem = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(stem.split('.')[0])) {
+    stem = `_${stem}`;
+  }
+  const suffixAndExtBytes = Buffer.byteLength(ext + suffix, 'utf8');
+  const budget = Math.max(1, 144 - suffixAndExtBytes);
+  let clipped = clipUtf8Name(stem, budget).replace(/^\.+|[. ]+$/g, '').trim();
+  if (!clipped) clipped = 'file';
+  if (WINDOWS_RESERVED_NAME_RE.test(clipped.split('.')[0])) {
+    clipped = clipUtf8Name(`_${clipped}`, budget).replace(/^\.+|[. ]+$/g, '').trim() || '_file';
+  }
+  return clipped + suffix + ext;
 }
 
 function sanitizeSubfolderName(name) {
-  return (
-    String(name || '')
-      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-      .replace(/^\.+|\.+$/g, '')
-      .trim() || 'ZeroDrop-Batch'
-  );
+  const cleaned = String(name || '')
+    .normalize('NFC')
+    .replace(/[<>:"/\\|?*\x00-\x1F\x7F]/g, '_')
+    .trim()
+    .replace(/^\.+|[. ]+$/g, '')
+    .trim();
+  if (!cleaned) return 'ZeroDrop-Batch';
+  const base = cleaned.split('.')[0];
+  const safe = WINDOWS_RESERVED_NAME_RE.test(base) ? `_${cleaned}` : cleaned;
+  return clipUtf8Name(safe, 120).replace(/^\.+|[. ]+$/g, '').trim() || 'ZeroDrop-Batch';
+}
+
+function writeFileAtomicSync(targetPath, content, options = {}) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', ...options });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!err || (err.code !== 'EPERM' && err.code !== 'EBUSY' && err.code !== 'EACCES')) {
+          throw err;
+        }
+        const delayMs = 15 * (attempt + 1);
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+        } catch {
+          const end = Date.now() + delayMs;
+          while (Date.now() < end) {
+            // fallback spin wait
+          }
+        }
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore tmp cleanup failure
+    }
+    throw err;
+  }
 }
 
 function getDefaultSaveDir() {
@@ -273,24 +401,36 @@ function getSettingsPath() {
 }
 
 function readDesktopSettings() {
+  const settingsPath = getSettingsPath();
   try {
-    const raw = fs.readFileSync(getSettingsPath(), 'utf8');
+    const raw = fs.readFileSync(settingsPath, 'utf8');
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid desktop settings root');
+    }
     const theme = parsed.theme === 'dark' || parsed.theme === 'light' ? parsed.theme : null;
     const saveDir = typeof parsed.saveDir === 'string' ? parsed.saveDir.trim() : '';
     const autoBatchSubfolder =
       typeof parsed.autoBatchSubfolder === 'boolean' ? parsed.autoBatchSubfolder : true;
     return { quickSave: Boolean(parsed.quickSave), theme, saveDir, autoBatchSubfolder };
-  } catch {
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      console.warn('Cannot read desktop settings', err);
+      try {
+        fs.copyFileSync(settingsPath, `${settingsPath}.corrupt.bak`);
+      } catch {
+        // ignore backup failure
+      }
+    }
     return { quickSave: false, theme: null, saveDir: '', autoBatchSubfolder: true };
   }
 }
 
 function writeDesktopSettings(next) {
   try {
-    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
-  } catch {
-    // ignore write failures
+    writeFileAtomicSync(getSettingsPath(), JSON.stringify(next, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.warn('Cannot save desktop settings', err);
   }
 }
 
@@ -320,6 +460,23 @@ function hasBundledOcr() {
     fs.existsSync(path.join(dir, 'ch_PP-OCRv4_rec_infer.onnx')) &&
     fs.existsSync(path.join(dir, 'ppocr_keys_v1.txt'))
   );
+}
+
+function getBundledTesseractFile(file) {
+  if (!TESSERACT_ALLOWED_FILES.has(file)) return null;
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'tesseract', file);
+  }
+  if (file === 'worker.min.js') {
+    return path.join(__dirname, '..', 'node_modules', 'tesseract.js', 'dist', 'worker.min.js');
+  }
+  return path.join(__dirname, '..', 'node_modules', 'tesseract.js-core', file);
+}
+
+function hasBundledTesseract() {
+  const worker = getBundledTesseractFile('worker.min.js');
+  const core = getBundledTesseractFile('tesseract-core-simd-lstm.wasm.js');
+  return Boolean(worker && core && fs.existsSync(worker) && fs.existsSync(core));
 }
 
 function getBundledFFmpegDir() {
@@ -602,15 +759,78 @@ function dispatchOpenFilesToRenderer(filePaths) {
   }
 }
 
-function getUniqueDownloadPath(dir, filename) {
-  const ext = path.extname(filename);
-  const base = path.basename(filename, ext);
-  let candidate = path.join(dir, filename);
+function getUniqueDownloadPath(dir, filename, fallback = 'zerodrop-output.mp4') {
+  const safeBase = sanitizeOutputFilename(filename, '', fallback);
+  let candidate = path.join(dir, safeBase);
   let counter = 1;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${base} (${counter++})${ext}`);
+  while (fs.existsSync(candidate) || inFlightDownloadPaths.has(normalizeWinPath(candidate))) {
+    candidate = path.join(dir, sanitizeOutputFilename(safeBase, ` (${counter++})`, fallback));
   }
   return candidate;
+}
+
+function uniqueOutputNamesDesktop(names, existing = []) {
+  const key = (name) => name.normalize('NFC').toLowerCase();
+  const safe = names.map((n) => sanitizeOutputFilename(n, '', 'file'));
+  const taken = new Set(existing.map(key));
+  const reserved = new Set(safe.map(key));
+  const counters = new Map();
+  return safe.map((name) => {
+    const k = key(name);
+    let candidate = name;
+    if (taken.has(k)) {
+      let n = counters.get(k) || 1;
+      do {
+        candidate = sanitizeOutputFilename(name, ` (${n++})`, 'file');
+      } while (taken.has(key(candidate)) || reserved.has(key(candidate)));
+      counters.set(k, n);
+    }
+    taken.add(key(candidate));
+    return candidate;
+  });
+}
+
+let desktopFsSaveQueue = Promise.resolve();
+function enqueueDesktopFsSave(task) {
+  const result = desktopFsSaveQueue.then(task);
+  desktopFsSaveQueue = result.catch(() => undefined);
+  return result;
+}
+
+async function writeBufferExclusive(dir, initialName, buf) {
+  let candidateName = sanitizeOutputFilename(initialName, '', 'file');
+  let counter = 1;
+  for (;;) {
+    const targetPath = path.join(dir, candidateName);
+    try {
+      await fs.promises.writeFile(targetPath, buf, { flag: 'wx' });
+      return targetPath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        candidateName = sanitizeOutputFilename(initialName, ` (${counter++})`, 'file');
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function copyFileExclusive(srcPath, dir, initialName, fallback = 'zerodrop-video.mp4') {
+  let candidateName = sanitizeOutputFilename(initialName, '', fallback);
+  let counter = 1;
+  for (;;) {
+    const targetPath = path.join(dir, candidateName);
+    try {
+      await fs.promises.copyFile(srcPath, targetPath, fs.constants.COPYFILE_EXCL);
+      return targetPath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        candidateName = sanitizeOutputFilename(initialName, ` (${counter++})`, fallback);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 function getUniqueDirPath(parentDir, folderName) {
@@ -623,6 +843,72 @@ function getUniqueDirPath(parentDir, folderName) {
   return candidate;
 }
 
+function isValidLocalHost(req) {
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  if (!host) return false;
+  if (localServerPort) {
+    return host === `127.0.0.1:${localServerPort}` || host === `localhost:${localServerPort}`;
+  }
+  return /^127\.0\.0\.1(?::\d+)?$/.test(host) || /^localhost(?::\d+)?$/.test(host);
+}
+
+function hasValidServerToken(req) {
+  const provided = String(req.headers['x-zerodrop-token'] || '');
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(localServerToken, 'utf8');
+  if (a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function destroyAndUnlinkPartialFile(ws, targetPath) {
+  let unlinked = false;
+  let fallbackTimer = null;
+  const unlinkNow = () => {
+    if (unlinked) return;
+    unlinked = true;
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (!targetPath) return;
+    fs.unlink(targetPath, (err) => {
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM')) {
+        setTimeout(() => {
+          fs.unlink(targetPath, () => {});
+        }, 150);
+      }
+    });
+  };
+  if (!ws || ws.closed) {
+    if (ws && !ws.destroyed) ws.destroy();
+    unlinkNow();
+    return;
+  }
+  ws.once('close', unlinkNow);
+  fallbackTimer = setTimeout(unlinkNow, 500);
+  if (typeof fallbackTimer.unref === 'function') fallbackTimer.unref();
+  ws.destroy();
+}
+
+function streamFileResponse(req, res, filePath, headers) {
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const rs = fs.createReadStream(filePath);
+  rs.on('error', () => {
+    if (!res.headersSent) res.writeHead(500);
+    if (!res.writableEnded) res.end();
+  });
+  res.on('close', () => rs.destroy());
+  rs.pipe(res);
+}
+
 function startLocalServer() {
   return new Promise((resolve, reject) => {
     const distDir = path.resolve(getDistDir());
@@ -631,6 +917,11 @@ function startLocalServer() {
 
     const server = http.createServer((req, res) => {
       try {
+        if (!isValidLocalHost(req)) {
+          res.writeHead(403);
+          res.end('Forbidden host');
+          return;
+        }
         const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
         let pathname = decodeURIComponent(reqUrl.pathname);
 
@@ -644,27 +935,21 @@ function startLocalServer() {
             return;
           }
           const stat = fs.statSync(entry.filePath);
-          res.writeHead(200, {
+          streamFileResponse(req, res, entry.filePath, {
             'Content-Length': stat.size,
             'Content-Type': entry.mime || 'application/octet-stream',
             'Cache-Control': 'no-store',
           });
-          if (req.method === 'HEAD') {
-            res.end();
-            return;
-          }
-          const rs = fs.createReadStream(entry.filePath);
-          rs.on('error', () => {
-            if (!res.headersSent) res.writeHead(500);
-            res.end();
-          });
-          res.on('close', () => rs.destroy());
-          rs.pipe(res);
           return;
         }
 
-        // Zero-copy HTTP streaming input upload for large in-memory Blobs without a native disk path
+        // Authenticated zero-copy HTTP streaming input upload for large in-memory Blobs without a native disk path
         if (req.method === 'PUT' && pathname.startsWith('/__ff-in/')) {
+          if (!hasValidServerToken(req)) {
+            res.writeHead(403);
+            res.end('Forbidden');
+            return;
+          }
           const parts = pathname.slice('/__ff-in/'.length).split('/');
           const taskId = parts[0] || '';
           const rawName = parts.slice(1).join('/');
@@ -674,34 +959,107 @@ function startLocalServer() {
             res.end('Invalid upload target');
             return;
           }
-          let stageDir = nativeFFmpegStagingDirs.get(taskId);
-          if (!stageDir || !fs.existsSync(stageDir)) {
-            stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-ff-'));
-            nativeFFmpegStagingDirs.set(taskId, stageDir);
+          const contentLen = Number(req.headers['content-length'] || 0);
+          if (Number.isFinite(contentLen) && contentLen > MAX_FFMPEG_UPLOAD_BYTES) {
+            res.writeHead(413);
+            res.end('Upload exceeds maximum size limit');
+            return;
           }
-          const targetPath = path.join(stageDir, safeName);
+          pruneStaleFFmpegStagingDirs();
+          let stageEntry = nativeFFmpegStagingDirs.get(taskId);
+          if (!stageEntry || !fs.existsSync(stageEntry.dir)) {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-ff-'));
+            stageEntry = { dir, createdAt: Date.now() };
+            nativeFFmpegStagingDirs.set(taskId, stageEntry);
+          } else {
+            stageEntry.createdAt = Date.now();
+          }
+          const targetPath = path.join(stageEntry.dir, safeName);
           const ws = fs.createWriteStream(targetPath);
           let finished = false;
-          const fail = (err) => {
+          let receivedBytes = 0;
+          const fail = (err, statusCode = 500) => {
             if (finished) return;
             finished = true;
-            ws.destroy();
-            try {
-              if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-            } catch {
-              // ignore
-            }
-            if (!res.headersSent) res.writeHead(500);
-            res.end(String(err || 'Upload failed'));
+            req.unpipe(ws);
+            destroyAndUnlinkPartialFile(ws, targetPath);
+            if (!res.headersSent) res.writeHead(statusCode);
+            if (!res.writableEnded) res.end(String(err || 'Upload failed'));
           };
-          req.on('error', fail);
-          req.on('aborted', () => fail('Upload aborted'));
-          ws.on('error', fail);
+          req.on('data', (chunk) => {
+            receivedBytes += chunk.length;
+            if (receivedBytes > MAX_FFMPEG_UPLOAD_BYTES) {
+              fail('Upload exceeds maximum size limit', 413);
+              req.destroy();
+            }
+          });
+          req.on('error', (err) => fail(err));
+          req.on('aborted', () => fail('Upload aborted', 499));
+          ws.on('error', (err) => fail(err));
           ws.on('finish', () => {
             if (finished) return;
             finished = true;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end('{"ok":true}');
+          });
+          req.pipe(ws);
+          return;
+        }
+
+        // Authenticated zero-copy HTTP streaming file save for large (> 24 MB) single outputs without Mojo IPC limits
+        if (req.method === 'PUT' && pathname.startsWith('/__save-file/')) {
+          if (!hasValidServerToken(req)) {
+            res.writeHead(403);
+            res.end('Forbidden');
+            return;
+          }
+          const parts = pathname.slice('/__save-file/'.length).split('/');
+          const batchToken = parts[0] || '';
+          const rawName = parts.slice(1).join('/');
+          const batchEntry = activeBatchSaveDirs.get(batchToken);
+          if (!batchEntry || !fs.existsSync(batchEntry.targetDir) || !rawName) {
+            res.writeHead(400);
+            res.end('Invalid save target');
+            return;
+          }
+          const safeInitial = sanitizeOutputFilename(path.basename(rawName), '', 'file');
+          let candidateName = safeInitial;
+          let counter = 1;
+          let targetPath = '';
+          let fd = null;
+          for (;;) {
+            targetPath = path.join(batchEntry.targetDir, candidateName);
+            try {
+              fd = fs.openSync(targetPath, 'wx');
+              break;
+            } catch (err) {
+              if (err && err.code === 'EEXIST') {
+                candidateName = sanitizeOutputFilename(safeInitial, ` (${counter++})`, 'file');
+                continue;
+              }
+              res.writeHead(500);
+              res.end(String(err));
+              return;
+            }
+          }
+          const ws = fs.createWriteStream(targetPath, { fd });
+          let finished = false;
+          const fail = (err, statusCode = 500) => {
+            if (finished) return;
+            finished = true;
+            req.unpipe(ws);
+            destroyAndUnlinkPartialFile(ws, targetPath);
+            if (!res.headersSent) res.writeHead(statusCode);
+            if (!res.writableEnded) res.end(String(err || 'Save stream failed'));
+          };
+          req.on('error', (err) => fail(err));
+          req.on('aborted', () => fail('Save stream aborted', 499));
+          ws.on('error', (err) => fail(err));
+          ws.on('finish', () => {
+            if (finished) return;
+            finished = true;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ savedPath: targetPath, savedDir: batchEntry.targetDir }));
           });
           req.pipe(ws);
           return;
@@ -756,30 +1114,19 @@ function startLocalServer() {
             const rs = fs.createReadStream(entry.filePath, { start, end });
             rs.on('error', () => {
               if (!res.headersSent) res.writeHead(500);
-              res.end();
+              if (!res.writableEnded) res.end();
             });
             res.on('close', () => rs.destroy());
             rs.pipe(res);
             return;
           }
 
-          res.writeHead(200, {
+          streamFileResponse(req, res, entry.filePath, {
             'Accept-Ranges': 'bytes',
             'Content-Length': total,
             'Content-Type': contentType,
             'Cache-Control': 'no-store',
           });
-          if (req.method === 'HEAD') {
-            res.end();
-            return;
-          }
-          const rs = fs.createReadStream(entry.filePath);
-          rs.on('error', () => {
-            if (!res.headersSent) res.writeHead(500);
-            res.end();
-          });
-          res.on('close', () => rs.destroy());
-          rs.pipe(res);
           return;
         }
 
@@ -789,12 +1136,11 @@ function startLocalServer() {
           if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
             const stat = fs.statSync(candidate);
             const ext = path.extname(candidate).toLowerCase();
-            res.writeHead(200, {
+            streamFileResponse(req, res, candidate, {
               'Content-Type': ext === '.txt' ? 'text/plain; charset=utf-8' : 'application/octet-stream',
               'Content-Length': stat.size,
               'Cache-Control': 'public, max-age=31536000, immutable',
             });
-            fs.createReadStream(candidate).pipe(res);
             return;
           }
           res.writeHead(404);
@@ -808,12 +1154,29 @@ function startLocalServer() {
           if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
             const stat = fs.statSync(candidate);
             const ext = path.extname(candidate).toLowerCase();
-            res.writeHead(200, {
+            streamFileResponse(req, res, candidate, {
               'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
               'Content-Length': stat.size,
               'Cache-Control': 'public, max-age=31536000, immutable',
             });
-            fs.createReadStream(candidate).pipe(res);
+            return;
+          }
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+
+        if (pathname.startsWith('/tesseract/')) {
+          const rel = path.basename(pathname);
+          const candidate = getBundledTesseractFile(rel);
+          if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            const stat = fs.statSync(candidate);
+            const ext = path.extname(candidate).toLowerCase();
+            streamFileResponse(req, res, candidate, {
+              'Content-Type': MIME_TYPES[ext] || 'application/javascript; charset=utf-8',
+              'Content-Length': stat.size,
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            });
             return;
           }
           res.writeHead(404);
@@ -823,10 +1186,11 @@ function startLocalServer() {
 
         if (pathname === '/') pathname = '/index.html';
         const resolved = path.resolve(distDir, `.${pathname}`);
+        const insideDist = resolved === distDir || resolved.startsWith(distDir + path.sep);
 
         let targetFile = resolved;
         const missingOrDir =
-          !resolved.startsWith(distDir) ||
+          !insideDist ||
           !fs.existsSync(resolved) ||
           fs.statSync(resolved).isDirectory();
         if (missingOrDir) {
@@ -841,40 +1205,163 @@ function startLocalServer() {
 
         const stat = fs.statSync(targetFile);
         const ext = path.extname(targetFile).toLowerCase();
-        res.writeHead(200, {
+        streamFileResponse(req, res, targetFile, {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
           'Content-Length': stat.size,
           'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000',
         });
-        fs.createReadStream(targetFile).pipe(res);
       } catch (err) {
-        res.writeHead(500);
-        res.end(String(err));
+        if (!res.headersSent) res.writeHead(500);
+        if (!res.writableEnded) res.end(String(err));
       }
     });
 
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    let triedPreferred = false;
+    const onListening = () => {
       const addr = server.address();
       if (!addr || typeof addr === 'string') {
         reject(new Error('Failed to bind local server port'));
         return;
       }
+      localServerPort = addr.port;
       resolve({ server, url: `http://127.0.0.1:${addr.port}` });
+    };
+    server.on('listening', onListening);
+    server.on('error', (err) => {
+      if (!triedPreferred && err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        triedPreferred = true;
+        server.listen(0, '127.0.0.1');
+        return;
+      }
+      reject(err);
     });
+    // Prefer a deterministic loopback port so Chromium preserves origin storage (IndexedDB/Tesseract cache)
+    // across restarts, falling back cleanly to an ephemeral OS port if already taken.
+    server.listen(PREFERRED_LOCAL_PORT, '127.0.0.1');
   });
 }
 
 function registerIpcHandlers() {
-  ipcMain.handle('zerodrop:settings:get', () => getSettingsSnapshot());
+  // Back up UI preferences to disk so they survive port fallback or Chromium origin resets.
+  const keys = new Set([
+    'zerodrop-tool-order-v1',
+    'zerodrop-theme',
+    'zerodrop-locale',
+    'zerodrop_batch_workflows_v3',
+    'zerodrop-local-save-settings-v1',
+  ]);
+  const prefsPath = path.join(app.getPath('userData'), 'ui-preferences.json');
+  function isValidPrefValue(key, value) {
+    if (typeof value !== 'string') return false;
+    if (Buffer.byteLength(value, 'utf8') > MAX_PREF_VALUE_BYTES) return false;
+    if (key === 'zerodrop-theme') return value === 'light' || value === 'dark';
+    if (key === 'zerodrop-locale') return value === 'zh' || value === 'en';
+    if (
+      key === 'zerodrop-tool-order-v1' ||
+      key === 'zerodrop_batch_workflows_v3' ||
+      key === 'zerodrop-local-save-settings-v1'
+    ) {
+      try {
+        JSON.parse(value);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  function writePreferences(values) {
+    const serialized = JSON.stringify(values);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PREFS_TOTAL_BYTES) {
+      throw new Error('PREFS_SIZE_LIMIT');
+    }
+    writeFileAtomicSync(prefsPath, serialized, { mode: 0o600 });
+  }
+  const prefs = Object.create(null);
+  try {
+    const saved = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      throw new Error('Invalid UI preferences root');
+    }
+    for (const key of keys) {
+      if (isValidPrefValue(key, saved[key])) prefs[key] = saved[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(saved, 'zerodrop_batch_draft_v1')) {
+      try {
+        writePreferences(prefs);
+      } catch (writeErr) {
+        console.warn('Cannot rewrite sanitized UI preferences', writeErr);
+      }
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      console.warn('Cannot read UI preferences', err);
+      try {
+        fs.copyFileSync(prefsPath, `${prefsPath}.corrupt.bak`);
+      } catch {
+        // ignore backup failure
+      }
+    }
+  }
+  if (!prefs['zerodrop-theme'] && desktopSettings.theme) prefs['zerodrop-theme'] = desktopSettings.theme;
+  if (prefs['zerodrop-locale'] === 'en' || prefs['zerodrop-locale'] === 'zh') {
+    currentUiLocale = prefs['zerodrop-locale'];
+  }
+  const trusted = (event) =>
+    Boolean(
+      mainWindow &&
+        !mainWindow.isDestroyed() &&
+        event.sender === mainWindow.webContents &&
+        event.senderFrame === mainWindow.webContents.mainFrame
+    );
+  const assertTrusted = (event) => {
+    if (!trusted(event)) {
+      throw new Error('Untrusted IPC sender');
+    }
+  };
+  ipcMain.on('zerodrop:server-token', (event) => {
+    event.returnValue = trusted(event) ? localServerToken : '';
+  });
+  ipcMain.on('zerodrop:preferences:read', (event) => {
+    event.returnValue = trusted(event) ? prefs : {};
+  });
+  ipcMain.on('zerodrop:preferences:write', (event, key, value) => {
+    if (!trusted(event) || !keys.has(key) || !isValidPrefValue(key, value)) {
+      event.returnValue = false;
+      return;
+    }
+    if (key === 'zerodrop-locale') {
+      currentUiLocale = value;
+    }
+    if (prefs[key] === value) {
+      event.returnValue = true;
+      return;
+    }
+    try {
+      const next = { ...prefs, [key]: value };
+      writePreferences(next);
+      prefs[key] = value;
+      event.returnValue = true;
+    } catch (err) {
+      event.returnValue = false;
+      console.warn('Cannot save UI preferences', err);
+    }
+  });
 
-  ipcMain.handle('zerodrop:settings:set-quicksave', (_event, enabled) => {
+  ipcMain.handle('zerodrop:settings:get', (event) => {
+    assertTrusted(event);
+    return getSettingsSnapshot();
+  });
+
+  ipcMain.handle('zerodrop:settings:set-quicksave', (event, enabled) => {
+    assertTrusted(event);
     desktopSettings = { ...desktopSettings, quickSave: Boolean(enabled) };
     writeDesktopSettings(desktopSettings);
     return getSettingsSnapshot();
   });
 
-  ipcMain.handle('zerodrop:settings:update', (_event, patch) => {
+  ipcMain.handle('zerodrop:settings:update', (event, patch) => {
+    assertTrusted(event);
     if (patch && typeof patch === 'object') {
       const next = { ...desktopSettings };
       if (typeof patch.quickSave === 'boolean') next.quickSave = patch.quickSave;
@@ -882,7 +1369,16 @@ function registerIpcHandlers() {
         next.autoBatchSubfolder = patch.autoBatchSubfolder;
       }
       if (typeof patch.saveDir === 'string') {
-        next.saveDir = patch.saveDir.trim();
+        const trimmed = patch.saveDir.trim();
+        if (!trimmed) {
+          next.saveDir = '';
+        } else {
+          const resolvedDir = path.resolve(trimmed);
+          if (fs.existsSync(resolvedDir) && !fs.statSync(resolvedDir).isDirectory()) {
+            throw new Error('Selected save path is not a directory');
+          }
+          next.saveDir = resolvedDir;
+        }
       }
       desktopSettings = next;
       writeDesktopSettings(desktopSettings);
@@ -890,7 +1386,8 @@ function registerIpcHandlers() {
     return getSettingsSnapshot();
   });
 
-  ipcMain.handle('zerodrop:settings:pick-save-dir', async () => {
+  ipcMain.handle('zerodrop:settings:pick-save-dir', async (event) => {
+    assertTrusted(event);
     const startDir = getEffectiveSaveDir();
     const res = await dialog.showOpenDialog(mainWindow || undefined, {
       defaultPath: fs.existsSync(startDir) ? startDir : app.getPath('downloads'),
@@ -904,9 +1401,10 @@ function registerIpcHandlers() {
     return { canceled: false, settings: getSettingsSnapshot() };
   });
 
-  ipcMain.on('zerodrop:settings:set-theme', (_event, theme) => {
+  ipcMain.on('zerodrop:settings:set-theme', (event, theme, persist = true) => {
+    if (!trusted(event)) return;
     if (theme !== 'dark' && theme !== 'light') return;
-    if (desktopSettings.theme !== theme) {
+    if (persist !== false && desktopSettings.theme !== theme) {
       desktopSettings = { ...desktopSettings, theme };
       writeDesktopSettings(desktopSettings);
     }
@@ -915,44 +1413,92 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('zerodrop:shell:show-item', (_event, filePath) => {
+  ipcMain.handle('zerodrop:shell:show-item', (event, filePath) => {
+    assertTrusted(event);
     if (typeof filePath === 'string' && fs.existsSync(filePath)) {
       shell.showItemInFolder(filePath);
     }
   });
 
-  ipcMain.handle('zerodrop:shell:open-dir', async (_event, dirPath) => {
-    const target = typeof dirPath === 'string' && dirPath.trim() ? dirPath.trim() : getEffectiveSaveDir();
+  ipcMain.handle('zerodrop:shell:open-dir', async (event, dirPath) => {
+    assertTrusted(event);
+    const effective = getEffectiveSaveDir();
+    const target = typeof dirPath === 'string' && dirPath.trim() ? path.resolve(dirPath.trim()) : effective;
     try {
-      fs.mkdirSync(target, { recursive: true });
+      if (!fs.existsSync(target) && normalizeWinPath(target) === normalizeWinPath(effective)) {
+        fs.mkdirSync(target, { recursive: true });
+      }
+      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+        return;
+      }
       await shell.openPath(target);
     } catch {
       // ignore shell open errors
     }
   });
 
-  ipcMain.handle('zerodrop:fs:save-files', async (_event, payload) => {
-    const files = Array.isArray(payload?.files) ? payload.files : [];
-    if (files.length === 0) {
-      throw new Error('No files provided to save');
+  ipcMain.handle('zerodrop:fs:prepare-save-dir', async (event, payload) => {
+    assertTrusted(event);
+    return enqueueDesktopFsSave(async () => {
+      const baseDir = getEffectiveSaveDir();
+      fs.mkdirSync(baseDir, { recursive: true });
+
+      const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+      const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      let existing = [];
+      try {
+        existing = await fs.promises.readdir(targetDir);
+      } catch {
+        existing = [];
+      }
+
+      const rawNames = Array.isArray(payload?.filenames) ? payload.filenames : [];
+      const plannedNames = uniqueOutputNamesDesktop(
+        rawNames.map((n, idx) => n || `zerodrop-${Date.now()}-${idx}.bin`),
+        existing
+      );
+
+      const batchToken = `batch-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+      activeBatchSaveDirs.set(batchToken, { targetDir, createdAt: Date.now() });
+      if (activeBatchSaveDirs.size > 24) {
+        const oldestKey = activeBatchSaveDirs.keys().next().value;
+        if (oldestKey) activeBatchSaveDirs.delete(oldestKey);
+      }
+      return { batchToken, targetDir, plannedNames };
+    });
+  });
+
+  ipcMain.handle('zerodrop:fs:save-single-file', async (event, payload) => {
+    assertTrusted(event);
+    const batchEntry =
+      typeof payload?.batchToken === 'string' ? activeBatchSaveDirs.get(payload.batchToken) : null;
+    if (!batchEntry || !fs.existsSync(batchEntry.targetDir)) {
+      throw new Error('Save batch session expired — please try saving again.');
     }
-    const baseDir = getEffectiveSaveDir();
-    fs.mkdirSync(baseDir, { recursive: true });
-
-    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
-    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
-    fs.mkdirSync(targetDir, { recursive: true });
-
-    const savedPaths = [];
-    for (const item of files) {
-      const safeName = sanitizeOutputFilename(item?.name || `zerodrop-${Date.now()}.bin`);
-      const targetPath = getUniqueDownloadPath(targetDir, safeName);
-      const buf = Buffer.from(item.data);
-      await fs.promises.writeFile(targetPath, buf);
-      savedPaths.push(targetPath);
+    if (!payload?.data) {
+      throw new Error('Missing file payload');
     }
+    return enqueueDesktopFsSave(async () => {
+      const buf = Buffer.from(payload.data);
+      const savedPath = await writeBufferExclusive(
+        batchEntry.targetDir,
+        payload.name || `zerodrop-${Date.now()}.bin`,
+        buf
+      );
+      return { savedPath, savedDir: batchEntry.targetDir };
+    });
+  });
 
-    if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0) {
+  ipcMain.handle('zerodrop:fs:notify-batch-saved', (event, payload) => {
+    assertTrusted(event);
+    const batchToken = typeof payload?.batchToken === 'string' ? payload.batchToken : '';
+    const batchEntry = batchToken ? activeBatchSaveDirs.get(batchToken) : null;
+    if (batchToken) activeBatchSaveDirs.delete(batchToken);
+    const savedPaths = Array.isArray(payload?.savedPaths) ? payload.savedPaths : [];
+    const targetDir = batchEntry?.targetDir || payload?.savedDir || '';
+    if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0 && targetDir) {
       mainWindow.webContents.send('zerodrop:download-complete', {
         filename:
           savedPaths.length > 1
@@ -963,36 +1509,86 @@ function registerIpcHandlers() {
         count: savedPaths.length,
       });
     }
-
-    return { savedDir: targetDir, savedPaths, count: savedPaths.length };
   });
 
-  ipcMain.handle('zerodrop:fs:save-native-ffmpeg', async (_event, payload) => {
+  ipcMain.handle('zerodrop:fs:save-files', async (event, payload) => {
+    assertTrusted(event);
+    const files = Array.isArray(payload?.files) ? payload.files : [];
+    if (files.length === 0) {
+      throw new Error('No files provided to save');
+    }
+
+    return enqueueDesktopFsSave(async () => {
+      const baseDir = getEffectiveSaveDir();
+      fs.mkdirSync(baseDir, { recursive: true });
+
+      const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+      const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      let existing = [];
+      try {
+        existing = await fs.promises.readdir(targetDir);
+      } catch {
+        existing = [];
+      }
+      const plannedNames = uniqueOutputNamesDesktop(
+        files.map((item, idx) => item?.name || `zerodrop-${Date.now()}-${idx}.bin`),
+        existing
+      );
+
+      const savedPaths = [];
+      for (let i = 0; i < files.length; i++) {
+        const buf = Buffer.from(files[i].data);
+        const targetPath = await writeBufferExclusive(targetDir, plannedNames[i], buf);
+        savedPaths.push(targetPath);
+      }
+
+      if (mainWindow && !mainWindow.isDestroyed() && savedPaths.length > 0) {
+        mainWindow.webContents.send('zerodrop:download-complete', {
+          filename:
+            savedPaths.length > 1
+              ? `${path.basename(targetDir)} (${savedPaths.length})`
+              : path.basename(savedPaths[0]),
+          savedPath: savedPaths[0],
+          savedDir: targetDir,
+          count: savedPaths.length,
+        });
+      }
+
+      return { savedDir: targetDir, savedPaths, count: savedPaths.length };
+    });
+  });
+
+  ipcMain.handle('zerodrop:fs:save-native-ffmpeg', async (event, payload) => {
+    assertTrusted(event);
     const token = payload?.token;
     const entry = typeof token === 'string' ? nativeFFmpegOutputs.get(token) : null;
     if (!entry || !fs.existsSync(entry.filePath)) {
       throw new Error('Processed output file expired — please run again.');
     }
-    const baseDir = getEffectiveSaveDir();
-    fs.mkdirSync(baseDir, { recursive: true });
 
-    const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
-    const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
-    fs.mkdirSync(targetDir, { recursive: true });
+    return enqueueDesktopFsSave(async () => {
+      const baseDir = getEffectiveSaveDir();
+      fs.mkdirSync(baseDir, { recursive: true });
 
-    const safeName = sanitizeOutputFilename(payload?.filename || 'zerodrop-video.mp4');
-    const targetPath = getUniqueDownloadPath(targetDir, safeName);
-    await fs.promises.copyFile(entry.filePath, targetPath);
+      const subfolder = typeof payload?.subfolder === 'string' ? payload.subfolder.trim() : '';
+      const targetDir = subfolder ? getUniqueDirPath(baseDir, subfolder) : baseDir;
+      fs.mkdirSync(targetDir, { recursive: true });
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('zerodrop:download-complete', {
-        filename: path.basename(targetPath),
-        savedPath: targetPath,
-        savedDir: targetDir,
-        count: 1,
-      });
-    }
-    return { savedDir: targetDir, savedPaths: [targetPath], count: 1 };
+      const safeName = sanitizeOutputFilename(payload?.filename || 'zerodrop-video.mp4', '', 'zerodrop-video.mp4');
+      const targetPath = await copyFileExclusive(entry.filePath, targetDir, safeName, 'zerodrop-video.mp4');
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('zerodrop:download-complete', {
+          filename: path.basename(targetPath),
+          savedPath: targetPath,
+          savedDir: targetDir,
+          count: 1,
+        });
+      }
+      return { savedDir: targetDir, savedPaths: [targetPath], count: 1 };
+    });
   });
 
   ipcMain.on('zerodrop:renderer-ready', () => {
@@ -1006,17 +1602,22 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('zerodrop:ffmpeg:hw-info', () => getHardwareEncoderCapabilities());
+  ipcMain.handle('zerodrop:ffmpeg:hw-info', (event) => {
+    assertTrusted(event);
+    return getHardwareEncoderCapabilities();
+  });
 
   // Native multi-core zero-copy FFmpeg runner over IPC (0 bytes of large video sent through Mojo IPC!)
   ipcMain.handle('zerodrop:ffmpeg:run', async (event, payload) => {
+    assertTrusted(event);
     const ffmpegBin = resolveNativeFFmpegPath();
     if (!ffmpegBin) {
       throw new Error('Native FFmpeg binary unavailable');
     }
 
     const { taskId, inputs, args, fallbackArgs, outputName, outputMime } = payload;
-    let tempDir = nativeFFmpegStagingDirs.get(taskId);
+    const stagedEntry = nativeFFmpegStagingDirs.get(taskId);
+    let tempDir = stagedEntry?.dir;
     if (tempDir && fs.existsSync(tempDir)) {
       nativeFFmpegStagingDirs.delete(taskId);
     } else {
@@ -1128,7 +1729,7 @@ function registerIpcHandlers() {
               stderrTail = (stderrTail + text).slice(-2500);
 
               if (durationSec === null) {
-                const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
+                const durMatch = stderrTail.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
                 if (durMatch) {
                   const parsed = parseFFmpegTimeSeconds(durMatch[1]);
                   if (parsed && parsed > 0) durationSec = parsed;
@@ -1259,7 +1860,8 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('zerodrop:ffmpeg:cancel', (_event, taskId) => {
+  ipcMain.handle('zerodrop:ffmpeg:cancel', (event, taskId) => {
+    assertTrusted(event);
     if (typeof taskId === 'string') {
       canceledFFmpegTasks.add(taskId);
       // Bound set size in case cancel is ever called for a non-running taskId
@@ -1280,29 +1882,33 @@ function registerIpcHandlers() {
     const staged = nativeFFmpegStagingDirs.get(taskId);
     if (staged) {
       nativeFFmpegStagingDirs.delete(taskId);
-      safeRemoveDir(staged);
+      if (staged.dir) safeRemoveDir(staged.dir);
     }
   });
 
-  ipcMain.handle('zerodrop:ffmpeg:release', (_event, token) => {
+  ipcMain.handle('zerodrop:ffmpeg:release', (event, token) => {
+    assertTrusted(event);
     if (typeof token === 'string') {
       releaseFFmpegOutputToken(token);
     }
   });
 
-  ipcMain.handle('zerodrop:ffmpeg:save', async (_event, { token, filename }) => {
+  ipcMain.handle('zerodrop:ffmpeg:save', async (event, { token, filename }) => {
+    assertTrusted(event);
     const entry = typeof token === 'string' ? nativeFFmpegOutputs.get(token) : null;
     if (!entry || !fs.existsSync(entry.filePath)) {
       throw new Error('Processed output file expired — please run again.');
     }
 
     const safeName = sanitizeOutputFilename(filename);
-    const saveBaseDir = desktopSettings.saveDir ? getEffectiveSaveDir() : app.getPath('downloads');
+    const saveBaseDir = getEffectiveSaveDir();
     fs.mkdirSync(saveBaseDir, { recursive: true });
     let targetPath;
 
     if (desktopSettings.quickSave) {
-      targetPath = getUniqueDownloadPath(saveBaseDir, safeName);
+      targetPath = await enqueueDesktopFsSave(() =>
+        copyFileExclusive(entry.filePath, saveBaseDir, safeName, 'zerodrop-output.mp4')
+      );
     } else {
       const res = await dialog.showSaveDialog(mainWindow || undefined, {
         defaultPath: path.join(saveBaseDir, safeName),
@@ -1311,9 +1917,8 @@ function registerIpcHandlers() {
         return { canceled: true };
       }
       targetPath = res.filePath;
+      await fs.promises.copyFile(entry.filePath, targetPath);
     }
-
-    await fs.promises.copyFile(entry.filePath, targetPath);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('zerodrop:download-complete', {
         filename: path.basename(targetPath),
@@ -1416,6 +2021,7 @@ async function createWindow() {
         `--zerodrop-ffmpeg=${hasBundledFFmpeg() ? '1' : '0'}`,
         `--zerodrop-native-ffmpeg=${nativeFFmpegOk ? '1' : '0'}`,
         `--zerodrop-ocr=${hasBundledOcr() ? '1' : '0'}`,
+        `--zerodrop-tesseract=${hasBundledTesseract() ? '1' : '0'}`,
         `--zerodrop-version=${app.getVersion()}`,
       ],
     },
@@ -1476,15 +2082,18 @@ async function createWindow() {
     recentCrashTimes.push(now);
 
     if (recentCrashTimes.length >= 2) {
+      const isEn = currentUiLocale === 'en';
       void dialog
         .showMessageBox(mainWindow, {
           type: 'warning',
-          title: 'ZeroDrop 运行环境异常',
-          message: '渲染进程意外中止，未能继续当前操作',
-          detail:
-            `原因：${details.reason} (code ${details.exitCode})\n` +
-            `请重试当前操作；如果问题持续，可在软件日志目录查看 crash.log。`,
-          buttons: ['重新加载当前页面', '返回首页'],
+          title: isEn ? 'ZeroDrop Runtime Warning' : 'ZeroDrop 运行环境异常',
+          message: isEn
+            ? 'The renderer process stopped unexpectedly'
+            : '渲染进程意外中止，未能继续当前操作',
+          detail: isEn
+            ? `Reason: ${details.reason} (code ${details.exitCode})\nPlease retry. If this keeps happening, check crash.log in the app data folder.`
+            : `原因：${details.reason} (code ${details.exitCode})\n请重试当前操作；如果问题持续，可在软件日志目录查看 crash.log。`,
+          buttons: isEn ? ['Reload Current Page', 'Back to Home'] : ['重新加载当前页面', '返回首页'],
           defaultId: 0,
         })
         .then(({ response }) => {
@@ -1510,31 +2119,6 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.webContents.session.on('will-download', (_event, item) => {
-    const saveBaseDir = desktopSettings.saveDir ? getEffectiveSaveDir() : app.getPath('downloads');
-    const filename = item.getFilename();
-
-    if (desktopSettings.quickSave) {
-      fs.mkdirSync(saveBaseDir, { recursive: true });
-      const targetPath = getUniqueDownloadPath(saveBaseDir, filename);
-      item.setSavePath(targetPath);
-    } else {
-      item.setSaveDialogOptions({
-        defaultPath: path.join(saveBaseDir, filename),
-      });
-    }
-
-    item.once('done', (_e, state) => {
-      if (state === 'completed' && mainWindow && !mainWindow.isDestroyed()) {
-        const savedPath = item.getSavePath();
-        mainWindow.webContents.send('zerodrop:download-complete', {
-          filename: savedPath ? path.basename(savedPath) : filename,
-          savedPath,
-        });
-      }
-    });
-  });
-
   await mainWindow.loadURL(targetUrl);
 
   mainWindow.on('closed', () => {
@@ -1545,6 +2129,63 @@ async function createWindow() {
       revealFallbackTimer = null;
     }
     mainWindow = null;
+  });
+}
+
+function registerWillDownloadHandler() {
+  if (willDownloadRegistered) return;
+  willDownloadRegistered = true;
+
+  session.defaultSession.on('will-download', (_event, item) => {
+    const filename = sanitizeOutputFilename(item.getFilename(), '', 'zerodrop-download');
+    let saveBaseDir = getEffectiveSaveDir();
+    let reservedKey = null;
+
+    if (desktopSettings.quickSave) {
+      try {
+        fs.mkdirSync(saveBaseDir, { recursive: true });
+      } catch {
+        // Fallback safely to OS Downloads if a custom drive/folder is disconnected or read-only
+        saveBaseDir = getDefaultSaveDir();
+        try {
+          fs.mkdirSync(saveBaseDir, { recursive: true });
+        } catch {
+          saveBaseDir = app.getPath('downloads');
+        }
+      }
+      try {
+        const targetPath = getUniqueDownloadPath(saveBaseDir, filename);
+        reservedKey = normalizeWinPath(targetPath);
+        inFlightDownloadPaths.add(reservedKey);
+        item.setSavePath(targetPath);
+      } catch {
+        item.setSaveDialogOptions({
+          defaultPath: path.join(saveBaseDir, filename),
+        });
+      }
+    } else {
+      try {
+        fs.mkdirSync(saveBaseDir, { recursive: true });
+      } catch {
+        saveBaseDir = app.getPath('downloads');
+      }
+      item.setSaveDialogOptions({
+        defaultPath: path.join(saveBaseDir, filename),
+      });
+    }
+
+    item.once('done', (_e, state) => {
+      if (reservedKey) {
+        inFlightDownloadPaths.delete(reservedKey);
+      }
+      if (state === 'completed' && mainWindow && !mainWindow.isDestroyed()) {
+        const savedPath = item.getSavePath();
+        mainWindow.webContents.send('zerodrop:download-complete', {
+          filename: savedPath ? path.basename(savedPath) : filename,
+          savedPath,
+        });
+      }
+    });
   });
 }
 
@@ -1594,6 +2235,7 @@ if (!gotLock) {
 
     desktopSettings = readDesktopSettings();
     registerIpcHandlers();
+    registerWillDownloadHandler();
     buildAppMenu();
     void createWindow();
     void getHardwareEncoderCapabilities();
@@ -1607,23 +2249,18 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    killAllActiveFFmpegJobs();
     cleanupAllFFmpegTempDirs();
   });
 
   app.on('window-all-closed', () => {
-    for (const child of activeFFmpegJobs.values()) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-    }
-    activeFFmpegJobs.clear();
+    killAllActiveFFmpegJobs();
     cleanupAllFFmpegTempDirs();
 
     if (staticServer) {
       staticServer.close();
       staticServer = null;
+      localServerPort = null;
     }
     if (process.platform !== 'darwin') {
       app.quit();

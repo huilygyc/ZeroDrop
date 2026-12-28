@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import { savePreference } from '../lib/preferences';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 export type Theme = 'light' | 'dark';
 
@@ -12,11 +13,21 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 const STORAGE_KEY = 'zerodrop-theme';
 
-function getInitialTheme(): Theme {
-  if (typeof window === 'undefined') return 'dark';
+function readSavedTheme(): Theme | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
+    return saved === 'light' || saved === 'dark' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function getInitialTheme(): Theme {
+  if (typeof window === 'undefined') return 'dark';
+  const saved = readSavedTheme();
+  if (saved) return saved;
+  try {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch {
     return 'dark';
@@ -25,6 +36,8 @@ function getInitialTheme(): Theme {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(getInitialTheme);
+  const lastPersistedRef = useRef<Theme | null>(readSavedTheme());
+  const userChangedRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -37,30 +50,81 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     if (metaTheme) {
       metaTheme.setAttribute('content', theme === 'dark' ? '#0B0C0F' : '#FAFAFB');
     }
+    const shouldPersistTheme = userChangedRef.current || lastPersistedRef.current !== null;
     try {
       const androidBridge = (
         window as Window & {
-          ZeroDropAndroid?: { setSystemBarTheme?: (isDark: boolean) => void };
+          ZeroDropAndroid?: { setSystemBarTheme?: (isDark: boolean, persist?: boolean) => void };
         }
       ).ZeroDropAndroid;
-      androidBridge?.setSystemBarTheme?.(theme === 'dark');
+      androidBridge?.setSystemBarTheme?.(theme === 'dark', shouldPersistTheme);
     } catch {
       // Ignore bridge errors on web/desktop
     }
     try {
-      window.zeroDropDesktop?.setTheme?.(theme);
+      window.zeroDropDesktop?.setTheme?.(theme, shouldPersistTheme);
     } catch {
       // Ignore bridge errors on web/mobile
     }
-    try {
-      localStorage.setItem(STORAGE_KEY, theme);
-    } catch {
-      // Ignore storage quota errors
+    if (userChangedRef.current && lastPersistedRef.current !== theme) {
+      userChangedRef.current = false;
+      lastPersistedRef.current = theme;
+      try {
+        savePreference(STORAGE_KEY, theme);
+      } catch {
+        // Ignore storage quota errors
+      }
     }
   }, [theme]);
 
-  const setTheme = (next: Theme) => setThemeState(next);
-  const toggleTheme = () => setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleSystemChange = (event: MediaQueryListEvent) => {
+      if (lastPersistedRef.current !== null) return;
+      userChangedRef.current = false;
+      setThemeState(event.matches ? 'dark' : 'light');
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleSystemChange);
+      return () => mql.removeEventListener('change', handleSystemChange);
+    }
+    if (typeof mql.addListener === 'function') {
+      mql.addListener(handleSystemChange);
+      return () => mql.removeListener(handleSystemChange);
+    }
+    return undefined;
+  }, []);
+
+  const setTheme = useCallback(
+    (next: Theme) => {
+      userChangedRef.current = true;
+      if (next === theme && lastPersistedRef.current !== next) {
+        userChangedRef.current = false;
+        lastPersistedRef.current = next;
+        try {
+          const androidBridge = (
+            window as Window & {
+              ZeroDropAndroid?: { setSystemBarTheme?: (isDark: boolean, persist?: boolean) => void };
+            }
+          ).ZeroDropAndroid;
+          androidBridge?.setSystemBarTheme?.(next === 'dark', true);
+          window.zeroDropDesktop?.setTheme?.(next, true);
+          savePreference(STORAGE_KEY, next);
+        } catch {
+          // Ignore storage quota errors
+        }
+        return;
+      }
+      setThemeState(next);
+    },
+    [theme]
+  );
+
+  const toggleTheme = useCallback(() => {
+    userChangedRef.current = true;
+    setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   return (
     <ThemeContext.Provider value={{ theme, toggleTheme, setTheme }}>

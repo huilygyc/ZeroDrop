@@ -55,7 +55,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **Image** | **Image Studio & Long Stitch** | HTML5 Canvas 2D + JSZip | 4-in-1 studio: batch format convert & resize (ZIP), social aspect crop & rotate/flip, long image stitch & 9-grid slice (ZIP), anti-theft ID card diagonal watermark |
 | **Image** | **Batch Image Workflow** | Composable 17-Tool Pipeline (Canvas 2D + Local ONNX AI Cutout + `applyScanFilter` + Tiled WM Sweep + `upng-js` + Lossless Scrubber + `JSZip`) | Freely combine & drag-reorder 17 local photo tools (Resize, Crop, Rotate, Flip, AI Cutout, Fill BG, Screenshot Mockup, Tone/Filter, Document Scan Enhance, Border, Watermark, Auto Watermark Removal, Privacy Blur, EXIF/AI Strip, Compress, Convert, Batch Rename) + saved custom flows; click-only save into one dedicated local subfolder or ZIP |
 | **Image** | **EXIF & GPS Privacy Scrubber** | `exifr` + Pure Binary Stripper | Inspect hidden GPS coordinates & camera metadata, 100% lossless binary scrubbing for JPEG/PNG/WebP with independent 0-tag re-verification |
-| **Image** | **AI Image Metadata Cleaner** | Pure-TS PNG/JPEG/WebP Binary Parser & Stripper + `exifr` | Inspect ComfyUI workflows, SD/Forge/Midjourney/NovelAI prompts, C2PA Content Credentials (`caBX`/`APP11`/`C2PA`) & AIGC declarations, back up prompts/workflow JSON, and strip 100% bit-exact losslessly with ICC preservation & binary re-verification |
+| **Image** | **AI Image Metadata Cleaner** | Pure-TS PNG/JPEG/WebP Binary Parser & Stripper + `exifr` + Classic Web Worker Pixel Stego Engine | Inspect ComfyUI workflows, SD/Forge/Midjourney/NovelAI prompts, C2PA Content Credentials (`caBX`/`APP11`/`C2PA`), AIGC tags & NovelAI Stealth PNGInfo pixel stego; 3 modes (Lossless / Deep / Force), prompt/workflow JSON backup & before/after verification report |
 | **Image** | **Screenshot Beautifier** | HTML5 Canvas 2D | Studio gradients, rounded corners, realistic shadows, macOS window chrome, custom title, 1-click Copy PNG |
 | **Image** | **Privacy Blur & Mosaic** | Pure-JS 3-Pass Box Blur + Canvas | Box-select & freehand brush mosaic, GPU-safe Gaussian blur, solid redaction, Undo/Redo, lossless HD PNG export |
 | **Video & Audio** | **Video Compressor** | Native Multi-Core FFmpeg (Desktop) / `FFmpeg.wasm` (Web) | 3 presets + custom CRF (18–35), 1080p/720p/480p downscaling, optional audio removal, 5–10× desktop multi-core acceleration |
@@ -72,7 +72,7 @@ Most online "free file tools" bombard you with pop-up ads, force uploads of priv
 | **PDF** | **PDF Sign & Password Protect** | `pdf-lib` + `@pdfsmaller/pdf-encrypt-lite` | Hand-drawn/typed/PNG stamp signatures dragged directly onto PDF pages + standard RC4 128-bit password encryption |
 | **Docs & AI** | **Universal File to Markdown (`.md`)** | Pure-TS OOXML (`DOCX/XLSX/PPTX`) + `pdfjs-dist` + `PaddleOCR v4` + E-Book Parser | Extract clean structured Markdown (`.md`) from PDF (with scanned OCR fallback), Word, Excel, PowerPoint, EPUB/MOBI, HTML, CSV, JSON, TXT & images — editable preview, YAML frontmatter, batch ZIP or 1-file merge |
 | **Docs & AI** | **Image to Excel (`.xlsx`)** | Visual Grid-Line CV + `PaddleOCR v4` (with Android 7–9 non-SIMD fallback) + Pure-TS OOXML `.xlsx` | Recognize bordered, three-line, and borderless tables from screenshots, photos, or PDFs locally — interactive spreadsheet editor, live column-split sensitivity slider, styled `.xlsx` (frozen header, borders, numeric cells), UTF-8 `.csv` & 1-click TSV copy |
-| **OCR & Dev** | **Local OCR Text Extractor** | `PaddleOCR v4` (`esearch-ocr` + ONNX) + non-SIMD `Tesseract` fallback + `pdfjs-dist` | Neural text detection & recognition with bounding boxes & region crop — accurately reads game UIs, dark screenshots, CN/EN text & PDFs, with automatic non-SIMD fallback for Android 7–9 |
+| **OCR & Dev** | **Local OCR Text Extractor** | `PaddleOCR v4` (lean `onnxruntime-web/wasm`) + non-SIMD `Tesseract` fallback + `pdfjs-dist` | Neural text detection & recognition with bounding boxes & region crop — accurately reads game UIs, dark screenshots, CN/EN text & PDFs, with automatic non-SIMD fallback for Android 7–9 |
 | **OCR & Dev** | **App Icons & SVG Optimizer** | Binary ICO Encoder + `svgo/browser` | Generate multi-size `.ico`, macOS, PWA & 5-density Android icons in one ZIP + real browser-side SVGO vector optimization |
 
 ---
@@ -133,7 +133,7 @@ npm run build:android
 cd android && ./gradlew assembleDebug
 ```
 
-> **Automated Multi-Platform Releases**: Push a version tag (e.g. `git tag v1.0.0 && git push --tags`) or trigger `.github/workflows/release.yml` manually in GitHub Actions to build **Windows `.exe`**, **macOS `.dmg` (arm64 + x64)**, and **Android `.apk`** automatically in the cloud.
+> **Automated Multi-Platform Releases**: Push a version tag (e.g. `git tag v1.0.0 && git push --tags`) or trigger `.github/workflows/release.yml` manually in GitHub Actions to build **Windows `.exe`**, **macOS `.dmg` (arm64 + x64)**, **Linux `.AppImage`/`.deb`**, and **Android `.apk`** automatically in the cloud.
 
 ---
 
@@ -162,7 +162,7 @@ const MyNewTool = lazy(() => import('./my-new-tool/MyNewTool'));
 // Add to TOOLS_REGISTRY:
 {
   id: 'my-new-tool',
-  category: 'image', // 'image' | 'video' | 'pdf'
+  category: 'image', // 'image' | 'video' | 'pdf' | 'dev'
   icon: Wand2,
   accent: 'blue',
   acceptedMimeTypes: ['image/png', 'image/jpeg'],

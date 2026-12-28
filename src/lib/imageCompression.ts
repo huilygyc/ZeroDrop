@@ -1,5 +1,7 @@
 import imageCompression from 'browser-image-compression';
-import UPNG from 'upng-js';
+import { encodeUpngCore } from './compute.worker';
+import { toOwnedArrayBuffer, upngEncodeAsync, WORKER_UNAVAILABLE_ERR } from './computeWorkerClient';
+import { isCompletePng } from './pngIntegrity';
 
 export type OutputImageFormat = 'keep' | 'image/webp' | 'image/jpeg' | 'image/png';
 
@@ -127,7 +129,7 @@ function drawToCanvas(
   return canvas;
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality01: number): Promise<Blob> {
+function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality01?: number): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
@@ -176,10 +178,30 @@ export async function compressImageFile(
             ? 0
             : Math.max(16, Math.min(256, Math.round(16 + ((quality - 10) / 89) * 240)));
 
-        // Yield before heavy synchronous UPNG quantization so UI / Android WebView stays responsive
-        await new Promise((r) => setTimeout(r, 0));
-        const encoded = UPNG.encode([imgData.data.buffer], targetW, targetH, cnum);
-        producedBlob = new Blob([encoded], { type: 'image/png' });
+        let encoded: ArrayBuffer;
+        try {
+          encoded = await upngEncodeAsync(imgData.data, targetW, targetH, cnum);
+        } catch (err) {
+          if (err instanceof Error && err.message === WORKER_UNAVAILABLE_ERR) {
+            await new Promise((r) => setTimeout(r, 0));
+            const retryData = ctx.getImageData(0, 0, targetW, targetH).data;
+            encoded = encodeUpngCore(toOwnedArrayBuffer(retryData), targetW, targetH, cnum);
+          } else {
+            throw err;
+          }
+        }
+        if (isCompletePng(encoded, targetW, targetH)) {
+          const quantBlob = new Blob([encoded], { type: 'image/png' });
+          // Skip redundant canvas.toBlob('image/png') when quantized PNG already achieves substantial savings
+          if (cnum > 0 && quantBlob.size < file.size * 0.72) {
+            producedBlob = quantBlob;
+          } else {
+            const rawBlob = await canvasToBlob(canvas, 'image/png');
+            producedBlob = quantBlob.size < rawBlob.size ? quantBlob : rawBlob;
+          }
+        } else {
+          producedBlob = await canvasToBlob(canvas, 'image/png');
+        }
       } finally {
         canvas.width = 0;
         canvas.height = 0;
@@ -201,7 +223,8 @@ export async function compressImageFile(
           const libCompressed = await imageCompression(file, {
             initialQuality: quality / 100,
             maxWidthOrHeight: options.maxDimension || Math.max(origW, origH),
-            useWebWorker: true,
+            // Strictly keep offline: useWebWorker: true triggers external cdn.jsdelivr.net importScripts
+            useWebWorker: false,
             fileType: 'image/jpeg',
             alwaysKeepResolution: !resized,
           });
@@ -226,20 +249,26 @@ export async function compressImageFile(
     close();
   }
 
+  // Detect silent browser fallback (e.g. WebP request silently returning image/png on legacy WebViews)
+  const effectiveMime =
+    producedBlob.type && producedBlob.type.startsWith('image/')
+      ? producedBlob.type
+      : targetMime;
+
   const origExtMatch = file.name.match(/\.([a-z0-9]{2,5})$/i);
   const origExt = origExtMatch ? origExtMatch[1].toLowerCase() : '';
   const sameFormat =
-    file.type === targetMime ||
-    (file.type === 'image/jpg' && targetMime === 'image/jpeg') ||
-    (options.format === 'keep' && (!file.type || file.type === targetMime));
+    file.type === effectiveMime ||
+    (file.type === 'image/jpg' && effectiveMime === 'image/jpeg') ||
+    (options.format === 'keep' && (!file.type || file.type === effectiveMime));
 
   // If output is unexpectedly larger than original and user didn't request format conversion or downscaling,
   // retain the smaller original file while preserving its true extension (never mislabel BMP/AVIF as .jpg!).
   if (sameFormat && !resized && producedBlob.size >= file.size) {
     return {
       blob: file,
-      mimeType: file.type || targetMime,
-      extension: origExt || mimeToExtension(file.type || targetMime),
+      mimeType: file.type || effectiveMime,
+      extension: origExt || mimeToExtension(file.type || effectiveMime),
       width: origW,
       height: origH,
       originalWidth: origW,
@@ -252,8 +281,8 @@ export async function compressImageFile(
 
   return {
     blob: producedBlob,
-    mimeType: targetMime,
-    extension: mimeToExtension(targetMime),
+    mimeType: effectiveMime,
+    extension: mimeToExtension(effectiveMime),
     width: targetW,
     height: targetH,
     originalWidth: origW,

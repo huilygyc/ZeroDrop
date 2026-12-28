@@ -85,9 +85,11 @@ export interface ZeroDropDesktopBridge {
   isDesktop: boolean;
   platform: string;
   appVersion: string;
+  localServerToken?: string;
   hasBundledFFmpeg: boolean;
   hasNativeFFmpeg: boolean;
   hasBundledOcr: boolean;
+  hasBundledTesseract?: boolean;
   getPathForFile?: (file: File) => string;
   getSettings: () => Promise<DesktopSettingsState>;
   setQuickSave: (enabled: boolean) => Promise<DesktopSettingsState>;
@@ -97,9 +99,24 @@ export interface ZeroDropDesktopBridge {
     autoBatchSubfolder?: boolean;
   }) => Promise<DesktopSettingsState>;
   pickSaveDir?: () => Promise<{ canceled: boolean; settings: DesktopSettingsState }>;
-  setTheme?: (theme: 'light' | 'dark') => void;
+  savePreference?: (key: string, value: string) => boolean;
+  setTheme?: (theme: 'light' | 'dark', persist?: boolean) => void;
   showItemInFolder: (filePath: string) => Promise<void>;
   openFolder?: (dirPath?: string) => Promise<void>;
+  prepareSaveDir?: (payload: {
+    subfolder?: string;
+    filenames: string[];
+  }) => Promise<{ batchToken: string; targetDir: string; plannedNames: string[] }>;
+  saveSingleFileToLocal?: (payload: {
+    batchToken: string;
+    name: string;
+    data: Uint8Array;
+  }) => Promise<{ savedPath: string; savedDir: string }>;
+  notifyBatchSaveComplete?: (payload: {
+    batchToken: string;
+    savedDir: string;
+    savedPaths: string[];
+  }) => Promise<void>;
   saveFilesToLocal?: (payload: {
     files: Array<{ name: string; data: Uint8Array }>;
     subfolder?: string;

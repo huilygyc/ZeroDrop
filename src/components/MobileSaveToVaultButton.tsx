@@ -151,16 +151,39 @@ export function MobileSaveToVaultButton({
       }
       const isQuota =
         (err instanceof DOMException && err.name === 'QuotaExceededError') ||
-        /quota/i.test(msg);
-      setSaveError(
-        isQuota
-          ? locale === 'zh'
-            ? '本地存储空间不足，请先清理空间'
-            : 'Local storage full — clear space first'
-          : locale === 'zh'
-            ? '保存失败，请检查保存路径或重试'
-            : 'Save failed — check folder or retry'
-      );
+        /quota|ENOSPC/i.test(msg);
+      const isExpired = /expired/i.test(msg);
+      const isPerm =
+        (err instanceof DOMException && err.name === 'NotAllowedError') ||
+        /permission|denied|EACCES|EPERM/i.test(msg);
+      const isReadableDetail =
+        Boolean(msg) &&
+        msg.length <= 90 &&
+        !/^Error:\s*Error invoking remote method/i.test(msg);
+
+      if (isQuota) {
+        setSaveError(
+          locale === 'zh' ? '本地存储空间不足，请先清理空间' : 'Local storage full — clear space first'
+        );
+      } else if (isExpired) {
+        setSaveError(
+          locale === 'zh'
+            ? '临时输出已过期，请重新处理后再保存'
+            : 'Output expired — please run again before saving'
+        );
+      } else if (isPerm) {
+        setSaveError(
+          locale === 'zh'
+            ? '目标目录无写入权限，请在设置中更换路径'
+            : 'Folder write permission denied — pick another folder in Settings'
+        );
+      } else if (isReadableDetail) {
+        setSaveError(msg.replace(/^Error:\s*/, ''));
+      } else {
+        setSaveError(
+          locale === 'zh' ? '保存失败，请检查保存路径或重试' : 'Save failed — check folder or retry'
+        );
+      }
     } finally {
       setSaving(false);
     }

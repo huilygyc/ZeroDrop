@@ -5,7 +5,9 @@ import {
   Cpu,
   Download,
   Film,
+  FolderDown,
   Gauge,
+  Loader2,
   Play,
   RefreshCw,
   Smartphone,
@@ -31,8 +33,10 @@ import {
   compressAndroidNativeVideo,
   isAndroidNativeVideoCompressorAvailable,
   pickAndroidNativeVideo,
+  saveAndroidCompressedVideo,
   type AndroidPickedVideo,
 } from '../../lib/androidNativeVideo';
+import { loadLocalSaveSettings } from '../../lib/localSave';
 import {
   calcSavingsPercent,
   formatBytes,
@@ -100,8 +104,8 @@ function buildCompressionPlan(params: {
       ? `scale='if(lte(iw,ih),min(${resolution},iw),-2)':'if(lte(iw,ih),-2,min(${resolution},ih))':flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2`
       : 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
 
-  const fpsArgs =
-    maxFps > 0 ? (isNativeDesktop ? ['-fpsmax', String(maxFps)] : ['-r', String(maxFps)]) : [];
+  // Both Desktop ffmpeg-static (5.3) and @ffmpeg/core WASM (5.1.4) support -fpsmax, capping FPS without upsampling <30fps clips
+  const fpsArgs = maxFps > 0 ? ['-fpsmax', String(maxFps)] : [];
 
   const canTryAudioCopy =
     isNativeDesktop && !stripAudio && ['mp4', 'm4v'].includes(inputExt.toLowerCase());
@@ -138,6 +142,8 @@ function buildCompressionPlan(params: {
     cpuPreset,
     '-pix_fmt',
     'yuv420p',
+    '-sn',
+    '-dn',
     '-movflags',
     '+faststart',
     ...audioArgs,
@@ -191,6 +197,8 @@ function buildCompressionPlan(params: {
         '1',
         '-b:v',
         '0',
+        '-sn',
+        '-dn',
         '-movflags',
         '+faststart',
         ...audioPrimary,
@@ -219,6 +227,8 @@ function buildCompressionPlan(params: {
         '0',
         '-pix_fmt',
         'yuv420p',
+        '-sn',
+        '-dn',
         '-movflags',
         '+faststart',
         ...audioPrimary,
@@ -247,6 +257,8 @@ function buildCompressionPlan(params: {
       '0',
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioSafe,
@@ -275,6 +287,8 @@ function buildCompressionPlan(params: {
       String(amfQp),
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -305,6 +319,8 @@ function buildCompressionPlan(params: {
       String(qsvQ),
       '-pix_fmt',
       'nv12',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -336,6 +352,8 @@ function buildCompressionPlan(params: {
       String(mfQuality),
       '-pix_fmt',
       'nv12',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -365,6 +383,8 @@ function buildCompressionPlan(params: {
       '1',
       '-pix_fmt',
       'yuv420p',
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
       ...audioArgs,
@@ -381,7 +401,7 @@ function buildCompressionPlan(params: {
   } else {
     // Linux h264_vaapi
     const vaQp = Math.min(40, crf + 2);
-    primaryArgs = [
+    const makeVaapi = (audioArgs: string[]) => [
       '-vaapi_device',
       '/dev/dri/renderD128',
       '-i',
@@ -393,13 +413,21 @@ function buildCompressionPlan(params: {
       'h264_vaapi',
       '-qp',
       String(vaQp),
+      '-sn',
+      '-dn',
       '-movflags',
       '+faststart',
-      ...audioPrimary,
+      ...audioArgs,
       outputName,
     ];
+    primaryArgs = makeVaapi(audioPrimary);
     attemptLabelsZh.push(hwEncoder.labelZh);
     attemptLabelsEn.push(hwEncoder.label);
+    if (canTryAudioCopy) {
+      fallbackArgs.push(makeVaapi(audioSafe));
+      attemptLabelsZh.push(hwEncoder.labelZh);
+      attemptLabelsEn.push(hwEncoder.label);
+    }
   }
 
   // Final guaranteed safety net: universal CPU libx264 + AAC
@@ -426,6 +454,11 @@ interface UnifiedOutput {
   engineLabel: string;
   elapsedSec: number;
   save: (filename: string) => Promise<string | null>;
+  saveLocalZeroCopy?: (filename: string) => Promise<{
+    savedName: string;
+    relativeFolder: string;
+    shared?: boolean;
+  }>;
   getBlobForVault: () => Promise<Blob>;
   release: () => void;
 }
@@ -443,6 +476,8 @@ export default function VideoCompressorTool({
   const [androidVideo, setAndroidVideo] = useState<AndroidPickedVideo | null>(null);
   const [output, setOutput] = useState<UnifiedOutput | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
+  const [savingLocal, setSavingLocal] = useState<boolean>(false);
+  const [savedLocal, setSavedLocal] = useState<boolean>(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const [hwCaps, setHwCaps] = useState<DesktopFFmpegCapabilities | null>(null);
@@ -494,6 +529,7 @@ export default function VideoCompressorTool({
       outputRef.current = null;
     }
     setOutput(null);
+    setSavedLocal(false);
     setSavedNotice(null);
   }, []);
 
@@ -610,6 +646,10 @@ export default function VideoCompressorTool({
           }
         );
 
+        if (controller.signal.aborted) {
+          res.release();
+          return;
+        }
         const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
         const unified: UnifiedOutput = {
           url: res.url,
@@ -618,15 +658,38 @@ export default function VideoCompressorTool({
           engineLabel: locale === 'zh' ? 'Android 芯片硬件加速' : 'Android Hardware MediaCodec',
           elapsedSec,
           save: async (filename: string) => {
-            const saved = await res.saveToGallery(filename);
+            const settings = await loadLocalSaveSettings();
+            const subfolder = settings.androidSubfolder || 'ZeroDrop';
+            const saved = await saveAndroidCompressedVideo({
+              outputPath: res.outputPath,
+              filename,
+              subfolder,
+              directory: 'movies',
+            });
             if (saved.shared) {
               return locale === 'zh'
                 ? '已打开系统分享 / 保存菜单'
                 : 'Opened system Share / Save sheet';
             }
+            const folder = saved.relativeFolder || `Movies/${subfolder}`;
             return locale === 'zh'
-              ? `已保存到 Movies/ZeroDrop/${saved.savedName}`
-              : `Saved to Movies/ZeroDrop/${saved.savedName}`;
+              ? `已保存到 ${folder}/${saved.savedName}`
+              : `Saved to ${folder}/${saved.savedName}`;
+          },
+          saveLocalZeroCopy: async (filename: string) => {
+            const settings = await loadLocalSaveSettings();
+            const subfolder = settings.androidSubfolder || 'ZeroDrop';
+            const saved = await saveAndroidCompressedVideo({
+              outputPath: res.outputPath,
+              filename,
+              subfolder,
+              directory: 'documents',
+            });
+            return {
+              savedName: saved.savedName,
+              relativeFolder: saved.relativeFolder || `Documents/${subfolder}`,
+              shared: saved.shared,
+            };
           },
           getBlobForVault: () => res.toBlob(),
           release: () => res.release(),
@@ -706,6 +769,10 @@ export default function VideoCompressorTool({
         },
       });
 
+      if (controller.signal.aborted) {
+        result.release();
+        return;
+      }
       const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
       const labels = locale === 'zh' ? plan.attemptLabelsZh : plan.attemptLabelsEn;
       const usedIdx = typeof result.attemptIndex === 'number' ? result.attemptIndex : 0;
@@ -780,6 +847,34 @@ export default function VideoCompressorTool({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveLocalZeroCopy = async () => {
+    if (!output?.saveLocalZeroCopy || savingLocal) return;
+    setSavingLocal(true);
+    setError(null);
+    setSavedNotice(null);
+    try {
+      const saved = await output.saveLocalZeroCopy(`${getBaseName(sourceName)}-compressed.mp4`);
+      setSavedLocal(true);
+      if (saved.shared) {
+        setSavedNotice(
+          locale === 'zh'
+            ? '已打开系统分享 / 保存菜单'
+            : 'Opened system Share / Save sheet'
+        );
+      } else {
+        setSavedNotice(
+          locale === 'zh'
+            ? `已保存到 ${saved.relativeFolder}/${saved.savedName}`
+            : `Saved to ${saved.relativeFolder}/${saved.savedName}`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingLocal(false);
     }
   };
 
@@ -1084,22 +1179,52 @@ export default function VideoCompressorTool({
                         : `${t.common.download} MP4`}
                     </span>
                   </button>
-                  <MobileSaveToVaultButton
-                    sourceToolId="video-compressor"
-                    blob={output.blob}
-                    nativeToken={output.nativeToken}
-                    getFiles={
-                      output.blob || output.nativeToken
-                        ? undefined
-                        : async () => [
-                            {
-                              blob: await output.getBlobForVault(),
-                              filename: `${getBaseName(sourceName)}-compressed.mp4`,
-                            },
-                          ]
-                    }
-                    filename={`${getBaseName(sourceName)}-compressed.mp4`}
-                  />
+                  {output.saveLocalZeroCopy ? (
+                    <button
+                      type="button"
+                      disabled={savingLocal}
+                      onClick={() => void handleSaveLocalZeroCopy()}
+                      className={
+                        savedLocal
+                          ? 'inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-60 dark:text-emerald-300'
+                          : 'inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.08] px-3.5 py-2.5 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/15 disabled:opacity-45 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-200'
+                      }
+                    >
+                      {savingLocal ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      ) : savedLocal ? (
+                        <Check className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <FolderDown className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {savedLocal
+                          ? locale === 'zh'
+                            ? '已保存本地'
+                            : 'Saved'
+                          : locale === 'zh'
+                            ? '保存本地'
+                            : 'Save Local'}
+                      </span>
+                    </button>
+                  ) : (
+                    <MobileSaveToVaultButton
+                      sourceToolId="video-compressor"
+                      blob={output.blob}
+                      nativeToken={output.nativeToken}
+                      getFiles={
+                        output.blob || output.nativeToken
+                          ? undefined
+                          : async () => [
+                              {
+                                blob: await output.getBlobForVault(),
+                                filename: `${getBaseName(sourceName)}-compressed.mp4`,
+                              },
+                            ]
+                      }
+                      filename={`${getBaseName(sourceName)}-compressed.mp4`}
+                    />
+                  )}
                 </div>
               </div>
 

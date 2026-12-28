@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Check,
   FolderDown,
   FolderOpen,
   FolderPlus,
   Globe,
-  Info,
+  Loader2,
   Moon,
+  RefreshCw,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -54,20 +56,62 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   updateInfo?: { tag: string; url: string } | null;
+  onUpdateInfo?: (info: { tag: string; url: string } | null) => void;
 }
 
-export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModalProps) {
+type UpdateCheckStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'offline' | 'error';
+
+function compareSemver(remoteTag: string, currentVer: string): boolean {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const r = parse(remoteTag);
+  const c = parse(currentVer);
+  for (let i = 0; i < 3; i++) {
+    if ((r[i] || 0) > (c[i] || 0)) return true;
+    if ((r[i] || 0) < (c[i] || 0)) return false;
+  }
+  return false;
+}
+
+export function SettingsModal({
+  open,
+  onClose,
+  updateInfo = null,
+  onUpdateInfo,
+}: SettingsModalProps) {
   const { theme, toggleTheme } = useTheme();
   const { locale, toggleLocale } = useLanguage();
   const [settings, setSettings] = useState<LocalSaveSettings | null>(null);
   const [androidDraftPath, setAndroidDraftPath] = useState('ZeroDrop');
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<{ text: string; isError?: boolean } | null>(null);
   const [pickingDir, setPickingDir] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateCheckStatus>(() =>
+    updateInfo ? 'available' : 'idle'
+  );
+  const noticeTimerRef = useRef<number | null>(null);
 
   const isDesktop = isElectronDesktop();
   const isAndroid = isAndroidNative();
   const canPickWebDir = supportsWebDirectoryPicker();
   const currentVersion = getAppVersion();
+
+  useEffect(() => {
+    if (updateInfo) {
+      setUpdateStatus('available');
+    }
+  }, [updateInfo]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -108,9 +152,15 @@ export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModa
 
   if (!open) return null;
 
-  const flashNotice = (msg: string) => {
-    setSavedNotice(msg);
-    window.setTimeout(() => setSavedNotice(null), 2600);
+  const flashNotice = (text: string, isError = false) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    setSavedNotice({ text, isError });
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setSavedNotice(null);
+    }, 2800);
   };
 
   const handlePickDesktopDir = async () => {
@@ -121,15 +171,21 @@ export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModa
       if (!res.canceled) {
         flashNotice(locale === 'zh' ? '已更新文件保存路径' : 'Save location updated');
       }
+    } catch {
+      flashNotice(locale === 'zh' ? '目录更新失败，请重试' : 'Failed to update folder', true);
     } finally {
       setPickingDir(false);
     }
   };
 
   const handleResetDesktopDir = async () => {
-    const next = await updateLocalSaveSettings({ desktopSaveDir: '' });
-    setSettings(next);
-    flashNotice(locale === 'zh' ? '已恢复默认保存路径' : 'Restored default save folder');
+    try {
+      const next = await updateLocalSaveSettings({ desktopSaveDir: '' });
+      setSettings(next);
+      flashNotice(locale === 'zh' ? '已恢复默认保存路径' : 'Restored default save folder');
+    } catch {
+      flashNotice(locale === 'zh' ? '恢复默认路径失败' : 'Failed to reset folder', true);
+    }
   };
 
   const handlePickWebDir = async () => {
@@ -146,46 +202,95 @@ export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModa
         );
       }
     } catch {
-      flashNotice(locale === 'zh' ? '目录授权未完成' : 'Folder selection canceled');
+      flashNotice(locale === 'zh' ? '目录授权未完成' : 'Folder selection canceled', true);
     } finally {
       setPickingDir(false);
     }
   };
 
   const handleClearWebDir = async () => {
-    await clearWebSaveDirectory();
-    setSettings(await loadLocalSaveSettings());
-    flashNotice(locale === 'zh' ? '已清除绑定目录' : 'Unlinked folder');
+    try {
+      await clearWebSaveDirectory();
+      setSettings(await loadLocalSaveSettings());
+      flashNotice(locale === 'zh' ? '已清除绑定目录' : 'Unlinked folder');
+    } catch {
+      flashNotice(locale === 'zh' ? '清除绑定失败' : 'Failed to unlink folder', true);
+    }
   };
 
   const handleSaveAndroidPath = async () => {
-    const clean = sanitizeAndroidSubfolderPath(androidDraftPath);
-    setAndroidDraftPath(clean);
-    const next = await updateLocalSaveSettings({ androidSubfolder: clean });
-    setSettings(next);
-    flashNotice(locale === 'zh' ? `已设为 Documents/${clean}` : `Saved: Documents/${clean}`);
+    try {
+      const clean = sanitizeAndroidSubfolderPath(androidDraftPath);
+      setAndroidDraftPath(clean);
+      const next = await updateLocalSaveSettings({ androidSubfolder: clean });
+      setSettings(next);
+      flashNotice(locale === 'zh' ? `已设为 Documents/${clean}` : `Saved: Documents/${clean}`);
+    } catch {
+      flashNotice(locale === 'zh' ? '保存路径失败' : 'Failed to save path', true);
+    }
   };
 
   const handleToggleAutoSubfolder = async () => {
     if (!settings) return;
-    const next = await updateLocalSaveSettings({
-      autoBatchSubfolder: !settings.autoBatchSubfolder,
-    });
-    setSettings(next);
+    try {
+      const next = await updateLocalSaveSettings({
+        autoBatchSubfolder: !settings.autoBatchSubfolder,
+      });
+      setSettings(next);
+    } catch {
+      flashNotice(locale === 'zh' ? '保存设置失败' : 'Failed to save setting', true);
+    }
   };
 
   const handleToggleQuickSave = async () => {
     if (!settings) return;
-    const next = await updateLocalSaveSettings({ quickSave: !settings.quickSave });
-    setSettings(next);
+    try {
+      const next = await updateLocalSaveSettings({ quickSave: !settings.quickSave });
+      setSettings(next);
+    } catch {
+      flashNotice(locale === 'zh' ? '保存设置失败' : 'Failed to save setting', true);
+    }
   };
 
   const handleToggleAndroidVault = async () => {
     if (!settings) return;
-    const next = await updateLocalSaveSettings({
-      androidAlsoSaveToVault: !settings.androidAlsoSaveToVault,
-    });
-    setSettings(next);
+    try {
+      const next = await updateLocalSaveSettings({
+        androidAlsoSaveToVault: !settings.androidAlsoSaveToVault,
+      });
+      setSettings(next);
+    } catch {
+      flashNotice(locale === 'zh' ? '保存设置失败' : 'Failed to save setting', true);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setUpdateStatus('offline');
+      return;
+    }
+    setUpdateStatus('checking');
+    try {
+      const res = await fetch(
+        'https://api.github.com/repos/huilygyc/ZeroDrop/releases/latest',
+        { headers: { Accept: 'application/vnd.github+json' } }
+      );
+      if (!res.ok) {
+        setUpdateStatus('error');
+        return;
+      }
+      const data = (await res.json()) as { tag_name?: string; html_url?: string };
+      if (data.tag_name && data.html_url && compareSemver(data.tag_name, currentVersion)) {
+        const nextInfo = { tag: data.tag_name, url: data.html_url };
+        onUpdateInfo?.(nextInfo);
+        setUpdateStatus('available');
+      } else {
+        onUpdateInfo?.(null);
+        setUpdateStatus('up-to-date');
+      }
+    } catch {
+      setUpdateStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
+    }
   };
 
   const platformBadge = isDesktop
@@ -252,9 +357,19 @@ export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModa
                 </h3>
               </div>
               {savedNotice && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  <Check className="h-3 w-3" />
-                  <span>{savedNotice}</span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    savedNotice.isError
+                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {savedNotice.isError ? (
+                    <AlertCircle className="h-3 w-3" />
+                  ) : (
+                    <Check className="h-3 w-3" />
+                  )}
+                  <span>{savedNotice.text}</span>
                 </span>
               )}
             </div>
@@ -556,12 +671,50 @@ export function SettingsModal({ open, onClose, updateInfo = null }: SettingsModa
                   <ArrowUpRight className="h-3 w-3" />
                 </a>
               ) : (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  <Info className="h-3 w-3" />
-                  <span>{locale === 'zh' ? '当前已是最新版' : 'Up to date'}</span>
-                </span>
+                <button
+                  type="button"
+                  disabled={updateStatus === 'checking'}
+                  onClick={() => void handleCheckForUpdates()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-900/10 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors hover:border-blue-500/35 hover:text-blue-600 disabled:opacity-60 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-200 dark:hover:text-blue-400"
+                >
+                  {updateStatus === 'checking' ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-blue-500" />
+                  ) : updateStatus === 'up-to-date' ? (
+                    <Check className="h-3 w-3 text-emerald-500" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
+                  <span>
+                    {updateStatus === 'checking'
+                      ? locale === 'zh'
+                        ? '检查中...'
+                        : 'Checking...'
+                      : updateStatus === 'up-to-date'
+                        ? locale === 'zh'
+                          ? '已是最新版'
+                          : 'Up to date'
+                        : locale === 'zh'
+                          ? '检查更新'
+                          : 'Check for Updates'}
+                  </span>
+                </button>
               )}
             </div>
+
+            {(updateStatus === 'offline' || updateStatus === 'error') && (
+              <p className="mt-2 flex items-center gap-1.5 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {updateStatus === 'offline'
+                    ? locale === 'zh'
+                      ? '当前处于离线状态，无法联网查询新版本。'
+                      : 'You are currently offline — cannot check GitHub Releases.'
+                    : locale === 'zh'
+                      ? '暂时无法连接 GitHub（网络受限或触发频率限制），请稍后重试或点击下方版本记录查看。'
+                      : 'Could not reach GitHub (network or rate limit). Try again later or open Releases below.'}
+                </span>
+              </p>
+            )}
 
             <div className="mt-3 flex items-center justify-between border-t border-slate-900/[0.06] pt-2.5 text-[11px] text-slate-500 dark:border-white/[0.06] dark:text-slate-400">
               <span>

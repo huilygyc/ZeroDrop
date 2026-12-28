@@ -175,6 +175,19 @@ class ClassicFFmpegClient implements FFmpegLike {
     };
     w.onerror = (err) => {
       const e = new Error(err.message || 'Classic FFmpeg worker crashed');
+      this.loaded = false;
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+      if (this.worker === w) {
+        this.worker = null;
+      }
+      if (this.workerBlobUrl) {
+        URL.revokeObjectURL(this.workerBlobUrl);
+        this.workerBlobUrl = null;
+      }
       for (const [, p] of this.pending) p.reject(e);
       this.pending.clear();
     };
@@ -344,6 +357,10 @@ async function fetchWithProgressAndCache(
       if (!response.ok) {
         throw new Error(`HTTP ${response.status} for ${url}`);
       }
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        throw new Error(`Unexpected text/html fallback for ${url}`);
+      }
 
       const contentLength = Number(response.headers.get('content-length') || 0);
       let buffer: Uint8Array;
@@ -430,38 +447,44 @@ export async function loadFFmpeg(onLoadProgress?: (percent: number) => void): Pr
         onLoadProgress?.(Math.min(99, Math.round(combined * 100)));
       };
 
-      const [coreURL, wasmURL] = await Promise.all([
-        fetchWithProgressAndCache(
-          useClassic ? 'ffmpeg-core-umd.js' : 'ffmpeg-core.js',
-          'ffmpeg-core.js',
-          useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
-          'text/javascript',
-          (f) => {
-            jsFrac = f;
-            emit();
-          }
-        ),
-        fetchWithProgressAndCache(
-          'ffmpeg-core.wasm',
-          'ffmpeg-core.wasm',
-          useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
-          'application/wasm',
-          (f) => {
-            wasmFrac = f;
-            emit();
-          }
-        ),
-      ]);
-
+      let coreURL: string | null = null;
+      let wasmURL: string | null = null;
       try {
+        const [coreRes, wasmRes] = await Promise.allSettled([
+          fetchWithProgressAndCache(
+            useClassic ? 'ffmpeg-core-umd.js' : 'ffmpeg-core.js',
+            'ffmpeg-core.js',
+            useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
+            'text/javascript',
+            (f) => {
+              jsFrac = f;
+              emit();
+            }
+          ),
+          fetchWithProgressAndCache(
+            'ffmpeg-core.wasm',
+            'ffmpeg-core.wasm',
+            useClassic ? CDN_BASES_UMD : CDN_BASES_ESM,
+            'application/wasm',
+            (f) => {
+              wasmFrac = f;
+              emit();
+            }
+          ),
+        ]);
+        if (coreRes.status === 'fulfilled') coreURL = coreRes.value;
+        if (wasmRes.status === 'fulfilled') wasmURL = wasmRes.value;
+        if (coreRes.status === 'rejected') throw coreRes.reason;
+        if (wasmRes.status === 'rejected') throw wasmRes.reason;
+
         await instance.load({
-          coreURL,
-          wasmURL,
+          coreURL: coreURL!,
+          wasmURL: wasmURL!,
         });
         return instance;
       } finally {
-        URL.revokeObjectURL(coreURL);
-        URL.revokeObjectURL(wasmURL);
+        if (coreURL) URL.revokeObjectURL(coreURL);
+        if (wasmURL) URL.revokeObjectURL(wasmURL);
       }
     };
 
@@ -593,9 +616,11 @@ async function prepareDesktopInputs(
 
     // 3. Large in-memory Blob without disk path: stream over local 127.0.0.1 HTTP PUT (bypasses ~128 MB Mojo IPC limit!)
     const uploadUrl = `/__ff-in/${encodeURIComponent(taskId)}/${encodeURIComponent(inp.name)}`;
+    const localToken = (bridge as typeof bridge & { localServerToken?: string }).localServerToken;
     const res = await fetch(uploadUrl, {
       method: 'PUT',
       body: inp.file,
+      headers: localToken ? { 'x-zerodrop-token': localToken } : undefined,
       signal,
     });
     if (!res.ok) {
@@ -669,6 +694,12 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
     const bridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
     if (bridge?.hasNativeFFmpeg && typeof bridge.runNativeFFmpeg === 'function') {
       const res = await runNativeDesktopFFmpeg(bridge, options);
+      if (options.signal?.aborted) {
+        if (!(res instanceof Uint8Array)) {
+          void bridge.releaseNativeFFmpegOutput?.(res.token);
+        }
+        throw new DOMException('Task aborted', 'AbortError');
+      }
       if (res instanceof Uint8Array) {
         return new Blob([res as BlobPart], { type: options.outputMime });
       }
@@ -732,6 +763,9 @@ export function runFFmpegTask(options: FFmpegTaskOptions): Promise<Blob> {
       }
 
       const rawOutput = await ffmpeg.readFile(options.outputName);
+      if (options.signal?.aborted) {
+        throw new DOMException('Task aborted', 'AbortError');
+      }
       let bytes: Uint8Array;
       if (typeof rawOutput === 'string') {
         bytes = new TextEncoder().encode(rawOutput);
@@ -797,6 +831,12 @@ export function runFFmpegTaskMedia(options: FFmpegTaskOptions): Promise<FFmpegMe
         throw new DOMException('Task aborted', 'AbortError');
       }
       const res = await runNativeDesktopFFmpeg(bridge, options);
+      if (options.signal?.aborted) {
+        if (!(res instanceof Uint8Array)) {
+          void bridge.releaseNativeFFmpegOutput?.(res.token);
+        }
+        throw new DOMException('Task aborted', 'AbortError');
+      }
       if (res instanceof Uint8Array) {
         const blob = new Blob([res as BlobPart], { type: options.outputMime });
         const url = URL.createObjectURL(blob);
@@ -865,6 +905,9 @@ export function runFFmpegTaskMedia(options: FFmpegTaskOptions): Promise<FFmpegMe
   }
 
   return runFFmpegTask(options).then((blob) => {
+    if (options.signal?.aborted) {
+      throw new DOMException('Task aborted', 'AbortError');
+    }
     const url = URL.createObjectURL(blob);
     const mime = blob.type || options.outputMime;
     let released = false;

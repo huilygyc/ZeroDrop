@@ -819,7 +819,11 @@ export function enhancePaperContrastForOcr(sourceCanvas: HTMLCanvasElement): {
     outCanvas.width = w;
     outCanvas.height = h;
     const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-    if (!outCtx) return { canvas: sourceCanvas, enhanced: false };
+    if (!outCtx) {
+      outCanvas.width = 0;
+      outCanvas.height = 0;
+      return { canvas: sourceCanvas, enhanced: false };
+    }
     const outImg = outCtx.createImageData(w, h);
     const od = outImg.data;
 
@@ -1226,7 +1230,11 @@ export function reconstructTableFromOcr(
 
   const histW = Math.max(1, Math.ceil(imgW) + 1);
   const occupancy = new Uint16Array(histW);
+  const totalTableSpan = Math.max(1, maxX - minX);
+  const hasNarrowBoxes = rowGroups.length >= 2 && boxes.some((b) => b.w < totalTableSpan * 0.6);
   for (const b of boxes) {
+    // Guard borderless column detection against a single full-width title / merged banner row spanning all columns
+    if (hasNarrowBoxes && b.w >= totalTableSpan * 0.72) continue;
     const inset = Math.min(3, b.w * 0.08);
     const sx = Math.max(0, Math.floor(b.x0 + inset));
     const ex = Math.min(histW - 1, Math.ceil(b.x1 - inset));
@@ -1321,15 +1329,28 @@ export function reconstructTableFromOcr(
     rowCells.map((cellBoxes) => normalizeTableCellText(joinCellTokens(cellBoxes)))
   );
 
-  // Remove completely empty columns
+  // Remove completely empty columns and keep colDividers aligned with the surviving columns
   const nonEmptyColIndices: number[] = [];
   for (let c = 0; c < rawColCount; c++) {
     if (rows.some((r) => r[c] && r[c].trim().length > 0)) {
       nonEmptyColIndices.push(c);
     }
   }
+  let finalColDividers = mergedCols;
   if (nonEmptyColIndices.length > 0 && nonEmptyColIndices.length < rawColCount) {
     rows = rows.map((r) => nonEmptyColIndices.map((c) => r[c]));
+    finalColDividers = [];
+    for (let k = 0; k < nonEmptyColIndices.length - 1; k++) {
+      const leftC = nonEmptyColIndices[k];
+      const rightC = nonEmptyColIndices[k + 1];
+      const leftDiv = mergedCols[leftC];
+      const rightDiv = mergedCols[rightC - 1];
+      if (leftDiv !== undefined && rightDiv !== undefined) {
+        finalColDividers.push((leftDiv + rightDiv) / 2);
+      } else if (leftDiv !== undefined) {
+        finalColDividers.push(leftDiv);
+      }
+    }
   }
 
   // Remove completely empty rows
@@ -1337,7 +1358,7 @@ export function reconstructTableFromOcr(
 
   return {
     rows,
-    colDividers: mergedCols,
+    colDividers: finalColDividers,
     rowDividers,
     hasDetectedBorders: cleanInteriorH.length > 0 || cleanInteriorV.length > 0,
     detectedBorderCount,

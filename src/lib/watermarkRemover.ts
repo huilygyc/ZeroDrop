@@ -198,20 +198,32 @@ export async function removeWatermarkAsync(
         result: WatermarkRoiResult;
       }>((resolve, reject) => {
         pendingJobs.set(jobId, { resolve, reject });
-        worker.postMessage(
-          {
-            type: 'roi',
-            jobId,
-            rgbaBuffer: rgbaCopy.buffer,
-            maskBuffer: maskCopy.buffer,
-            rw,
-            rh,
-            maskW,
-            maskH,
-            options,
-          },
-          [rgbaCopy.buffer, maskCopy.buffer]
-        );
+        try {
+          worker.postMessage(
+            {
+              type: 'roi',
+              jobId,
+              rgbaBuffer: rgbaCopy.buffer,
+              maskBuffer: maskCopy.buffer,
+              rw,
+              rh,
+              maskW,
+              maskH,
+              options,
+            },
+            [rgbaCopy.buffer, maskCopy.buffer]
+          );
+        } catch {
+          pendingJobs.delete(jobId);
+          workerFailed = true;
+          try {
+            worker.terminate();
+          } catch {
+            // ignore
+          }
+          workerInstance = null;
+          reject(new Error('WORKER_UNAVAILABLE'));
+        }
       });
 
       const outData = new ImageData(
@@ -278,18 +290,30 @@ export async function removeFullImageTiledWatermarkAsync(
         result: WatermarkRoiResult;
       }>((resolve, reject) => {
         pendingJobs.set(jobId, { resolve, reject });
-        worker.postMessage(
-          {
-            type: 'tiled',
-            jobId,
-            rgbaBuffer: rgbaCopy.buffer,
-            w,
-            h,
-            polarity,
-            sensitivity,
-          },
-          [rgbaCopy.buffer]
-        );
+        try {
+          worker.postMessage(
+            {
+              type: 'tiled',
+              jobId,
+              rgbaBuffer: rgbaCopy.buffer,
+              w,
+              h,
+              polarity,
+              sensitivity,
+            },
+            [rgbaCopy.buffer]
+          );
+        } catch {
+          pendingJobs.delete(jobId);
+          workerFailed = true;
+          try {
+            worker.terminate();
+          } catch {
+            // ignore
+          }
+          workerInstance = null;
+          reject(new Error('WORKER_UNAVAILABLE'));
+        }
       });
 
       if (result.repairedPixels > 0) {

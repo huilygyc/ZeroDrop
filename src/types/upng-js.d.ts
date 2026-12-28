@@ -15,6 +15,7 @@ declare module 'upng-js' {
     w: number,
     h: number,
     cnum: number,
-    dels?: number[]
+    dels?: number[],
+    forbidPlte?: boolean
   ): ArrayBuffer;
 }

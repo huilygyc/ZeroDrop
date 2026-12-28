@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { PDFDocument, rgb } from 'pdf-lib';
+import { PDFDocument, degrees, rgb } from 'pdf-lib';
 import {
   ArrowDown,
   ArrowUp,
@@ -53,6 +53,41 @@ function getLayoutConfig(mode: LayoutMode): {
   return { pageW: A4_W, pageH: A4_H, cols: 1, rows: 2, perSheet: 2 };
 }
 
+export function computeRotatedEmbeddedPageLayout(
+  embeddedWidth: number,
+  embeddedHeight: number,
+  rotationDeg: number,
+  cellX: number,
+  cellY: number,
+  cellW: number,
+  cellH: number
+): { x: number; y: number; width: number; height: number; rotateDeg: number } {
+  const rot = ((Math.round(rotationDeg) % 360) + 360) % 360;
+  const swapped = rot === 90 || rot === 270;
+  const vw = swapped ? embeddedHeight : embeddedWidth;
+  const vh = swapped ? embeddedWidth : embeddedHeight;
+  const scale = Math.min(cellW / Math.max(1, vw), cellH / Math.max(1, vh));
+  const dw = embeddedWidth * scale;
+  const dh = embeddedHeight * scale;
+  const boxW = vw * scale;
+  const boxH = vh * scale;
+  const bx = cellX + (cellW - boxW) / 2;
+  const by = cellY + (cellH - boxH) / 2;
+
+  if (rot === 90) {
+    // PDF /Rotate 90 means 90° clockwise visually = -90° CCW in pdf-lib drawPage
+    return { x: bx, y: by + boxH, width: dw, height: dh, rotateDeg: -90 };
+  }
+  if (rot === 180) {
+    return { x: bx + boxW, y: by + boxH, width: dw, height: dh, rotateDeg: 180 };
+  }
+  if (rot === 270) {
+    // PDF /Rotate 270 means 270° clockwise (90° CCW) visually = +90° CCW in pdf-lib drawPage
+    return { x: bx + boxW, y: by, width: dw, height: dh, rotateDeg: 90 };
+  }
+  return { x: bx, y: by, width: dw, height: dh, rotateDeg: 0 };
+}
+
 async function imageFileToJpgBytes(file: File): Promise<{ bytes: Uint8Array; width: number; height: number }> {
   const url = URL.createObjectURL(file);
   try {
@@ -68,20 +103,23 @@ async function imageFileToJpgBytes(file: File): Promise<{ bytes: Uint8Array; wid
     const c = document.createElement('canvas');
     c.width = Math.max(1, Math.round(w * scale));
     c.height = Math.max(1, Math.round(h * scale));
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (ctx) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, c.width, c.height);
-      ctx.drawImage(img, 0, 0, c.width, c.height);
+    try {
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+      }
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        c.toBlob((b) => (b ? resolve(b) : reject(new Error('Encode failed'))), 'image/jpeg', 0.92)
+      );
+      const cw = c.width;
+      const ch = c.height;
+      return { bytes: new Uint8Array(await blob.arrayBuffer()), width: cw, height: ch };
+    } finally {
+      c.width = 0;
+      c.height = 0;
     }
-    const blob = await new Promise<Blob>((resolve, reject) =>
-      c.toBlob((b) => (b ? resolve(b) : reject(new Error('Encode failed'))), 'image/jpeg', 0.92)
-    );
-    const cw = c.width;
-    const ch = c.height;
-    c.width = 0;
-    c.height = 0;
-    return { bytes: new Uint8Array(await blob.arrayBuffer()), width: cw, height: ch };
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -130,7 +168,7 @@ export default function InvoiceLayoutTool({
             const proxy = await openPdfForRender(rawBytes);
             try {
               for (let p = 1; p <= proxy.numPages; p++) {
-                const { canvas, width, height } = await renderPdfPageToCanvas(proxy, p, 0.75);
+                const { canvas, width, height } = await renderPdfPageToCanvas(proxy, p, 0.75, 640);
                 const thumbUrl = canvas.toDataURL('image/jpeg', 0.82);
                 canvas.width = 0;
                 canvas.height = 0;
@@ -149,21 +187,26 @@ export default function InvoiceLayoutTool({
             }
           } else if (isImg) {
             const thumbUrl = URL.createObjectURL(f);
-            thumbUrlsRef.current.push(thumbUrl);
-            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-              const el = new Image();
-              el.onload = () => resolve(el);
-              el.onerror = () => reject(new Error('Image load failed'));
-              el.src = thumbUrl;
-            });
-            created.push({
-              id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              label: f.name,
-              kind: 'image',
-              imageFile: f,
-              thumbUrl,
-              aspectRatio: (img.naturalWidth || 1) / Math.max(1, img.naturalHeight || 1),
-            });
+            try {
+              const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+                const el = new Image();
+                el.onload = () => resolve(el);
+                el.onerror = () => reject(new Error('Image load failed'));
+                el.src = thumbUrl;
+              });
+              thumbUrlsRef.current.push(thumbUrl);
+              created.push({
+                id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                label: f.name,
+                kind: 'image',
+                imageFile: f,
+                thumbUrl,
+                aspectRatio: (img.naturalWidth || 1) / Math.max(1, img.naturalHeight || 1),
+              });
+            } catch (imgErr) {
+              URL.revokeObjectURL(thumbUrl);
+              throw imgErr;
+            }
           }
         }
 
@@ -208,6 +251,23 @@ export default function InvoiceLayoutTool({
     });
   };
 
+  const removeTile = (tileId: string) => {
+    setTiles((prev) => {
+      const target = prev.find((t) => t.id === tileId);
+      if (target && target.thumbUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.thumbUrl);
+        thumbUrlsRef.current = thumbUrlsRef.current.filter((u) => u !== target.thumbUrl);
+      }
+      return prev.filter((t) => t.id !== tileId);
+    });
+  };
+
+  const clearAllTiles = () => {
+    for (const u of thumbUrlsRef.current) URL.revokeObjectURL(u);
+    thumbUrlsRef.current = [];
+    setTiles([]);
+  };
+
   const buildImposedPdfFile = async (): Promise<File> => {
     const outDoc = await PDFDocument.create();
     const { pageW, pageH, cols, rows } = cfg;
@@ -241,14 +301,21 @@ export default function InvoiceLayoutTool({
           }
           const srcPage = srcDoc.getPage(tile.pageIndex);
           const embedded = await outDoc.embedPage(srcPage);
-          const scale = Math.min(cellW / Math.max(1, embedded.width), cellH / Math.max(1, embedded.height));
-          const dw = embedded.width * scale;
-          const dh = embedded.height * scale;
+          const drawLayout = computeRotatedEmbeddedPageLayout(
+            embedded.width,
+            embedded.height,
+            srcPage.getRotation().angle,
+            cellX,
+            cellY,
+            cellW,
+            cellH
+          );
           page.drawPage(embedded, {
-            x: cellX + (cellW - dw) / 2,
-            y: cellY + (cellH - dh) / 2,
-            width: dw,
-            height: dh,
+            x: drawLayout.x,
+            y: drawLayout.y,
+            width: drawLayout.width,
+            height: drawLayout.height,
+            ...(drawLayout.rotateDeg !== 0 ? { rotate: degrees(drawLayout.rotateDeg) } : {}),
           });
         } else if (tile.kind === 'image' && tile.imageFile) {
           const { bytes, width, height } = await imageFileToJpgBytes(tile.imageFile);
@@ -419,7 +486,7 @@ export default function InvoiceLayoutTool({
                                   className="max-h-full max-w-full object-contain"
                                 />
                               ) : (
-                                <span className="text-[10px] text-slate-300">
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400">
                                   {locale === 'zh' ? '空位' : 'Empty'}
                                 </span>
                               )}
@@ -452,8 +519,8 @@ export default function InvoiceLayoutTool({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setTiles([])}
-                  className="text-xs text-slate-400 hover:text-rose-500"
+                  onClick={clearAllTiles}
+                  className="text-xs text-slate-500 hover:text-rose-500 dark:text-slate-400"
                 >
                   {locale === 'zh' ? '清空全部' : 'Clear All'}
                 </button>
@@ -492,8 +559,8 @@ export default function InvoiceLayoutTool({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setTiles((prev) => prev.filter((t) => t.id !== tile.id))}
-                        className="rounded p-1 text-slate-400 hover:text-rose-500"
+                        onClick={() => removeTile(tile.id)}
+                        className="rounded p-1 text-slate-500 hover:text-rose-500 dark:text-slate-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

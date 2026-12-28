@@ -24,10 +24,11 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../i18n/LanguageContext';
 import { registerBackHandler } from '../lib/backHandler';
-import { downloadBlob, formatBytes, sanitizeFilename } from '../lib/format';
+import { downloadBlob, formatBytes, getFileExtension, sanitizeFilename } from '../lib/format';
 import {
   clearMobileVault,
   deleteMobileVaultFiles,
+  getMobileVaultBlob,
   listMobileVaultFiles,
   renameMobileVaultFile,
   subscribeMobileVault,
@@ -61,12 +62,15 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
   const [zipping, setZipping] = useState(false);
   const [vaultError, setVaultError] = useState<string | null>(null);
 
-  // Fullscreen preview modal
+  // Fullscreen preview modal (Blob lazily loaded from `vault_blobs` only when opened)
   const [previewItem, setPreviewItem] = useState<MobileVaultItem | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   // Handoff bottom sheet ("继续用其他工具处理")
   const [handoffItem, setHandoffItem] = useState<MobileVaultItem | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
 
   // Inline rename modal
   const [renamingItem, setRenamingItem] = useState<MobileVaultItem | null>(null);
@@ -85,16 +89,58 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
     });
   }, [loadFiles]);
 
-  // Manage object URL for preview modal
+  const previewItemId = previewItem?.id ?? null;
+  const previewItemBlob = previewItem?.blob ?? null;
+
+  // Lazily load Blob & manage object URL only while preview modal is open (keyed by id so rename doesn't reload)
   useEffect(() => {
-    if (!previewItem) {
+    if (!previewItemId) {
       setPreviewUrl(null);
+      setPreviewBlob(null);
+      setPreviewLoading(false);
       return;
     }
-    const url = URL.createObjectURL(previewItem.blob);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [previewItem]);
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    setPreviewLoading(true);
+    setPreviewUrl(null);
+    setPreviewBlob(null);
+
+    const loadPreviewBlob = async () => {
+      try {
+        const blob = previewItemBlob ?? (await getMobileVaultBlob(previewItemId));
+        if (cancelled) return;
+        if (!blob) {
+          setVaultError(
+            locale === 'zh' ? '文件数据不存在或已被清理' : 'File content is missing or unavailable'
+          );
+          setPreviewItem(null);
+          return;
+        }
+        createdUrl = URL.createObjectURL(blob);
+        setPreviewBlob(blob);
+        setPreviewUrl(createdUrl);
+      } catch (err) {
+        if (cancelled) return;
+        setVaultError(
+          err instanceof Error
+            ? err.message
+            : locale === 'zh'
+              ? '读取文件预览失败'
+              : 'Failed to load file preview'
+        );
+        setPreviewItem(null);
+      } finally {
+        if (!cancelled) setPreviewLoading(false);
+      }
+    };
+
+    void loadPreviewBlob();
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [previewItemId, previewItemBlob, locale]);
 
   // Android Back-button integration: close modal/sheet/selectMode first, then exit Vault to Home
   useEffect(() => {
@@ -164,8 +210,9 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
 
   const handoffTools = useMemo(() => {
     if (!handoffItem) return [];
-    const file = new File([handoffItem.blob], handoffItem.name, { type: handoffItem.mimeType });
-    return matchToolsForFiles([file]);
+    // matchToolsForFiles inspects filename & MIME type only — no need to load the Blob yet
+    const placeholder = new File([], handoffItem.name, { type: handoffItem.mimeType });
+    return matchToolsForFiles([placeholder]);
   }, [handoffItem]);
 
   const toggleSelect = (id: string) => {
@@ -202,14 +249,22 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
     try {
       const zip = new JSZip();
       const used = new Map<string, number>();
+      let addedCount = 0;
       for (const item of visibleSelectedItems) {
+        const blob = item.blob ?? (await getMobileVaultBlob(item.id));
+        if (!blob) continue;
         const n = used.get(item.name) || 0;
         used.set(item.name, n + 1);
         const entryName = n === 0 ? item.name : `${n + 1}-${item.name}`;
-        zip.file(entryName, item.blob);
+        zip.file(entryName, blob);
+        addedCount++;
+      }
+      if (addedCount === 0) {
+        setVaultError(locale === 'zh' ? '未能读取选中文件的数据' : 'Could not read selected file data');
+        return;
       }
       const zipBlob = await zip.generateAsync({ type: 'blob' });
-      downloadBlob(zipBlob, `zerodrop-vault-${visibleSelectedItems.length}-files.zip`);
+      downloadBlob(zipBlob, `zerodrop-vault-${addedCount}-files.zip`);
     } catch (err) {
       setVaultError(
         err instanceof Error
@@ -225,19 +280,115 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
 
   const handleRenameSubmit = async () => {
     if (!renamingItem || !renameDraft.trim()) return;
-    const clean = sanitizeFilename(renameDraft.trim());
-    await renameMobileVaultFile(renamingItem.id, clean);
-    if (previewItem?.id === renamingItem.id) {
-      setPreviewItem({ ...previewItem, name: clean });
+    setVaultError(null);
+    let clean = sanitizeFilename(renameDraft.trim());
+    const origExt = getFileExtension(renamingItem.name);
+    if (origExt && !getFileExtension(clean)) {
+      clean = `${clean}.${origExt}`;
     }
-    setRenamingItem(null);
+    try {
+      await renameMobileVaultFile(renamingItem.id, clean);
+      if (previewItem?.id === renamingItem.id) {
+        setPreviewItem({ ...previewItem, name: clean });
+      }
+      setRenamingItem(null);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '重命名失败'
+            : 'Failed to rename file'
+      );
+    }
   };
 
-  const handleSendToTool = (item: MobileVaultItem, tool: ToolDefinition) => {
-    const file = new File([item.blob], item.name, { type: item.mimeType });
-    setHandoffItem(null);
-    setPreviewItem(null);
-    onHandoffToTool(tool, [file]);
+  const handleDeleteSingle = async (id: string) => {
+    setVaultError(null);
+    try {
+      await deleteMobileVaultFiles([id]);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '删除文件失败'
+            : 'Failed to delete file'
+      );
+    }
+  };
+
+  const handleClearAll = async () => {
+    setVaultError(null);
+    try {
+      await clearMobileVault();
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '清空文件库失败'
+            : 'Failed to clear vault'
+      );
+    }
+  };
+
+  const handleDownloadItem = async (item: MobileVaultItem) => {
+    setVaultError(null);
+    try {
+      const blob =
+        (previewItem?.id === item.id ? previewBlob : null) ??
+        item.blob ??
+        (await getMobileVaultBlob(item.id));
+      if (!blob) {
+        setVaultError(
+          locale === 'zh' ? '文件数据不存在或已被清理' : 'File content is missing or unavailable'
+        );
+        return;
+      }
+      downloadBlob(blob, item.name);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '导出文件失败'
+            : 'Failed to export file'
+      );
+    }
+  };
+
+  const handleSendToTool = async (item: MobileVaultItem, tool: ToolDefinition) => {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    setVaultError(null);
+    try {
+      const blob =
+        (previewItem?.id === item.id ? previewBlob : null) ??
+        item.blob ??
+        (await getMobileVaultBlob(item.id));
+      if (!blob) {
+        setVaultError(
+          locale === 'zh' ? '文件数据不存在或已被清理' : 'File content is missing or unavailable'
+        );
+        setHandoffItem(null);
+        return;
+      }
+      const file = new File([blob], item.name, { type: item.mimeType });
+      setHandoffItem(null);
+      setPreviewItem(null);
+      onHandoffToTool(tool, [file]);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh'
+            ? '读取文件失败，无法发送到工具'
+            : 'Failed to load file for tool handoff'
+      );
+    } finally {
+      setHandoffBusy(false);
+    }
   };
 
   const renderCategoryBadge = (cat: VaultFileCategory) => {
@@ -297,7 +448,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                         : `Delete all ${items.length} locally saved files?`
                     )
                   ) {
-                    void clearMobileVault();
+                    void handleClearAll();
                   }
                 }}
                 className="inline-flex items-center justify-center rounded-xl border border-rose-500/20 bg-rose-500/[0.07] p-1.5 text-rose-600 dark:text-rose-400"
@@ -527,7 +678,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          downloadBlob(item.blob, item.name);
+                          void handleDownloadItem(item);
                         }}
                         className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-500/12 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
                       >
@@ -549,7 +700,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void deleteMobileVaultFiles([item.id]);
+                          void handleDeleteSingle(item.id);
                         }}
                         className="inline-flex items-center justify-center rounded-lg bg-rose-500/10 p-1 text-rose-600 dark:text-rose-400"
                         aria-label="Delete"
@@ -566,8 +717,8 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
       )}
 
       {/* Fullscreen Preview Lightbox Modal */}
-      {previewItem && previewUrl && (
-        <div className="fixed inset-0 z-[90] flex h-[100dvh] w-screen flex-col bg-black/95 text-white">
+      {previewItem && (
+        <div className="fixed inset-0 z-[90] flex h-screen w-full flex-col bg-black/95 text-white">
           <div className="flex shrink-0 items-center justify-between gap-2 bg-black/80 px-3.5 py-3">
             <button
               type="button"
@@ -598,7 +749,12 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
           </div>
 
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
-            {previewItem.category === 'image' ? (
+            {previewLoading || !previewUrl ? (
+              <div className="flex flex-col items-center gap-2 text-xs text-slate-300">
+                <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+                <span>{locale === 'zh' ? '正在加载原文件...' : 'Loading file...'}</span>
+              </div>
+            ) : previewItem.category === 'image' ? (
               <img
                 src={previewUrl}
                 alt={previewItem.name}
@@ -619,7 +775,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                 <p className="mt-1 font-mono text-xs text-slate-400">{formatBytes(previewItem.size)}</p>
                 <button
                   type="button"
-                  onClick={() => downloadBlob(previewItem.blob, previewItem.name)}
+                  onClick={() => void handleDownloadItem(previewItem)}
                   className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white"
                 >
                   <Eye className="h-4 w-4" />
@@ -632,7 +788,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
           <div className="grid shrink-0 grid-cols-3 gap-2 bg-black/90 px-4 pb-5 pt-3">
             <button
               type="button"
-              onClick={() => downloadBlob(previewItem.blob, previewItem.name)}
+              onClick={() => void handleDownloadItem(previewItem)}
               className="flex flex-col items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2.5 text-[11px] font-semibold text-white"
             >
               <Download className="h-4 w-4" />
@@ -651,7 +807,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
               onClick={async () => {
                 const targetId = previewItem.id;
                 setPreviewItem(null);
-                await deleteMobileVaultFiles([targetId]);
+                await handleDeleteSingle(targetId);
               }}
               className="flex flex-col items-center justify-center gap-1 rounded-xl bg-rose-600/85 py-2.5 text-[11px] font-semibold text-white"
             >
@@ -665,7 +821,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
       {/* Handoff Tool Picker Sheet */}
       {handoffItem && (
         <div
-          className="fixed inset-0 z-[95] flex items-end justify-center bg-black/60 backdrop-blur-xs"
+          className="fixed inset-0 z-[95] flex items-end justify-center bg-black/60 backdrop-blur-sm"
           onClick={() => setHandoffItem(null)}
         >
           <div
@@ -701,8 +857,9 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
                     <button
                       key={tool.id}
                       type="button"
-                      onClick={() => handleSendToTool(handoffItem, tool)}
-                      className="flex items-center gap-2 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:border-blue-500/40 dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
+                      disabled={handoffBusy}
+                      onClick={() => void handleSendToTool(handoffItem, tool)}
+                      className="flex items-center gap-2 rounded-xl border border-slate-900/10 bg-well-light px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:border-blue-500/40 disabled:opacity-50 dark:border-white/10 dark:bg-well-dark dark:text-slate-100"
                     >
                       <Icon className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
                       <span className="truncate">{tool.shortAction[locale]}</span>
@@ -718,7 +875,7 @@ export function MobileFileVault({ onBack, onHandoffToTool }: MobileFileVaultProp
       {/* Rename Modal */}
       {renamingItem && (
         <div
-          className="fixed inset-0 z-[96] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[96] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           onClick={() => setRenamingItem(null)}
         >
           <div

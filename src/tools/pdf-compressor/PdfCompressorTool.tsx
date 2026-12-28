@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { PDFDocument } from 'pdf-lib';
 import {
   CheckCircle2,
@@ -22,7 +22,7 @@ import {
 import { FileDropArea } from '../../components/FileDropArea';
 import { ProgressBar } from '../../components/ProgressBar';
 import { MobileSaveToVaultButton } from '../../components/MobileSaveToVaultButton';
-import { useInitialFiles } from '../../hooks/useInitialFiles';
+import { useInitialFiles, useUnmountCleanup } from '../../hooks/useInitialFiles';
 
 type CompressionLevel = 'light' | 'balanced' | 'extreme';
 
@@ -52,9 +52,20 @@ export default function PdfCompressorTool({
   const [keptLossless, setKeptLossless] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const sessionRef = useRef(0);
+  const unmountedRef = useRef(false);
+
+  useUnmountCleanup(() => {
+    unmountedRef.current = true;
+    sessionRef.current += 1;
+  });
+
   const loadFiles = useCallback(async (incoming: File[]) => {
     const f = incoming[0];
     if (!f) return;
+    const mySession = ++sessionRef.current;
+    const isStale = () => unmountedRef.current || sessionRef.current !== mySession;
+
     setFile(f);
     setOutputBlob(null);
     setKeptLossless(false);
@@ -63,12 +74,16 @@ export default function PdfCompressorTool({
 
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
+      if (isStale()) return;
       const doc = await openPdfForRender(bytes);
       try {
+        if (isStale()) return;
         setPageCount(doc.numPages);
         const { canvas } = await renderPdfPageToCanvas(doc, 1, 0.75, 1000);
         try {
-          setPreviewThumb(canvas.toDataURL('image/jpeg', 0.82));
+          if (!isStale()) {
+            setPreviewThumb(canvas.toDataURL('image/jpeg', 0.82));
+          }
         } finally {
           canvas.width = 0;
           canvas.height = 0;
@@ -77,7 +92,9 @@ export default function PdfCompressorTool({
         await doc.destroy();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     }
   }, []);
 
@@ -87,6 +104,9 @@ export default function PdfCompressorTool({
 
   const handleCompress = async () => {
     if (!file) return;
+    const mySession = ++sessionRef.current;
+    const isStale = () => unmountedRef.current || sessionRef.current !== mySession;
+
     setCompressing(true);
     setProgress(2);
     setError(null);
@@ -95,6 +115,7 @@ export default function PdfCompressorTool({
 
     try {
       const rawBytes = new Uint8Array(await file.arrayBuffer());
+      if (isStale()) return;
 
       // Candidate 1: Lossless object-stream optimization + metadata strip (skip if encrypted so we never corrupt!)
       let losslessBytes: Uint8Array | null = null;
@@ -103,7 +124,7 @@ export default function PdfCompressorTool({
           ignoreEncryption: false,
           throwOnInvalidObject: false,
         });
-        if (!losslessDoc.isEncrypted) {
+        if (!losslessDoc.isEncrypted && !isStale()) {
           losslessDoc.setTitle('');
           losslessDoc.setAuthor('');
           losslessDoc.setSubject('');
@@ -116,6 +137,7 @@ export default function PdfCompressorTool({
         // Encrypted or non-standard PDF: rely on pdf.js raster compression below
         losslessBytes = null;
       }
+      if (isStale()) return;
 
       // Candidate 2: DPI & JPEG image re-encoding pass via pdfjs + pdf-lib (dimension-capped & leak-free)
       const { scale, jpegQuality } = LEVEL_CONFIG[level];
@@ -127,6 +149,7 @@ export default function PdfCompressorTool({
         const total = renderDoc.numPages;
 
         for (let p = 1; p <= total; p++) {
+          if (isStale()) return;
           setProgressLabel(
             replaceTemplate(t.tools.pdfCompressor.compressingPage, {
               current: p,
@@ -143,10 +166,12 @@ export default function PdfCompressorTool({
           } finally {
             page.cleanup();
           }
+          if (isStale()) return;
 
           const { canvas } = await renderPdfPageToCanvas(renderDoc, p, scale, maxSidePx);
           let jpegBytes: Uint8Array;
           try {
+            if (isStale()) return;
             const jpegBlob = await new Promise<Blob>((resolve, reject) => {
               canvas.toBlob(
                 (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
@@ -159,6 +184,7 @@ export default function PdfCompressorTool({
             canvas.width = 0;
             canvas.height = 0;
           }
+          if (isStale()) return;
 
           const embeddedImg = await rebuiltDoc.embedJpg(jpegBytes);
           const outPage = rebuiltDoc.addPage([baseW, baseH]);
@@ -175,8 +201,10 @@ export default function PdfCompressorTool({
       } finally {
         await renderDoc.destroy();
       }
+      if (isStale()) return;
 
       const rebuiltBytes = await rebuiltDoc.save({ useObjectStreams: true });
+      if (isStale()) return;
 
       // Choose the genuinely smallest valid output among rebuilt, lossless (if unencrypted), and original
       const bestLosslessBytes =
@@ -191,13 +219,19 @@ export default function PdfCompressorTool({
       }
       setProgress(100);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isStale()) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setCompressing(false);
+      if (!unmountedRef.current) {
+        setCompressing(false);
+      }
     }
   };
 
   const handleReset = () => {
+    sessionRef.current += 1;
+    setCompressing(false);
     setFile(null);
     setPageCount(0);
     setPreviewThumb(null);

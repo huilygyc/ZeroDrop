@@ -2,7 +2,7 @@ import { getFileExtension, sanitizeFilename } from './format';
 
 export type VaultFileCategory = 'image' | 'pdf' | 'video' | 'audio' | 'other';
 
-export interface MobileVaultItem {
+export interface MobileVaultMeta {
   id: string;
   name: string;
   mimeType: string;
@@ -11,9 +11,13 @@ export interface MobileVaultItem {
   sourceToolId: string;
   sourceToolNameZh: string;
   sourceToolNameEn: string;
-  blob: Blob;
   thumbDataUrl?: string;
   createdAt: number;
+}
+
+export interface MobileVaultItem extends MobileVaultMeta {
+  /** Lazily loaded from `vault_blobs` via `getMobileVaultBlob(id)` — omitted by `listMobileVaultFiles()` */
+  blob?: Blob;
 }
 
 export interface MobileVaultSummary {
@@ -22,21 +26,136 @@ export interface MobileVaultSummary {
   recentThumbs: string[];
 }
 
+interface MobileVaultBlobRecord {
+  id: string;
+  blob: Blob;
+}
+
 const DB_NAME = 'ZeroDropMobileVaultV1';
-const DB_VERSION = 1;
-const STORE_NAME = 'files';
+const DB_VERSION = 2;
+const LEGACY_STORE_NAME = 'files';
+const META_STORE_NAME = 'vault_meta';
+const BLOB_STORE_NAME = 'vault_blobs';
 
 const VAULT_CHANGED_EVENT = 'zerodrop-mobile-vault-changed';
 const OPEN_VAULT_EVENT = 'zerodrop-open-mobile-vault';
+
+function toValidCategory(raw: unknown, mimeType: string, filename: string): VaultFileCategory {
+  if (raw === 'image' || raw === 'pdf' || raw === 'video' || raw === 'audio' || raw === 'other') {
+    return raw;
+  }
+  return detectVaultCategory(mimeType, filename);
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-        store.createIndex('createdAt', 'createdAt', { unique: false });
+      const tx = req.transaction;
+
+      const metaStore = db.objectStoreNames.contains(META_STORE_NAME)
+        ? tx!.objectStore(META_STORE_NAME)
+        : db.createObjectStore(META_STORE_NAME, { keyPath: 'id' });
+      if (!metaStore.indexNames.contains('createdAt')) {
+        metaStore.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+
+      const blobStore = db.objectStoreNames.contains(BLOB_STORE_NAME)
+        ? tx!.objectStore(BLOB_STORE_NAME)
+        : db.createObjectStore(BLOB_STORE_NAME, { keyPath: 'id' });
+
+      // Atomic v1 -> v2 cursor migration from legacy `files` store into `vault_meta` + `vault_blobs`
+      if (db.objectStoreNames.contains(LEGACY_STORE_NAME) && tx) {
+        const legacyStore = tx.objectStore(LEGACY_STORE_NAME);
+        let pendingPuts = 0;
+        let cursorDone = false;
+        let migrationFailed = false;
+
+        const maybeCleanupLegacy = () => {
+          if (cursorDone && pendingPuts === 0 && !migrationFailed) {
+            if (db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+              db.deleteObjectStore(LEGACY_STORE_NAME);
+            }
+          }
+        };
+
+        const abortMigration = () => {
+          migrationFailed = true;
+          try {
+            tx.abort();
+          } catch {
+            // ignore if already aborting
+          }
+        };
+
+        const trackPut = (putReq: IDBRequest) => {
+          pendingPuts++;
+          putReq.onsuccess = () => {
+            pendingPuts--;
+            maybeCleanupLegacy();
+          };
+          putReq.onerror = () => {
+            abortMigration();
+          };
+        };
+
+        const cursorReq = legacyStore.openCursor();
+        cursorReq.onsuccess = () => {
+          if (migrationFailed) return;
+          const cursor = cursorReq.result;
+          if (!cursor) {
+            cursorDone = true;
+            maybeCleanupLegacy();
+            return;
+          }
+
+          const raw = cursor.value as Record<string, unknown> | null;
+          if (raw && typeof raw.id === 'string') {
+            const rawBlob = raw.blob;
+            const name = typeof raw.name === 'string' && raw.name ? raw.name : 'file';
+            const mimeType =
+              typeof raw.mimeType === 'string' && raw.mimeType
+                ? raw.mimeType
+                : typeof Blob !== 'undefined' && rawBlob instanceof Blob && rawBlob.type
+                  ? rawBlob.type
+                  : 'application/octet-stream';
+            const size =
+              typeof raw.size === 'number' && Number.isFinite(raw.size)
+                ? raw.size
+                : typeof Blob !== 'undefined' && rawBlob instanceof Blob
+                  ? rawBlob.size
+                  : 0;
+
+            const meta: MobileVaultMeta = {
+              id: raw.id,
+              name,
+              mimeType,
+              size,
+              category: toValidCategory(raw.category, mimeType, name),
+              sourceToolId: typeof raw.sourceToolId === 'string' ? raw.sourceToolId : '',
+              sourceToolNameZh: typeof raw.sourceToolNameZh === 'string' ? raw.sourceToolNameZh : '',
+              sourceToolNameEn: typeof raw.sourceToolNameEn === 'string' ? raw.sourceToolNameEn : '',
+              createdAt:
+                typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+                  ? raw.createdAt
+                  : Date.now(),
+            };
+            if (typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) {
+              meta.thumbDataUrl = raw.thumbDataUrl;
+            }
+
+            trackPut(metaStore.put(meta));
+            if (rawBlob !== undefined && rawBlob !== null) {
+              trackPut(blobStore.put({ id: raw.id, blob: rawBlob }));
+            }
+          }
+
+          cursor.continue();
+        };
+        cursorReq.onerror = () => {
+          abortMigration();
+        };
       }
     };
     req.onsuccess = () => {
@@ -170,7 +289,6 @@ async function createImageThumbnail(blob: Blob, maxSide = 280): Promise<string |
     try {
       const ctx = canvas.getContext('2d');
       if (!ctx) return undefined;
-      // Preserve PNG alpha checkboard look only on light fallback for JPEG thumbs
       if (blob.type === 'image/png' || blob.type === 'image/webp') {
         ctx.drawImage(img, 0, 0, w, h);
         return canvas.toDataURL('image/png');
@@ -202,7 +320,7 @@ export async function saveFilesToMobileVault(
   payloads: SaveVaultPayload[]
 ): Promise<MobileVaultItem[]> {
   if (payloads.length === 0) return [];
-  const items: MobileVaultItem[] = [];
+  const entries: Array<{ meta: MobileVaultMeta; blob: Blob }> = [];
   const baseTime = Date.now();
 
   for (let i = 0; i < payloads.length; i++) {
@@ -213,7 +331,7 @@ export async function saveFilesToMobileVault(
     const thumbDataUrl =
       category === 'image' ? await createImageThumbnail(p.blob) : undefined;
 
-    items.push({
+    const meta: MobileVaultMeta = {
       id: `mv-${baseTime + i}-${Math.random().toString(36).slice(2, 7)}`,
       name: safeName,
       mimeType,
@@ -222,19 +340,22 @@ export async function saveFilesToMobileVault(
       sourceToolId: p.sourceToolId,
       sourceToolNameZh: p.sourceToolNameZh,
       sourceToolNameEn: p.sourceToolNameEn,
-      blob: p.blob,
-      thumbDataUrl,
+      ...(thumbDataUrl ? { thumbDataUrl } : {}),
       createdAt: baseTime + i,
-    });
+    };
+
+    entries.push({ meta, blob: p.blob });
   }
 
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      for (const item of items) {
-        store.put(item);
+      const tx = db.transaction([META_STORE_NAME, BLOB_STORE_NAME], 'readwrite');
+      const metaStore = tx.objectStore(META_STORE_NAME);
+      const blobStore = tx.objectStore(BLOB_STORE_NAME);
+      for (const entry of entries) {
+        metaStore.put(entry.meta);
+        blobStore.put({ id: entry.meta.id, blob: entry.blob } satisfies MobileVaultBlobRecord);
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Failed to write mobile vault items'));
@@ -245,17 +366,21 @@ export async function saveFilesToMobileVault(
   }
 
   notifyVaultChanged();
-  return items;
+  return entries.map((e) => ({ ...e.meta, blob: e.blob }));
 }
 
+/**
+ * Lists all saved vault file metadata sorted newest-first WITHOUT loading any binary Blobs into RAM.
+ * Call `getMobileVaultBlob(id)` lazily when previewing, exporting, or handing off a file.
+ */
 export async function listMobileVaultFiles(): Promise<MobileVaultItem[]> {
   try {
     const db = await openDb();
     try {
-      const list = await new Promise<MobileVaultItem[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const req = tx.objectStore(STORE_NAME).getAll();
-        req.onsuccess = () => resolve((req.result as MobileVaultItem[]) || []);
+      const list = await new Promise<MobileVaultMeta[]>((resolve, reject) => {
+        const tx = db.transaction(META_STORE_NAME, 'readonly');
+        const req = tx.objectStore(META_STORE_NAME).getAll();
+        req.onsuccess = () => resolve((req.result as MobileVaultMeta[]) || []);
         req.onerror = () => reject(req.error || new Error('Failed to list mobile vault'));
         tx.onabort = () => reject(tx.error || new Error('Failed to list mobile vault'));
       });
@@ -268,13 +393,41 @@ export async function listMobileVaultFiles(): Promise<MobileVaultItem[]> {
   }
 }
 
+/**
+ * Lazily reads the raw binary Blob for a single vault file from `vault_blobs`.
+ */
+export async function getMobileVaultBlob(id: string): Promise<Blob | null> {
+  try {
+    const db = await openDb();
+    try {
+      return await new Promise<Blob | null>((resolve, reject) => {
+        const tx = db.transaction(BLOB_STORE_NAME, 'readonly');
+        const req = tx.objectStore(BLOB_STORE_NAME).get(id);
+        req.onsuccess = () => {
+          const rec = req.result as MobileVaultBlobRecord | undefined;
+          resolve(rec?.blob ?? null);
+        };
+        req.onerror = () => reject(req.error || new Error('Failed to read vault blob'));
+        tx.onabort = () => reject(tx.error || new Error('Failed to read vault blob'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Summarizes file count, total bytes, and recent thumbnails reading ONLY `vault_meta` (0 Blob bytes loaded).
+ */
 export async function getMobileVaultSummary(): Promise<MobileVaultSummary> {
   try {
     const db = await openDb();
     try {
       const summary = await new Promise<MobileVaultSummary>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
+        const tx = db.transaction(META_STORE_NAME, 'readonly');
+        const store = tx.objectStore(META_STORE_NAME);
         const index = store.index('createdAt');
         let count = 0;
         let totalBytes = 0;
@@ -286,7 +439,7 @@ export async function getMobileVaultSummary(): Promise<MobileVaultSummary> {
             resolve({ count, totalBytes, recentThumbs });
             return;
           }
-          const item = cursor.value as MobileVaultItem;
+          const item = cursor.value as MobileVaultMeta;
           count++;
           totalBytes += item.size || 0;
           if (item.thumbDataUrl && recentThumbs.length < 3) {
@@ -311,11 +464,11 @@ export async function renameMobileVaultFile(id: string, nextName: string): Promi
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
+      const tx = db.transaction(META_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(META_STORE_NAME);
       const getReq = store.get(id);
       getReq.onsuccess = () => {
-        const existing = getReq.result as MobileVaultItem | undefined;
+        const existing = getReq.result as MobileVaultMeta | undefined;
         if (existing) {
           existing.name = clean;
           store.put(existing);
@@ -336,10 +489,12 @@ export async function deleteMobileVaultFiles(ids: string[]): Promise<void> {
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
+      const tx = db.transaction([META_STORE_NAME, BLOB_STORE_NAME], 'readwrite');
+      const metaStore = tx.objectStore(META_STORE_NAME);
+      const blobStore = tx.objectStore(BLOB_STORE_NAME);
       for (const id of ids) {
-        store.delete(id);
+        metaStore.delete(id);
+        blobStore.delete(id);
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Failed to delete vault items'));
@@ -355,8 +510,9 @@ export async function clearMobileVault(): Promise<void> {
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
+      const tx = db.transaction([META_STORE_NAME, BLOB_STORE_NAME], 'readwrite');
+      tx.objectStore(META_STORE_NAME).clear();
+      tx.objectStore(BLOB_STORE_NAME).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Failed to clear mobile vault'));
       tx.onabort = () => reject(tx.error || new Error('Failed to clear mobile vault'));
