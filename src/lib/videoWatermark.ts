@@ -297,6 +297,7 @@ export async function analyzeVideoRegionMatte(params: {
     mode: region.mode,
     sensitivity: region.sensitivity,
     alignPatches: isDrifting,
+    useBt709: videoW >= 1024 || videoH >= 700,
   });
   onProgress?.(100);
   return { signature, padding, matte };
