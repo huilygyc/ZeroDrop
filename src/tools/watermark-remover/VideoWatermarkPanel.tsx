@@ -822,12 +822,13 @@ export default function VideoWatermarkPanel({
         const existing = matteCacheRef.current.get(reg.id);
         if (!existing || existing.signature !== sig) {
           const analyzed = await analyzeVideoRegionMatte({
+            file,
             videoUrl,
             region: reg,
             videoW: videoMeta.w,
             videoH: videoMeta.h,
             duration: videoMeta.duration,
-            sampleCount: isMobile ? 16 : 24,
+            sampleCount: isMobile ? 16 : 36,
             signal: ac.signal,
           });
           matteCacheRef.current.set(reg.id, analyzed);

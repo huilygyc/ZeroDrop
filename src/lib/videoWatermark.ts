@@ -13,6 +13,7 @@ import {
 } from './computeWorkerClient';
 import {
   isNativeFFmpegAvailable,
+  runFFmpegTask,
   runFFmpegTaskMedia,
   type DesktopFFmpegProgressStats,
   type DesktopHardwareEncoder,
@@ -226,11 +227,97 @@ function buildSampleTimestamps(startSec: number, endSec: number, duration: numbe
   return out;
 }
 
+async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
+  file: File;
+  startSec: number;
+  endSec: number;
+  duration: number;
+  sx: number;
+  sy: number;
+  padW: number;
+  padH: number;
+  targetCount: number;
+  signal?: AbortSignal;
+  onProgress?: (pct: number) => void;
+}): Promise<Uint8ClampedArray[] | null> {
+  const { file, startSec, endSec, duration, sx, sy, padW, padH, targetCount, signal, onProgress } =
+    params;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const safeEnd = Math.max(0.05, Math.min(duration, endSec > startSec ? endSec : duration));
+  const safeStart = Math.max(0, Math.min(safeEnd - 0.04, startSec));
+  const span = Math.max(0.04, safeEnd - safeStart);
+  const fps = Math.max(0.1, Math.min(15, targetCount / Math.max(0.25, span)));
+  const ext = getFileExtension(file.name) || 'mp4';
+  const inputName = `probe_in.${ext}`;
+  const outputName = 'roi_patches.raw';
+
+  // Hybrid fast+accurate seek for long videos (> 2 min), exact frame-accurate seek otherwise
+  const args: string[] = [];
+  if (safeStart > 120) {
+    args.push('-ss', (safeStart - 3).toFixed(3), '-i', inputName, '-ss', '3.000');
+  } else {
+    args.push('-i', inputName);
+    if (safeStart > 0.05) {
+      args.push('-ss', safeStart.toFixed(3));
+    }
+  }
+  if (safeEnd < duration - 0.15) {
+    args.push('-t', span.toFixed(3));
+  }
+  args.push(
+    '-an',
+    '-sn',
+    '-dn',
+    '-vf',
+    `fps=${fps.toFixed(4)},crop=${padW}:${padH}:${sx}:${sy}:exact=1,format=rgba`,
+    '-frames:v',
+    String(targetCount),
+    '-f',
+    'rawvideo',
+    outputName
+  );
+
+  try {
+    const blob = await runFFmpegTask({
+      inputs: [{ name: inputName, file }],
+      args,
+      outputName,
+      outputMime: 'application/octet-stream',
+      signal,
+      onProgress: (p) => onProgress?.(Math.round((p / 100) * 75)),
+    });
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const frameBytes = padW * padH * 4;
+    const count = Math.min(targetCount, Math.floor(bytes.length / frameBytes));
+    if (count < 2) return null;
+    const patches: Uint8ClampedArray[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const off = i * frameBytes;
+      patches[i] = new Uint8ClampedArray(bytes.subarray(off, off + frameBytes));
+    }
+    onProgress?.(75);
+    return patches;
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError')
+    ) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    return null;
+  }
+}
+
 /**
  * Samples padded ROI patches across `[startSec, endSec]` for a region and estimates its
  * pixel-accurate watermark matte off-thread inside `compute.worker`.
+ * On Electron Desktop with native FFmpeg, extracts patches directly via FFmpeg so matte colors
+ * match the export decoder bit-for-bit (eliminating browser GPU YUV->RGB gamma/black-level bias!).
  */
 export async function analyzeVideoRegionMatte(params: {
+  file?: File | null;
   videoUrl: string;
   region: VideoWatermarkRegion;
   videoW: number;
@@ -240,10 +327,10 @@ export async function analyzeVideoRegionMatte(params: {
   signal?: AbortSignal;
   onProgress?: (pct: number) => void;
 }): Promise<CachedRegionMatte> {
-  const { videoUrl, region, videoW, videoH, duration, signal, onProgress } = params;
+  const { file, videoUrl, region, videoW, videoH, duration, signal, onProgress } = params;
   const padding = computeRegionUniformPadding(region, videoW, videoH, 10);
   const signature = buildRegionMatteSignature(region, videoW, videoH);
-  const targetCount = params.sampleCount ?? 24;
+  const targetCount = params.sampleCount ?? 36;
 
   // Blur / mosaic / static delogo don't need multi-frame matte estimation
   const kfs = getSortedKeyframes(region);
@@ -257,38 +344,61 @@ export async function analyzeVideoRegionMatte(params: {
     return { signature, padding, matte };
   }
 
-  const timestamps = buildSampleTimestamps(region.startSec, region.endSec, duration, targetCount);
-  const video = await createHiddenSamplerVideo(videoUrl, signal);
-  const canvas = document.createElement('canvas');
-  canvas.width = padding.padW;
-  canvas.height = padding.padH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let patches: Uint8ClampedArray[] | null = null;
 
-  const patches: Uint8ClampedArray[] = [];
-  try {
-    if (!ctx) throw new Error('Canvas 2D context unavailable');
-    for (let i = 0; i < timestamps.length; i++) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const t = timestamps[i];
-      await seekVideoTo(video, t, signal);
-      const pos = interpolateRegionPosition(region, t, videoW, videoH);
-      let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
-      let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
-      // Match FFmpeg's even 2px chroma grid snapping on drifting trajectories (`2*floor(.../2)`)
-      if (isDrifting) {
-        sx = Math.floor(sx / 2) * 2;
-        sy = Math.floor(sy / 2) * 2;
+  // Fast, color-exact Native Desktop FFmpeg ROI sampler (avoids Chromium D3D11 +1.6 Y color shift!)
+  if (!isDrifting && file && isNativeFFmpegAvailable() && duration >= 0.25) {
+    const sx = Math.max(0, Math.min(videoW - padding.padW, Math.round(region.x) - padding.padLeft));
+    const sy = Math.max(0, Math.min(videoH - padding.padH, Math.round(region.y) - padding.padTop));
+    patches = await sampleStaticRoiPatchesViaNativeFFmpeg({
+      file,
+      startSec: region.startSec,
+      endSec: region.endSec,
+      duration,
+      sx,
+      sy,
+      padW: padding.padW,
+      padH: padding.padH,
+      targetCount,
+      signal,
+      onProgress,
+    });
+  }
+
+  if (!patches) {
+    const timestamps = buildSampleTimestamps(region.startSec, region.endSec, duration, targetCount);
+    const video = await createHiddenSamplerVideo(videoUrl, signal);
+    const canvas = document.createElement('canvas');
+    canvas.width = padding.padW;
+    canvas.height = padding.padH;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    patches = [];
+    try {
+      if (!ctx) throw new Error('Canvas 2D context unavailable');
+      for (let i = 0; i < timestamps.length; i++) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const t = timestamps[i];
+        await seekVideoTo(video, t, signal);
+        const pos = interpolateRegionPosition(region, t, videoW, videoH);
+        let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
+        let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
+        // Match FFmpeg's even 2px chroma grid snapping on drifting trajectories (`2*floor(.../2)`)
+        if (isDrifting) {
+          sx = Math.floor(sx / 2) * 2;
+          sy = Math.floor(sy / 2) * 2;
+        }
+        ctx.clearRect(0, 0, padding.padW, padding.padH);
+        ctx.drawImage(video, sx, sy, padding.padW, padding.padH, 0, 0, padding.padW, padding.padH);
+        const img = ctx.getImageData(0, 0, padding.padW, padding.padH);
+        patches.push(new Uint8ClampedArray(img.data));
+        onProgress?.(Math.round(((i + 1) / timestamps.length) * 75));
       }
-      ctx.clearRect(0, 0, padding.padW, padding.padH);
-      ctx.drawImage(video, sx, sy, padding.padW, padding.padH, 0, 0, padding.padW, padding.padH);
-      const img = ctx.getImageData(0, 0, padding.padW, padding.padH);
-      patches.push(new Uint8ClampedArray(img.data));
-      onProgress?.(Math.round(((i + 1) / timestamps.length) * 75));
+    } finally {
+      disposeSamplerVideo(video);
+      canvas.width = 0;
+      canvas.height = 0;
     }
-  } finally {
-    disposeSamplerVideo(video);
-    canvas.width = 0;
-    canvas.height = 0;
   }
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -631,12 +741,13 @@ export async function exportCleanedVideo(params: {
     let cached = mattes.get(reg.id);
     if (!cached || cached.signature !== sig) {
       cached = await analyzeVideoRegionMatte({
+        file,
         videoUrl,
         region: reg,
         videoW,
         videoH,
         duration,
-        sampleCount: isMobile ? 16 : 24,
+        sampleCount: isMobile ? 16 : 36,
         signal,
         onProgress: (p) => {
           const base = (i / Math.max(1, activeRegions.length)) * 18;

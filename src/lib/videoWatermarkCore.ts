@@ -2452,7 +2452,7 @@ export function estimateVideoWatermarkMatte(
                     break;
                   }
                 }
-                for (let r = 2; r <= 4; r++) {
+                for (let r = 3; r <= 5; r++) {
                   const ox = Math.round(x - nx * r);
                   const oy = Math.round(y - ny * r);
                   if (ox >= 1 && ox < w - 1 && oy >= 1 && oy < h - 1 && isStrictExt[oy * w + ox]) {
@@ -2481,9 +2481,20 @@ export function estimateVideoWatermarkMatte(
                 mIn[k] = si / pCnt;
                 mOut[k] = so / pCnt;
               }
+              // Weight boundary-step regression inversely by local luminance density of mOut so
+              // textured dark scenes and smooth bright scenes have equal leverage (zero sampling jitter!)
+              const stepBaseW = new Float32Array(N);
+              for (let k = 0; k < N; k++) {
+                let dens = 0;
+                for (let j = 0; j < N; j++) {
+                  const dm = mOut[k] - mOut[j];
+                  dens += Math.exp(-(dm * dm) / (2 * 18 * 18));
+                }
+                stepBaseW[k] = 1 / Math.max(1, dens);
+              }
               let m2 = 1 - medIntA;
               let o2 = medIntA * fit.W_Y;
-              const w2 = Float32Array.from(frameWeights);
+              const w2 = Float32Array.from(stepBaseW);
               let varOut = 0;
               for (let it = 0; it < 7; it++) {
                 let wt = 0;
@@ -2512,21 +2523,21 @@ export function estimateVideoWatermarkMatte(
                 o2 = clamp(my - m2 * mx, 16 * (1 - m2), 235 * (1 - m2));
                 for (let k = 0; k < N; k++) {
                   const err = Math.abs(mIn[k] - (m2 * mOut[k] + o2));
-                  w2[k] = frameWeights[k] * (err <= 1.5 ? 1.0 : 1.5 / err);
+                  w2[k] = stepBaseW[k] * (err <= 1.5 ? 1.0 : 1.5 / err);
                 }
               }
               const aStep2 = 1 - m2;
               const wStep2 = o2 / Math.max(0.02, aStep2);
               // When the clip spans real dark+bright contrast (varOut >= 300) and snapped to TV white/black,
-              // de-bias W_Y toward the low-bias local boundary-step estimate with light endpoint regularization
-              // (gives exact 235 on pure #FFFFFF logos and ~231.8 on slightly off-white icons like Gemini!)
+              // de-bias W_Y toward the halo-free (r=3..5) boundary-step estimate with light regularization
+              // (gives exact 235 on pure #FFFFFF logos and ~231 on slightly off-white icons!)
               if (varOut >= 300 && fit.W_Y >= 234.5 && wStep2 >= 215 && wStep2 <= 235) {
-                refWY = 0.8 * wStep2 + 0.2 * 235;
+                refWY = 0.92 * wStep2 + 0.08 * 235;
               } else if (varOut >= 300 && fit.W_Y <= 16.5 && wStep2 >= 16 && wStep2 <= 36) {
-                refWY = 0.8 * wStep2 + 0.2 * 16;
+                refWY = 0.92 * wStep2 + 0.08 * 16;
               }
               let aRef = medIntA;
-              const w1 = Float32Array.from(frameWeights);
+              const w1 = Float32Array.from(stepBaseW);
               for (let it = 0; it < 6; it++) {
                 let num = 0;
                 let den = 0;
@@ -2540,7 +2551,7 @@ export function estimateVideoWatermarkMatte(
                 if (den > 1e-6) aRef = clamp(num / den, 0.02, 0.96);
                 for (let k = 0; k < N; k++) {
                   const err = Math.abs(mIn[k] - mOut[k] - aRef * (refWY - mOut[k]));
-                  w1[k] = frameWeights[k] * (err <= 1.5 ? 1.0 : 1.5 / err);
+                  w1[k] = stepBaseW[k] * (err <= 1.5 ? 1.0 : 1.5 / err);
                 }
               }
               if (Math.abs(aRef - medIntA) <= Math.max(0.035, medIntA * 0.14)) {
@@ -3767,28 +3778,20 @@ export function applyMatteToFramePatch(
           const rmRaw = gaussianBlur3x3(rimFloatY, w, h, 0.45);
           const rmGated = new Float32Array(n);
 
-          // Stage 1: Dual-regime hollow-contour rim bridge (lockstep with FFmpeg export!):
-          //  - Micro-ringing branch (Y-only, no Sobel gate, |A-B| <= 6.5) cleans textured contour dipoles
-          //  - Smooth-surface branch (Sobel gate 3..9, |A-B| <= 16 Y / 4 UV) bridges flat walls/beams
+          // Stage 1: Sobel-flatness-gated hollow-contour rim bridge (lockstep with FFmpeg export!):
+          // Smooth-surface branch (Sobel gate 6..14, |A-B| <= 18 Y / 6 UV) bridges flat & semi-smooth
+          // walls/beams completely without glass-lens warp on sharp moving textures!
           for (let i = 0; i < n; i++) {
             const rm = rmRaw[i];
-            const flatW = clamp((9 - sobelBlur[i]) / 6, 0, 1);
+            const flatW = clamp((14 - sobelBlur[i]) / 8, 0, 1);
             const m = rm * flatW;
             rmGated[i] = m;
-            if (rm <= 1e-4) continue;
+            if (m <= 1e-4) continue;
             const aVal = yOut[i];
             const bVal = yRem[i];
-            const diff = Math.abs(aVal - bVal);
-            const micW = clamp((6.5 - diff) / 3, 0, 1);
-            const yMic = aVal + (bVal - aVal) * micW;
-            const yAfterMic = aVal * (1 - rm) + yMic * rm;
-            if (m <= 1e-4) {
-              yFinal[i] = yAfterMic;
-            } else {
-              const epW = clamp((16 - diff) / 6, 0, 1);
-              const yEp = aVal + (bVal - aVal) * epW;
-              yFinal[i] = yAfterMic * (1 - m) + yEp * m;
-            }
+            const epW = clamp((18 - Math.abs(aVal - bVal)) / 6, 0, 1);
+            const yEp = aVal + (bVal - aVal) * epW;
+            yFinal[i] = aVal * (1 - m) + yEp * m;
           }
           for (let uy = 0; uy < ch; uy++) {
             const row0 = (uy << 1) * w;
@@ -3804,8 +3807,8 @@ export function applyMatteToFramePatch(
                   rmGated[row1 + x0 + 1]);
               if (mc <= 1e-4) continue;
               const ci = cRow + ux;
-              const uEpW = clamp((4 - Math.abs(uOut[ci] - uRem[ci])) / 2, 0, 1);
-              const vEpW = clamp((4 - Math.abs(vOut[ci] - vRem[ci])) / 2, 0, 1);
+              const uEpW = clamp((6 - Math.abs(uOut[ci] - uRem[ci])) / 3, 0, 1);
+              const vEpW = clamp((6 - Math.abs(vOut[ci] - vRem[ci])) / 3, 0, 1);
               const uEp = uOut[ci] + (uRem[ci] - uOut[ci]) * uEpW;
               const vEp = vOut[ci] + (vRem[ci] - vOut[ci]) * vEpW;
               uFinal[ci] = uOut[ci] * (1 - mc) + uEp * mc;
@@ -3814,30 +3817,30 @@ export function applyMatteToFramePatch(
           }
 
           // Stage 2: Luma-only (`planes=1`) 3x3 median + gentle bilateral strictly on tight 3px alpha step
-          // (matches FFmpeg `median=radius=1:planes=1,bilateral=sigmaS=1.3:sigmaR=0.025:planes=1` — never
-          // touches 4:2:0 chroma so thin green foliage & colored micro-details remain 100% crisp!)
+          // (matches FFmpeg `median=radius=1:planes=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=1` — removes
+          // 1px luma hairlines without smearing 4:2:0 green grass/colored micro-details!)
           const edgeMaskSrc = matte.yuv12.rimEdgeMaskRgba || rimMaskRgba;
           const edgeFloatY = new Float32Array(n);
           for (let i = 0; i < n; i++) {
             if (edgeMaskSrc[i << 2] > 127) edgeFloatY[i] = 1;
           }
           const emY = gaussianBlur3x3(edgeFloatY, w, h, 0.35);
-          const yMedBil = bilateral3x3Float(median3x3Float(yFinal, w, h), w, h, 1.3, 6.375);
+          const yMedBil = bilateral3x3Float(median3x3Float(yFinal, w, h), w, h, 1.4, 7.65);
 
           for (let i = 0; i < n; i++) {
             const m = emY[i];
             if (m <= 1e-4) continue;
             const aVal = yFinal[i];
             const bVal = yMedBil[i];
-            const epW = clamp((12 - Math.abs(aVal - bVal)) / 4, 0, 1);
+            const epW = clamp((14 - Math.abs(aVal - bVal)) / 5, 0, 1);
             const yEp = aVal + (bVal - aVal) * epW;
             yFinal[i] = aVal * (1 - m) + yEp * m;
           }
 
-          // Stage 3: Luma-only (`planes=1`) gentle edge-preserving bilateral normalization inside unblended
-          // watermark (mirrors FFmpeg `bilateral=sigmaS=1.4:sigmaR=0.017:planes=1` — normalizes luma
-          // blockiness without desaturating foliage chroma or introducing moving chroma trails!)
-          const yNorm = bilateral3x3Float(yFinal, w, h, 1.4, 4.335);
+          // Stage 3: Luma-only (`planes=1`) spatial bilateral normalization inside unblended watermark
+          // (mirrors FFmpeg `bilateral=sigmaS=1.6:sigmaR=0.02:planes=1` — normalizes amplified luma grain
+          // while preserving crisp foliage chroma; FFmpeg adds gentle Y+UV temporal `atadenoise`!)
+          const yNorm = bilateral3x3Float(yFinal, w, h, 1.6, 5.1);
           yFinal.set(yNorm);
         }
       }
@@ -4692,39 +4695,32 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               pngBytes: encodeLosslessRgbaPng(edgeMaskSrc, matte.padW, matte.padH),
             });
             const edgeIdx = nextInputIdx++;
-            // Grass-safe, zero-chroma-ghost 3-stage contour polish (all compatible with WASM @ffmpeg/core@0.12.10):
-            // Stage 1: Dual-regime hollow-contour `removelogo` bridge on 4-connected rim (single `removelogo` call):
-            //   - Smooth-surface branch (Sobel gate 3..9, |A-B| <= 16 Y / 4 UV) bridges flat walls & flashlight beams
-            //     completely without false-firing on low-contrast dark foliage/grass blades.
-            //   - Micro-ringing branch (`umic`, Y-only, no Sobel gate, |A-B| <= 6.5) erases subtle +-2..3 Y H.264
-            //     deblocking dipoles across stone steps & textures while rolling off to 0 on real blades/cracks.
-            // Stage 2: Luma-only (`planes=1`) 3x3 `median` + `bilateral` strictly on tight 3px alpha step (`wm_edge`):
-            //   Eliminates 1px luma hairlines without touching 4:2:0 U/V so thin 2-4px green blades keep full chroma.
-            // Stage 3: Luma-only (`planes=1`) gentle `bilateral` + `atadenoise` (U/V temporal weights = 0):
-            //   Normalizes 1/(1-a)-amplified luma noise/flicker with zero chroma desaturation or moving chroma trails!
+            // Balanced 3-stage contour & noise-parity polish (100% compatible with WASM @ffmpeg/core@0.12.10):
+            // Stage 1: Sobel-flatness-gated hollow-contour `removelogo` bridge on 4-connected rim (Sobel 6..14,
+            //   |A-B| <= 18 Y / 6 UV) — bridges smooth/semi-smooth walls & beams cleanly without warping sharp
+            //   moving textures, and with zero un-gated spatial smear.
+            // Stage 2: Luma-only (`planes=1`) 3x3 `median` + `bilateral` strictly on tight 3px alpha step (`wm_edge`,
+            //   |A-B| <= 14 Y) — eliminates 1px luma hairlines without 6x6 chroma smearing of fine foliage/colors.
+            // Stage 3: Luma-only spatial `bilateral` (`sigmaS=1.6, sigmaR=0.02, planes=1` — zero 9x9 chroma blur!)
+            //   + balanced Y & gentle-UV temporal `atadenoise` (`0a=0.02:0b=0.04:1a=0.015:1b=0.03:2a=0.015:2b=0.03`)
+            //   — eliminates amplified dark luma grain AND 2.7x dark chroma block flicker without moving trails!
             filterChains.push(
-              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=4[ua1${i}][ua2${i}][ua3${i}][ub${i}]`
+              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
             );
             filterChains.push(
-              `[ub${i}]removelogo=filename=${rimName},split=3[ur1${i}][ur2${i}][ure${i}]`
+              `[ub${i}]removelogo=filename=${rimName},split=2[ur${i}][ure${i}]`
             );
             filterChains.push(
-              `[ure${i}]extractplanes=y,sobel,gblur=sigma=1.2,lut=y='clip((9-val)*255/6,0,255)'[fly${i}]`
+              `[ure${i}]extractplanes=y,sobel,gblur=sigma=1.2,lut=y='clip((14-val)*255/8,0,255)'[fly${i}]`
             );
             filterChains.push(
-              `[ua1${i}][ur1${i}]blend=c0_expr='A+(B-A)*clip((16-abs(A-B))/6,0,1)':c1_expr='A+(B-A)*clip((4-abs(A-B))/2,0,1)':c2_expr='A+(B-A)*clip((4-abs(A-B))/2,0,1)'[uep${i}]`
+              `[ua1${i}][ur${i}]blend=c0_expr='A+(B-A)*clip((18-abs(A-B))/6,0,1)':c1_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)':c2_expr='A+(B-A)*clip((6-abs(A-B))/3,0,1)'[uep${i}]`
             );
             filterChains.push(
-              `[ua3${i}][ur2${i}]blend=c0_expr='A+(B-A)*clip((6.5-abs(A-B))/3,0,1)':c1_expr='A':c2_expr='A'[umic${i}]`
+              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.45[rmr${i}]`
             );
             filterChains.push(
-              `[${rimIdx}:v]setsar=1,format=gray,gblur=sigma=0.45,split=2[rmr1${i}][rmr2${i}]`
-            );
-            filterChains.push(
-              `[ua2${i}][umic${i}][rmr2${i}]maskedmerge=planes=1[um1${i}]`
-            );
-            filterChains.push(
-              `[fly${i}][rmr1${i}]blend=all_mode=multiply:eof_action=repeat,split=2[rmy${i}][rmc0${i}]`
+              `[fly${i}][rmr${i}]blend=all_mode=multiply:eof_action=repeat,split=2[rmy${i}][rmc0${i}]`
             );
             filterChains.push(
               `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[rmu${i}][rmv${i}]`
@@ -4733,19 +4729,19 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p[rm_yuv${i}]`
             );
             filterChains.push(
-              `[um1${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
+              `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
             );
             filterChains.push(
-              `[m3${i}]median=radius=1:planes=1,bilateral=sigmaS=1.3:sigmaR=0.025:planes=1[med${i}]`
+              `[m3${i}]median=radius=1:planes=1,bilateral=sigmaS=1.4:sigmaR=0.03:planes=1[med${i}]`
             );
             filterChains.push(
-              `[m1${i}][med${i}]blend=c0_expr='A+(B-A)*clip((12-abs(A-B))/4,0,1)':c1_expr='A':c2_expr='A'[mep${i}]`
+              `[m1${i}][med${i}]blend=c0_expr='A+(B-A)*clip((14-abs(A-B))/5,0,1)':c1_expr='A':c2_expr='A'[mep${i}]`
             );
             filterChains.push(
               `[${edgeIdx}:v]setsar=1,format=gray,gblur=sigma=0.35[tmy${i}]`
             );
             filterChains.push(
-              `[m2${i}][mep${i}][tmy${i}]maskedmerge=planes=1,bilateral=sigmaS=1.4:sigmaR=0.017:planes=1,atadenoise=0a=0.015:0b=0.03:1a=0:1b=0:2a=0:2b=0[unb${i}]`
+              `[m2${i}][mep${i}][tmy${i}]maskedmerge=planes=1,bilateral=sigmaS=1.6:sigmaR=0.02:planes=1,atadenoise=0a=0.02:0b=0.04:1a=0.015:1b=0.03:2a=0.015:2b=0.03[unb${i}]`
             );
           } else {
             filterChains.push(
