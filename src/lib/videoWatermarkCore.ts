@@ -460,14 +460,14 @@ export function buildPiecewiseLinearExpr(
   offset: number,
   maxCoord: number
 ): string {
-  const evenMax = Math.max(0, Math.floor(maxCoord / 2) * 2);
+  const maxInt = Math.max(0, Math.floor(maxCoord));
   if (points.length === 0) return '0';
   if (points.length === 1) {
-    return String(Math.floor(clamp(Math.round(points[0].v + offset), 0, evenMax) / 2) * 2);
+    return String(clamp(Math.round(points[0].v + offset), 0, maxInt));
   }
   const vals = points.map((p) => ({
     t: Math.max(0, p.t),
-    v: clamp(p.v + offset, 0, evenMax),
+    v: clamp(p.v + offset, 0, maxInt),
   }));
   // Check if all coordinates are effectively constant
   const firstV = Math.round(vals[0].v);
@@ -478,11 +478,11 @@ export function buildPiecewiseLinearExpr(
       break;
     }
   }
-  if (isConst) return String(Math.floor(clamp(firstV, 0, evenMax) / 2) * 2);
+  if (isConst) return String(clamp(firstV, 0, maxInt));
 
   // Build nested if(lt(t, t_{i+1}), seg_i, ...) right-to-left (strictly single-valued!)
-  // Snap drifting coordinates to even 2px grid (`2*floor(.../2)`) so `crop` and `overlay` on yuv420p
-  // NEVER experience 1px odd-coordinate misalignment on any frame!
+  // Round to exact 1px integer (`floor(clip(...)+0.5)`) so `crop:exact=1` and `overlay` track
+  // drifting watermarks with 0px luma misalignment on both even and odd pixel positions!
   let expr = fmtNum(vals[vals.length - 1].v);
   for (let i = vals.length - 2; i >= 0; i--) {
     const a = vals[i];
@@ -496,7 +496,7 @@ export function buildPiecewiseLinearExpr(
     expr = `if(lt(t,${fmtNum(b.t)}),${segExpr},${expr})`;
   }
   expr = `if(lte(t,${fmtNum(vals[0].t)}),${fmtNum(vals[0].v)},${expr})`;
-  return `2*floor(clip(${expr},0,${evenMax})/2)`;
+  return `floor(clip(${expr},0,${maxInt})+0.5)`;
 }
 
 // ============================================================================
@@ -2142,7 +2142,10 @@ export function estimateVideoWatermarkMatte(
     motionStdY,
     motionStd,
     motionStdC,
+    ringGradLeak,
     pY,
+    pU,
+    pV,
     openY,
     closeY,
     spatialThresh,
@@ -2446,6 +2449,7 @@ export function estimateVideoWatermarkMatte(
   let sumRemU2 = 0;
   let sumRemV2 = 0;
   let supportCCnt = 0;
+  const remChromaVals: number[] = [];
   const domCore = posCore.length >= negCore.length ? posCore : negCore;
 
   let wSumNorm = 0;
@@ -2480,9 +2484,18 @@ export function estimateVideoWatermarkMatte(
           0.03,
           0.96
         );
-        const remU = medResU[cidx] - aPrelim * (128 - meanBU);
-        const remV = medResV[cidx] - aPrelim * (128 - meanBV);
+        // Exact neutral-axis chroma projection: any achromatic gray/white/black/bi-polar watermark
+        // (W_U = W_V = 128) strictly pulls scene chroma toward 128 along (128 - meanBU, 128 - meanBV).
+        // The orthogonal distance to segment { a*(nU, nV) : a in [0, 0.98] } is exact at `aNeutralUV`!
+        const nU = 128 - meanBU;
+        const nV = 128 - meanBV;
+        const nLenSq = nU * nU + nV * nV;
+        const aEff =
+          nLenSq >= 9 ? clamp((medResU[cidx] * nU + medResV[cidx] * nV) / nLenSq, 0, 0.98) : aPrelim;
+        const remU = medResU[cidx] - aEff * nU;
+        const remV = medResV[cidx] - aEff * nV;
         const am = Math.max(Math.abs(remU), Math.abs(remV));
+        remChromaVals.push(am);
         if (am > maxRemChroma) maxRemChroma = am;
         if (remU < minRemU) minRemU = remU;
         if (remU > maxRemU) maxRemU = remU;
@@ -2495,6 +2508,13 @@ export function estimateVideoWatermarkMatte(
         supportCCnt++;
       }
     }
+  }
+  // Use robust 95th percentile when >= 16 chroma blocks exist so a single harmonic boundary outlier
+  // cannot misclassify an achromatic grayscale/bi-polar logo as multi-color!
+  let robustRemChroma = maxRemChroma;
+  if (remChromaVals.length >= 16) {
+    remChromaVals.sort((a, b) => a - b);
+    robustRemChroma = remChromaVals[Math.floor((remChromaVals.length - 1) * 0.95)];
   }
   const remChromaSpan = supportCCnt >= 2 ? Math.max(maxRemU - minRemU, maxRemV - minRemV) : 0;
   const remChromaStd =
@@ -2528,15 +2548,19 @@ export function estimateVideoWatermarkMatte(
 
   const maxLumaSig = Math.max(maxAbsPY, maxAbsRes);
   const isMultiColor =
-    (maxLumaSig < 2.8 && maxRemChroma >= 3.5) ||
-    (maxRemChroma >= 6.5 &&
-      (remChromaSpan >= 7.0 || remChromaStd >= 2.2 || maxRemChroma > 0.32 * maxLumaSig));
-  // Allow bi-polar two-component fitting whenever a secondary cluster exists (>= 4 px / 2% of support)
+    (maxLumaSig < 2.8 && robustRemChroma >= 3.5) ||
+    (robustRemChroma >= 6.5 &&
+      (remChromaSpan >= 7.0 || remChromaStd >= 2.2 || robustRemChroma > 0.32 * maxLumaSig));
+  // Allow bi-polar two-component fitting ONLY when secondary polarity has real gradient/Poisson
+  // support (or strong frame residual >= 6.0 for white text nested inside a dark translucent pill),
+  // preventing harmonic overshoot on faint monochrome vertical text from triggering Path 2!
   const minSecCore = Math.max(4, Math.min(6, Math.round(maskedCount * 0.02)));
   const hasSignificantPos =
-    posCore.length >= minSecCore && Math.max(maxPosPY, maxPosRes) >= 4.0 && meanDiffPos >= 2.8;
+    posCore.length >= minSecCore &&
+    ((maxPosPY >= 4.5 && meanDiffPos >= 3.2) || (maxPosRes >= 8.0 && meanDiffPos >= 6.0));
   const hasSignificantNeg =
-    negCore.length >= minSecCore && Math.max(maxNegPY, maxNegRes) >= 4.0 && meanDiffNeg <= -2.8;
+    negCore.length >= minSecCore &&
+    ((maxNegPY >= 4.5 && meanDiffNeg <= -3.2) || (maxNegRes >= 8.0 && meanDiffNeg <= -6.0));
   const isBiPolarMono = !isMultiColor && hasSignificantPos && hasSignificantNeg;
   const isUniformMono = !isMultiColor && !isBiPolarMono && domCore.length >= 4;
 
@@ -2613,40 +2637,17 @@ export function estimateVideoWatermarkMatte(
       const oRaw = my - mUncon * mx;
       mCore = mUncon;
 
-      // Apply physical feasibility clamp unless high background contrast (`sxx > 450 * ws`)
-      // strongly identifies an additive (`m≈1, o>0`) or Screen/gamma blend!
-      let needsClamp = true;
-      if (sxx > 450 * ws && (oRaw > yMax * (1 - mUncon) || oRaw < yMin * (1 - mUncon))) {
-        const mCl =
-          oRaw > yMax * (1 - mUncon)
-            ? Math.min(mUncon, 1 - clamp((my - mx) / Math.max(12, yMax - mx), 0.02, 0.98))
-            : Math.min(mUncon, 1 - clamp((mx - my) / Math.max(12, mx - yMin), 0.02, 0.98));
-        const oCl = oRaw > yMax * (1 - mUncon) ? (1 - mCl) * yMax : (1 - mCl) * yMin;
-        let errUnc = 0;
-        let errCl = 0;
-        for (let k = 0; k < N; k++) {
-          errUnc += wIter[k] * Math.abs(mIk[k] - (mUncon * mBk[k] + oRaw));
-          errCl += wIter[k] * Math.abs(mIk[k] - (mCl * mBk[k] + oCl));
-        }
-        if (errUnc < errCl * 0.72) {
-          needsClamp = false;
-          oCore = clamp(oRaw, -yMax, yMax);
-        }
-      }
-
-      if (needsClamp) {
-        if (oRaw > yMax * (1 - mCore) && my > mx + 1) {
-          // Physical feasibility: harmonic damping cannot push W_Y > yMax; enforce exact a_min at W_Y=yMax!
-          const aMin = clamp((my - mx) / Math.max(12, yMax - mx), 0.02, 0.98);
-          mCore = Math.min(mCore, 1 - aMin);
-          oCore = (1 - mCore) * yMax;
-        } else if (oRaw < yMin * (1 - mCore) && my < mx - 1) {
-          const aMin = clamp((mx - my) / Math.max(12, mx - yMin), 0.02, 0.98);
-          mCore = Math.min(mCore, 1 - aMin);
-          oCore = (1 - mCore) * yMin;
-        } else {
-          oCore = clamp(oRaw, yMin * (1 - mCore), yMax * (1 - mCore));
-        }
+      if (oRaw > yMax * (1 - mCore) && my > mx + 1) {
+        // Physical feasibility: harmonic damping cannot push W_Y > yMax; enforce exact a_min at W_Y=yMax!
+        const aMin = clamp((my - mx) / Math.max(12, yMax - mx), 0.02, 0.98);
+        mCore = Math.min(mCore, 1 - aMin);
+        oCore = (1 - mCore) * yMax;
+      } else if (oRaw < yMin * (1 - mCore) && my < mx - 1) {
+        const aMin = clamp((mx - my) / Math.max(12, mx - yMin), 0.02, 0.98);
+        mCore = Math.min(mCore, 1 - aMin);
+        oCore = (1 - mCore) * yMin;
+      } else {
+        oCore = clamp(oRaw, yMin * (1 - mCore), yMax * (1 - mCore));
       }
 
       for (let k = 0; k < N; k++) {
@@ -3272,6 +3273,66 @@ export function estimateVideoWatermarkMatte(
     // ---- Path 2: Bi-Polar Monochrome (Douyin white text + dark drop shadow, white text inside dark pill) ----
     const fitPos = fitPooledCore(posCore, yMax);
     const fitNeg = fitPooledCore(negCore, yMin);
+
+    // Harmonic-damping calibration for deeply nested bi-polar cores (e.g. white text inside a wide dark pill):
+    // Only triggers when >= 45% of `coreIdxs` sit >= 3px deep inside `bgMask` (never on thin 2px strokes!),
+    // where harmonic B_k is spatially damped and biases OLS `m = 1 - a` upward.
+    const refineDampedCore = (coreIdxs: number[], fit: typeof fitPos, isPos: boolean) => {
+      if (bgMaskCount < 180 || coreIdxs.length < 12 || motionStdY < 10 || N < 8) return;
+      let deepCnt = 0;
+      for (let i = 0; i < coreIdxs.length; i++) {
+        const idx = coreIdxs[i];
+        const x = idx % w;
+        const y = (idx - x) / w;
+        if (
+          x >= 3 &&
+          x + 3 < w &&
+          y >= 3 &&
+          y + 3 < h &&
+          bgMask[idx - 3] &&
+          bgMask[idx + 3] &&
+          bgMask[idx - 3 * w] &&
+          bgMask[idx + 3 * w]
+        ) {
+          deepCnt++;
+        }
+      }
+      if (deepCnt / coreIdxs.length < 0.45) return;
+      const vds = new Float32Array(coreIdxs.length);
+      for (let i = 0; i < coreIdxs.length; i++) vds[i] = varDropYMap[coreIdxs[i]];
+      const aStd = clamp(medianOfArray(vds, coreIdxs.length), 0.04, 0.94);
+      if (fit.aCore >= aStd * 0.86) return;
+      let ws = 0;
+      let mx = 0;
+      let my = 0;
+      const invC = 1 / coreIdxs.length;
+      for (let k = 0; k < N; k++) {
+        let sI = 0;
+        let sB = 0;
+        const yf = yFrames[k];
+        const bf = bgY[k];
+        for (let i = 0; i < coreIdxs.length; i++) {
+          const ci = coreIdxs[i];
+          sI += yf[ci];
+          sB += bf[ci];
+        }
+        const wk = fit.wIter[k];
+        ws += wk;
+        mx += wk * sB * invC;
+        my += wk * sI * invC;
+      }
+      if (ws <= 1e-6) return;
+      mx /= ws;
+      my /= ws;
+      const wStd = (my - (1 - aStd) * mx) / aStd;
+      if (wStd >= yMin && wStd <= yMax && (isPos ? wStd > mx + 10 : wStd < mx - 10)) {
+        fit.aCore = aStd;
+        fit.W_Y = wStd;
+      }
+    };
+    refineDampedCore(posCore, fitPos, true);
+    refineDampedCore(negCore, fitNeg, false);
+
     coreFitMae = fitPos.wMae;
     coreRawDiff = fitPos.rawDiff;
     coreFitChecked = posCore.length >= 12;
@@ -3320,7 +3381,26 @@ export function estimateVideoWatermarkMatte(
           pixWV[idx] = fit.W_V;
         }
       } else {
-        // Transition pixel between bright text and dark shadow: smoothness-weighted 2-param Huber-IRLS on Y
+        // Transition pixel strictly between bright text and dark shadow/pill:
+        // NEVER run unconstrained 2-param Huber-IRLS on clean dilated background halo pixels!
+        const x = idx % w;
+        const y = (idx - x) / w;
+        let hasPosNbr = false;
+        let hasNegNbr = false;
+        if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
+          for (let dy = -1; dy <= 1; dy++) {
+            const nRow = (y + dy) * w;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nr = medResY[nRow + x + dx];
+              if (nr >= 2.5) hasPosNbr = true;
+              else if (nr <= -2.5) hasNegNbr = true;
+            }
+          }
+        }
+        const localStatG = Math.abs(gxY[idx]) + Math.abs(gyY[idx]);
+        if (!((hasPosNbr && hasNegNbr) || localStatG >= 3.5)) {
+          continue;
+        }
         const wK = Float32Array.from(frameWeights);
         let m = 0.85;
         let oY = 0.15 * 128;
@@ -3345,7 +3425,7 @@ export function estimateVideoWatermarkMatte(
             sxx += wk * dx * dx;
             sxy += wk * dx * (yFrames[k][idx] - my);
           }
-          const ridge = ws * 20;
+          const ridge = ws * 25;
           m = clamp((sxy + ridge * 1.0) / Math.max(1e-6, sxx + ridge), 0, 1);
           oY = clamp(my - m * mx, yMin * (1 - m), yMax * (1 - m));
           for (let k = 0; k < N; k++) {
@@ -3354,7 +3434,7 @@ export function estimateVideoWatermarkMatte(
           }
         }
         const a = 1 - m;
-        if (a > 0.025) {
+        if (a > 0.03) {
           estAlphaY[idx] = a;
           estOffY[idx] = oY;
         }
@@ -3505,35 +3585,30 @@ export function estimateVideoWatermarkMatte(
           m = clamp((sxy + effLambda * mPrior) / Math.max(1e-6, sxx + effLambda), 0, 1);
         }
 
-        // Physical feasibility bounds (skipped if high sxx strongly identifies additive/Screen slope!)
-        const strongUnconstrained = sxx > ws * 450 && Math.abs(rawSlope) >= 0.35;
-        if (!strongUnconstrained) {
-          if (myY - m * mxY > yMax * (1 - m) && myY > mxY + 2) {
-            const aMin = clamp((myY - mxY) / Math.max(12, yMax - mxY), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          } else if (myY - m * mxY < yMin * (1 - m) && myY < mxY - 2) {
-            const aMin = clamp((mxY - myY) / Math.max(12, mxY - yMin), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          }
-          if (myU - m * mxU > cMax * (1 - m) && myU > mxU + 3) {
-            const aMin = clamp((myU - mxU) / Math.max(16, cMax - mxU), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          } else if (myU - m * mxU < cMin * (1 - m) && myU < mxU - 3) {
-            const aMin = clamp((mxU - myU) / Math.max(16, mxU - cMin), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          }
-          if (myV - m * mxV > cMax * (1 - m) && myV > mxV + 3) {
-            const aMin = clamp((myV - mxV) / Math.max(16, cMax - mxV), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          } else if (myV - m * mxV < cMin * (1 - m) && myV < mxV - 3) {
-            const aMin = clamp((mxV - myV) / Math.max(16, mxV - cMin), 0, 0.96);
-            m = Math.min(m, 1 - aMin);
-          }
+        // Physical feasibility bounds (prevent harmonic background damping from underestimating alpha)
+        if (myY - m * mxY > yMax * (1 - m) && myY > mxY + 2) {
+          const aMin = clamp((myY - mxY) / Math.max(12, yMax - mxY), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
+        } else if (myY - m * mxY < yMin * (1 - m) && myY < mxY - 2) {
+          const aMin = clamp((mxY - myY) / Math.max(12, mxY - yMin), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
+        }
+        if (myU - m * mxU > cMax * (1 - m) && myU > mxU + 3) {
+          const aMin = clamp((myU - mxU) / Math.max(16, cMax - mxU), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
+        } else if (myU - m * mxU < cMin * (1 - m) && myU < mxU - 3) {
+          const aMin = clamp((mxU - myU) / Math.max(16, mxU - cMin), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
+        }
+        if (myV - m * mxV > cMax * (1 - m) && myV > mxV + 3) {
+          const aMin = clamp((myV - mxV) / Math.max(16, cMax - mxV), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
+        } else if (myV - m * mxV < cMin * (1 - m) && myV < mxV - 3) {
+          const aMin = clamp((mxV - myV) / Math.max(16, mxV - cMin), 0, 0.96);
+          m = Math.min(m, 1 - aMin);
         }
         const a = 1 - m;
-        oY = strongUnconstrained
-          ? clamp(myY - m * mxY, -yMax, yMax)
-          : clamp(myY - m * mxY, yMin * a, yMax * a);
+        oY = clamp(myY - m * mxY, yMin * a, yMax * a);
         const oU = clamp(myU - m * mxU, cMin * a, cMax * a);
         const oV = clamp(myV - m * mxV, cMin * a, cMax * a);
 
@@ -3752,6 +3827,10 @@ export function estimateVideoWatermarkMatte(
     let afterResSum = 0;
     let evalResCnt = 0;
     const rangeScaleCL = ySpan / 219;
+    // Measure gradient reduction strictly on stationary watermark edges above the background noise floor
+    // so zero-signal exterior pixels cannot dominate `beforeGradE` on faint translucent marks!
+    const edgeFloorY = Math.max(1.5 * rangeScaleCL, ringGradLeak * 1.5);
+    const edgeFloorC = 1.2;
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
@@ -3761,15 +3840,21 @@ export function estimateVideoWatermarkMatte(
 
         let preG = 0;
         let postG = 0;
-        if (x + 1 < w) {
-          preG += Math.abs(gxY[idx]);
-          for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + 1] - unbYFrames[k][idx];
-          postG += Math.abs(medianOfArray(clBuf, N));
+        if (x + 1 < w && (activeBin[idx] || activeBin[idx + 1])) {
+          const agx = Math.abs(gxY[idx]);
+          if (agx >= edgeFloorY) {
+            preG += agx;
+            for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + 1] - unbYFrames[k][idx];
+            postG += Math.abs(medianOfArray(clBuf, N));
+          }
         }
-        if (y + 1 < h) {
-          preG += Math.abs(gyY[idx]);
-          for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + w] - unbYFrames[k][idx];
-          postG += Math.abs(medianOfArray(clBuf, N));
+        if (y + 1 < h && (activeBin[idx] || activeBin[idx + w])) {
+          const agy = Math.abs(gyY[idx]);
+          if (agy >= edgeFloorY) {
+            preG += agy;
+            for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + w] - unbYFrames[k][idx];
+            postG += Math.abs(medianOfArray(clBuf, N));
+          }
         }
         beforeGradE += preG;
         afterGradE += postG;
@@ -3783,7 +3868,6 @@ export function estimateVideoWatermarkMatte(
           evalResCnt++;
 
           // Promote stubborn individual pixel ONLY when BOTH residual & stationary gradient stay high
-          // (never false-fires on crisp translucent stars like Gemini where postResY ~ 1.5 Y!)
           const a = estAlphaY[idx];
           if (
             a <= unblendCap &&
@@ -3805,18 +3889,32 @@ export function estimateVideoWatermarkMatte(
         let preCG = 0;
         let postCG = 0;
         if (ux + 1 < cw) {
-          preCG += Math.abs(gxU[cidx]) + Math.abs(gxV[cidx]);
-          for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + 1] - unbUFrames[k][cidx];
-          postCG += Math.abs(medianOfArray(clBuf, N));
-          for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + 1] - unbVFrames[k][cidx];
-          postCG += Math.abs(medianOfArray(clBuf, N));
+          const agu = Math.abs(gxU[cidx]);
+          if (agu >= edgeFloorC) {
+            preCG += agu;
+            for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + 1] - unbUFrames[k][cidx];
+            postCG += Math.abs(medianOfArray(clBuf, N));
+          }
+          const agv = Math.abs(gxV[cidx]);
+          if (agv >= edgeFloorC) {
+            preCG += agv;
+            for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + 1] - unbVFrames[k][cidx];
+            postCG += Math.abs(medianOfArray(clBuf, N));
+          }
         }
         if (uy + 1 < ch) {
-          preCG += Math.abs(gyU[cidx]) + Math.abs(gyV[cidx]);
-          for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + cw] - unbUFrames[k][cidx];
-          postCG += Math.abs(medianOfArray(clBuf, N));
-          for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + cw] - unbVFrames[k][cidx];
-          postCG += Math.abs(medianOfArray(clBuf, N));
+          const agu = Math.abs(gyU[cidx]);
+          if (agu >= edgeFloorC) {
+            preCG += agu;
+            for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + cw] - unbUFrames[k][cidx];
+            postCG += Math.abs(medianOfArray(clBuf, N));
+          }
+          const agv = Math.abs(gyV[cidx]);
+          if (agv >= edgeFloorC) {
+            preCG += agv;
+            for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + cw] - unbVFrames[k][cidx];
+            postCG += Math.abs(medianOfArray(clBuf, N));
+          }
         }
         beforeGradE += preCG * 1.15;
         afterGradE += postCG * 1.15;
@@ -3828,9 +3926,12 @@ export function estimateVideoWatermarkMatte(
     }
     const avgBeforeRes = evalResCnt > 0 ? beforeResSum / evalResCnt : 0;
     const avgAfterRes = evalResCnt > 0 ? afterResSum / evalResCnt : 0;
+    // Conservative full-upgrade gate: only auto-upgrade the entire region to `inpaint` when linear
+    // unblend genuinely fails (< 45% stationary gradient reduction or residual fails to improve);
+    // valid translucent & H.264 bi-polar marks (45%..95% reduction) stay in crisp `unblend`/`hybrid`!
     if (
-      closedLoopGradReduction < 0.6 ||
-      (avgBeforeRes >= 4.0 && avgAfterRes > avgBeforeRes * 0.85)
+      closedLoopGradReduction < 0.45 ||
+      (avgBeforeRes >= 4.0 && avgAfterRes > avgBeforeRes * 0.92)
     ) {
       closedLoopFailed = true;
     }
@@ -3851,7 +3952,8 @@ export function estimateVideoWatermarkMatte(
     effectiveStrategy = totalCoreCandidates >= 6 ? 'hybrid' : 'unblend';
   } else {
     // Route opaque (`opaqueRatio >= 0.35`), static-camera (`motionStd < 6`), or closed-loop-failed
-    // regions to Spatio-Temporal ROI Inpaint (or tight `silhouette` if drifting trajectory)!
+    // regions to Spatio-Temporal ROI Inpaint (or tight `silhouette` if drifting trajectory).
+    // Clean drifting translucent watermarks keep exact 12-bit `unblend` (never forced to `silhouette`!).
     if (
       activeCount === 0 ||
       opaqueRatio >= 0.35 ||
@@ -3861,8 +3963,6 @@ export function estimateVideoWatermarkMatte(
       closedLoopFailed
     ) {
       effectiveStrategy = options.alignPatches ? 'silhouette' : 'inpaint';
-    } else if (options.alignPatches) {
-      effectiveStrategy = 'silhouette';
     } else if (totalCoreCandidates >= 6) {
       effectiveStrategy = 'hybrid';
     } else {
@@ -3913,15 +4013,18 @@ export function estimateVideoWatermarkMatte(
           const vdAll = varDropMap[idx];
           const rY = medAbsResY[idx];
           const rC = medAbsResC[cidx];
-          // Gate core seed strictly on FULL-RES per-pixel cues (`a`, `vdY`, `rY`) so 2x2 subsampled
-          // chroma cells never bleed onto adjacent clean background pixels (except isoluminant marks)!
+          const pChroma = Math.max(Math.abs(pU[cidx]), Math.abs(pV[cidx]));
+          const pMag = Math.max(Math.abs(pY[idx]), pChroma * 1.15);
+          // Seed strictly on FULL-RES per-pixel cues (`a >= 0.16`, `vdY >= 0.58`), catching solid
+          // strokes cleanly while rejecting H.264 ringing & clean concave valleys (`a ~ 0.00..0.04`).
+          // When `closedLoopFailed` upgrades a faint/bi-polar mark, keep faint support strokes intact!
           const hitCore =
-            a >= 0.55 ||
-            (vdY >= 0.55 && rY >= 4.0 * rangeScaleM) ||
+            a >= 0.16 ||
+            (vdY >= 0.58 && rY >= 4.5 * rangeScaleM) ||
             (maxLumaSig < 5.0 && vdAll >= 0.6 && rC >= 5.5) ||
             ((closedLoopFailed || failedCoreModelFit) &&
               supportMask[idx] &&
-              (rY >= 6.5 * rangeScaleM || (maxLumaSig < 5.0 && rC >= 5.0)));
+              (a >= 0.05 || rY >= 2.2 * rangeScaleM || pMag >= 3.5 * rangeScaleM));
           if (hitCore) {
             tightSeed[idx] = 1;
             seedCnt++;
@@ -3991,12 +4094,37 @@ export function estimateVideoWatermarkMatte(
             const vdY = varDropYMap[idx];
             const rY = medAbsResY[idx];
             const rC = medAbsResC[cidx];
-            const relResThresh = Math.max(10.0 * rangeScaleM, maxAbsRes * 0.14);
-            includeFringe =
-              a >= 0.3 ||
-              (vdY >= 0.42 && rY >= 6.0 * rangeScaleM) ||
-              rY >= relResThresh ||
-              (maxLumaSig < 5.0 && rC >= 6.0);
+            const absPY = Math.abs(pY[idx]);
+            const pChroma = Math.max(Math.abs(pU[cidx]), Math.abs(pV[cidx]));
+            const pMag = Math.max(absPY, pChroma * 1.15);
+            // Strictly preserve unmistakably clean concave valleys (`a < 0.05`, tiny Poisson & variance drop)
+            const isCleanValley =
+              a < 0.05 &&
+              absPY < 3.0 * rangeScaleM &&
+              pChroma < 4.0 &&
+              vdY < 0.22 &&
+              rY < 3.0 * rangeScaleM;
+            if (!isCleanValley) {
+              const faintUpgrade =
+                (closedLoopFailed || failedCoreModelFit) &&
+                supportMask[idx] &&
+                (a >= 0.03 || rY >= 1.8 * rangeScaleM || pMag >= 2.5 * rangeScaleM);
+              // Never let half-resolution 4:2:0 chroma alone bloat clean pixels outside hard edges:
+              // require corroborating full-res luma/alpha/variance signal unless the logo is isoluminant!
+              const chromaRim =
+                pChroma >= 7.0 &&
+                (a >= 0.065 ||
+                  absPY >= 4.0 * rangeScaleM ||
+                  (rY >= 3.2 * rangeScaleM && vdY >= 0.24) ||
+                  maxLumaSig < 5.0);
+              includeFringe =
+                a >= 0.10 ||
+                vdY >= 0.42 ||
+                absPY >= 9.0 * rangeScaleM ||
+                chromaRim ||
+                faintUpgrade ||
+                (maxLumaSig < 5.0 && rC >= 5.5);
+            }
           } else {
             includeFringe = sMagMap[idx] >= 3.5 * rangeScaleM;
           }
@@ -4967,6 +5095,31 @@ export function trackDriftingWatermarkKeyframes(
   const ay = clamp(Math.round(anchorBox.y * sy), 0, thumbH - th);
 
   const grads = thumbFrames.map((f) => buildFrameGradThumb(f.rgba, thumbW, thumbH));
+  // 3x3 binomial-blurred gradient pyramid for the coarse pass so 1px sharp edges are never missed
+  // by coarse grid steps or H.264 quantization phase shifts.
+  const blurGrad3x3 = (src: Float32Array): Float32Array => {
+    const dst = new Float32Array(thumbW * thumbH);
+    for (let y = 1; y < thumbH - 1; y++) {
+      const r0 = (y - 1) * thumbW;
+      const r1 = y * thumbW;
+      const r2 = (y + 1) * thumbW;
+      for (let x = 1; x < thumbW - 1; x++) {
+        dst[r1 + x] =
+          (src[r0 + x - 1] +
+            src[r0 + x] * 2 +
+            src[r0 + x + 1] +
+            src[r1 + x - 1] * 2 +
+            src[r1 + x] * 4 +
+            src[r1 + x + 1] * 2 +
+            src[r2 + x - 1] +
+            src[r2 + x] * 2 +
+            src[r2 + x + 1]) *
+          0.0625;
+      }
+    }
+    return dst;
+  };
+  const coarseGrads = grads.map(blurGrad3x3);
 
   let anchorIdx = 0;
   let bestDt = Infinity;
@@ -4979,22 +5132,36 @@ export function trackDriftingWatermarkKeyframes(
   }
 
   const tpl = new Float32Array(tw * th);
+  const coarseTpl = new Float32Array(tw * th);
   const aGrad = grads[anchorIdx];
+  const aCoarse = coarseGrads[anchorIdx];
   for (let y = 0; y < th; y++) {
     for (let x = 0; x < tw; x++) {
-      tpl[y * tw + x] = aGrad[(ay + y) * thumbW + (ax + x)];
+      const ti = y * tw + x;
+      const gi = (ay + y) * thumbW + (ax + x);
+      tpl[ti] = aGrad[gi];
+      coarseTpl[ti] = aCoarse[gi];
     }
   }
   let tplMean = 0;
-  for (let i = 0; i < tpl.length; i++) tplMean += tpl[i];
+  let cTplMean = 0;
+  for (let i = 0; i < tpl.length; i++) {
+    tplMean += tpl[i];
+    cTplMean += coarseTpl[i];
+  }
   tplMean /= Math.max(1, tpl.length);
+  cTplMean /= Math.max(1, coarseTpl.length);
   let tplNormSq = 0;
+  let cTplNormSq = 0;
   for (let i = 0; i < tpl.length; i++) {
     const d = tpl[i] - tplMean;
     tplNormSq += d * d;
+    const cd = coarseTpl[i] - cTplMean;
+    cTplNormSq += cd * cd;
   }
   const tplNorm = Math.sqrt(tplNormSq);
-  if (tplNorm < 1e-3) return [];
+  const cTplNorm = Math.sqrt(cTplNormSq);
+  if (tplNorm < 1e-3 || cTplNorm < 1e-3) return [];
 
   const positions: Array<{ t: number; x: number; y: number; conf: number } | null> = new Array(
     thumbFrames.length
@@ -5010,6 +5177,7 @@ export function trackDriftingWatermarkKeyframes(
 
     for (let i = anchorIdx + dir; i >= 0 && i < thumbFrames.length; i += dir) {
       const fg = grads[i];
+      const cfg = coarseGrads[i];
       const predX = clamp(Math.round(curX + vx), 0, thumbW - tw);
       const predY = clamp(Math.round(curY + vy), 0, thumbH - th);
 
@@ -5021,10 +5189,10 @@ export function trackDriftingWatermarkKeyframes(
       let bestScore = -1;
       let cx = predX;
       let cy = predY;
-      // Coarse step 3px
-      for (let oy = minY; oy <= maxY; oy += 3) {
-        for (let ox = minX; ox <= maxX; ox += 3) {
-          const sc = nccTemplateScore(fg, thumbW, thumbH, tpl, tw, th, tplMean, tplNorm, ox, oy, 2);
+      // Coarse step 2px on 3x3-smoothed gradient pyramid (never aliases 1px sharp edges)
+      for (let oy = minY; oy <= maxY; oy += 2) {
+        for (let ox = minX; ox <= maxX; ox += 2) {
+          const sc = nccTemplateScore(cfg, thumbW, thumbH, coarseTpl, tw, th, cTplMean, cTplNorm, ox, oy, 2);
           if (sc > bestScore) {
             bestScore = sc;
             cx = ox;
@@ -5032,7 +5200,7 @@ export function trackDriftingWatermarkKeyframes(
           }
         }
       }
-      // Fine 1px
+      // Fine 1px on sharp unblurred gradient
       let bestX = cx;
       let bestY = cy;
       bestScore = -1;
@@ -5258,7 +5426,7 @@ export function buildRoiInpaintExtractPlan(params: {
   args: string[];
   startOffsetSec: number;
 } {
-  const { inputName, outputName, roi, syncFps, startSec, endSec, duration, hybridUnblend, streamRangeTag } =
+  const { inputName, outputName, roi, syncFps, startSec, endSec, duration, hybridUnblend } =
     params;
   const safeStart = clamp(startSec, 0, Math.max(0.05, duration));
   const safeEnd = clamp(
@@ -5277,6 +5445,8 @@ export function buildRoiInpaintExtractPlan(params: {
   const startOffsetSec = usePartialTrim ? safeStart : 0;
 
   const y12 = hybridUnblend?.matte.yuv12;
+  // Prepending `setparams=range=limited` BEFORE `format=yuv420p` prevents FFmpeg `swscale` from
+  // compressing full-range `yuvj420p` / `yuv420p(pc)` [0..255] down to TV [16..235] (exact 0.00 MAE)!
   if (!hybridUnblend || !y12) {
     return {
       extraInputs: [],
@@ -5288,7 +5458,7 @@ export function buildRoiInpaintExtractPlan(params: {
         '-sn',
         '-dn',
         '-vf',
-        `${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p`,
+        `setparams=range=limited,${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p`,
         '-f',
         'rawvideo',
         '-pix_fmt',
@@ -5312,9 +5482,8 @@ export function buildRoiInpaintExtractPlan(params: {
     { name: 'hyb_keepV.png', pngBytes: encodeLosslessGray16Png(y12.keepV16, y12.cw, y12.ch) },
     { name: 'hyb_feath.png', pngBytes: encodeLosslessRgbaPng(matte.featherRgba, matte.padW, matte.padH) },
   ];
-  const rangeFix = streamRangeTag ? `,setparams=range=${streamRangeTag}` : '';
   const chains = [
-    `[0:v]${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p,setsar=1,split=2[rb][rs]`,
+    `[0:v]setparams=range=limited,${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p,setsar=1,split=2[rb][rs]`,
     `[rs]crop=w=${matte.padW}:h=${matte.padH}:x=${subX}:y=${subY}:exact=1,setsar=1,format=yuv420p12le,extractplanes=y+u+v[cy][cu][cv]`,
     '[1:v]setsar=1,format=gray12le[oy]',
     '[2:v]setsar=1,format=gray12le[ky]',
@@ -5328,7 +5497,7 @@ export function buildRoiInpaintExtractPlan(params: {
     '[su][ku]blend=all_mode=divide:eof_action=repeat[uu]',
     '[cv][ov]blend=all_mode=subtract:eof_action=repeat[sv]',
     '[sv][kv]blend=all_mode=divide:eof_action=repeat[uv]',
-    `[uy][uu][uv]mergeplanes=0x001020:yuv420p12le,format=yuv420p${rangeFix},format=yuva420p[py]`,
+    '[uy][uu][uv]mergeplanes=0x001020:yuv420p12le,format=yuv420p,format=yuva420p[py]',
     '[7:v]setsar=1,format=gray[fm]',
     '[py][fm]alphamerge[ov]',
     `[rb][ov]overlay=x=${subX}:y=${subY}:eof_action=pass,format=yuv420p[roi_out]`,
@@ -5399,19 +5568,26 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   const firstInpaint = activeRegions.find((c) => Boolean(c.inpaintOverlay))?.inpaintOverlay;
   const anyFullRange =
     streamProbe?.colorRange === 'pc' ||
+    streamProbe?.pixFmt?.startsWith('yuvj') ||
     activeRegions.some((c) => Boolean(c.matte?.isFullRange || c.inpaintOverlay?.isFullRange));
   const streamRangeTag: 'full' | 'limited' | null = anyFullRange
     ? 'full'
     : streamProbe?.colorRange === 'tv'
       ? 'limited'
       : null;
-  const mergeRangeSuffix = streamRangeTag ? `,setparams=range=${streamRangeTag}` : '';
 
-  // Frame-lock main stream when overlaying raw inpainted YUV ROI streams; keep native timestamps otherwise!
+  // CRITICAL (#103 P0 #2): Always place `setparams=range=limited` BEFORE `format=yuv420p`!
+  // Without it, FFmpeg `swscale` silently compresses full-range `yuvj420p` / `yuv420p(pc)` [0..255]
+  // down to TV [16..235] (whole-frame MAE ~8-9!), while with `setparams=range=limited` every
+  // internal filter operates on bit-exact raw integers (`MAE = 0.00`), and `setparams=range=full`
+  // + `-color_range pc` cleanly restores exact PC range metadata right at `[vout]`!
+  const mergeRangeSuffix = '';
   if (firstInpaint) {
-    filterChains.push(`[0:v]fps=fps=${firstInpaint.syncFps},format=yuv420p[v_init]`);
+    filterChains.push(
+      `[0:v]setparams=range=limited,fps=fps=${firstInpaint.syncFps},format=yuv420p[v_init]`
+    );
   } else {
-    filterChains.push('[0:v]format=yuv420p[v_init]');
+    filterChains.push('[0:v]setparams=range=limited,format=yuv420p[v_init]');
   }
   let currentVideoLabel = '[v_init]';
 
@@ -5433,12 +5609,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     // Case 0: Pre-computed Spatio-Temporal ROI Inpainted raw `yuv420p` stream (crisp, zero-smudge!)
     if (inpaintOverlay) {
       const { roi, rawInputName, syncFps, startOffsetSec, featherPngBytes } = inpaintOverlay;
-      const rawRangeArgs =
-        streamRangeTag === 'full'
-          ? ['-color_range', 'pc']
-          : streamRangeTag === 'limited'
-            ? ['-color_range', 'tv']
-            : [];
+      // Keep raw ROI stream untagged/limited inside the filtergraph to match `[v_init]` (0 swscale!)
       inputArgs.push(
         '-f',
         'rawvideo',
@@ -5448,7 +5619,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
         `${roi.roiW}x${roi.roiH}`,
         '-framerate',
         syncFps,
-        ...rawRangeArgs,
         '-i',
         rawInputName
       );
@@ -5461,7 +5631,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
 
       const ptsShift = startOffsetSec > 0.01 ? `,setpts=PTS+${fmtNum(startOffsetSec)}/TB` : '';
       filterChains.push(
-        `[${rawIdx}:v]setsar=1${ptsShift}${mergeRangeSuffix},format=yuva420p[py${i}]`
+        `[${rawIdx}:v]setsar=1${ptsShift},setparams=range=limited,format=yuva420p[py${i}]`
       );
       filterChains.push(`[${feathIdx}:v]setsar=1,format=gray[fm${i}]`);
       filterChains.push(`[py${i}][fm${i}]alphamerge[ov${i}]`);
@@ -5790,7 +5960,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     currentVideoLabel = nextLabel;
   }
 
-  // Optional Lossless-Style Edge Crop + Guaranteed H.264 Even Dimensions
+  // Optional Lossless-Style Edge Crop + Guaranteed H.264 Even Dimensions + Restore Output Color Range
   let postFilter = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
   if (cropRect && cropRect.enabled) {
     const cx = clamp(Math.round(cropRect.x), 0, Math.max(0, videoW - 16));
@@ -5798,6 +5968,9 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     const cw = Math.max(16, Math.floor(clamp(Math.round(cropRect.w), 16, videoW - cx) / 2) * 2);
     const ch = Math.max(16, Math.floor(clamp(Math.round(cropRect.h), 16, videoH - cy) / 2) * 2);
     postFilter = `crop=${cw}:${ch}:${cx}:${cy},pad=ceil(iw/2)*2:ceil(ih/2)*2`;
+  }
+  if (streamRangeTag === 'full') {
+    postFilter += ',setparams=range=full';
   }
 
   const finalVideoLabel = '[vout]';

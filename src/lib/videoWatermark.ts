@@ -418,13 +418,14 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
   if (safeEnd < duration - 0.15) {
     args.push('-t', span.toFixed(3));
   }
-  // Sample DIRECT planar `yuv420p` (1.5 B/px, ZERO RGB<->YUV matrix drift on untagged BT.601/BT.709/PC!)
+  // Sample DIRECT planar `yuv420p` with `setparams=range=limited` BEFORE `format=yuv420p` so
+  // full-range `yuvj420p` / `yuv420p(pc)` [0..255] streams are NEVER crushed to TV [16..235] by swscale!
   args.push(
     '-an',
     '-sn',
     '-dn',
     '-vf',
-    `fps=${fps.toFixed(5)},crop=${padW}:${padH}:${sx}:${sy}:exact=1,format=yuv420p`,
+    `setparams=range=limited,fps=${fps.toFixed(5)},crop=${padW}:${padH}:${sx}:${sy}:exact=1,format=yuv420p`,
     '-frames:v',
     String(targetCount),
     '-f',
@@ -548,13 +549,8 @@ export async function analyzeVideoRegionMatte(params: {
         const t = timestamps[i];
         await seekVideoTo(video, t, signal);
         const pos = interpolateRegionPosition(region, t, videoW, videoH);
-        let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
-        let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
-        // Match FFmpeg's even 2px chroma grid snapping on drifting trajectories (`2*floor(.../2)`)
-        if (isDrifting) {
-          sx = Math.floor(sx / 2) * 2;
-          sy = Math.floor(sy / 2) * 2;
-        }
+        const sx = Math.max(0, Math.min(videoW - padding.padW, Math.round(pos.x) - padding.padLeft));
+        const sy = Math.max(0, Math.min(videoH - padding.padH, Math.round(pos.y) - padding.padTop));
         ctx.clearRect(0, 0, padding.padW, padding.padH);
         ctx.drawImage(video, sx, sy, padding.padW, padding.padH, 0, 0, padding.padW, padding.padH);
         const img = ctx.getImageData(0, 0, padding.padW, padding.padH);
@@ -761,12 +757,8 @@ export async function renderSingleFrameBeforeAfter(params: {
       const cached = matteCache.get(reg.id);
       const padding = cached?.padding ?? computeRegionUniformPadding(reg, videoW, videoH, 10);
       const pos = interpolateRegionPosition(reg, currentTime, videoW, videoH);
-      let sx = Math.max(0, Math.min(videoW - padding.padW, pos.x - padding.padLeft));
-      let sy = Math.max(0, Math.min(videoH - padding.padH, pos.y - padding.padTop));
-      if (getSortedKeyframes(reg).length >= 2) {
-        sx = Math.floor(sx / 2) * 2;
-        sy = Math.floor(sy / 2) * 2;
-      }
+      const sx = Math.max(0, Math.min(videoW - padding.padW, Math.round(pos.x) - padding.padLeft));
+      const sy = Math.max(0, Math.min(videoH - padding.padH, Math.round(pos.y) - padding.padTop));
 
       const matte = cached?.matte;
       // For opaque/hybrid inpaint regions, provide the full context-padded ROI (48..84px margin)
