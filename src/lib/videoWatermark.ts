@@ -1109,8 +1109,9 @@ export async function exportCleanedVideo(params: {
 
         if (canUseDesktopChunked && bridge?.createNativeTempRoiFile) {
           // Electron Desktop: extract ROI to disk via zero-copy `runFFmpegTaskMedia`, stream in
-          // bounded <= 28 MB chunks via HTTP Range GET, inpaint each chunk with 16-frame overlap,
-          // and append valid frames straight to temp file via authenticated POST /__roi-append!
+          // bounded <= 32 MiB chunks (up to 900 frames so typical 5-30s clips run in ONE unified
+          // shot-aware pass with zero chunk seams), and crossfade multi-chunk overlaps safely when
+          // no shot cut falls across the boundary!
           const extracted = await runFFmpegTaskMedia({
             inputs: extractInputs,
             args: extractPlan.args,
@@ -1127,9 +1128,40 @@ export async function exportCleanedVideo(params: {
             const tempRoi = await bridge.createNativeTempRoiFile(cleanedRawName);
             tempRoiTokensToRelease.push(tempRoi.token);
 
-            const chunkFrames = Math.max(60, Math.min(420, Math.floor((28 * 1024 * 1024) / frameBytes)));
-            const overlap = totalFrames > chunkFrames ? 16 : 0;
+            const MAX_DESKTOP_ROI_CHUNK_BYTES = 32 * 1024 * 1024;
+            const maxFramesByRam = Math.max(24, Math.floor(MAX_DESKTOP_ROI_CHUNK_BYTES / frameBytes));
+            const singlePassCap = Math.min(900, maxFramesByRam);
+            const needsChunking = totalFrames > singlePassCap;
+            const overlap = needsChunking
+              ? Math.min(16, Math.max(4, Math.floor(maxFramesByRam / 6)))
+              : 0;
+            const crossfadeFrames = needsChunking ? Math.min(12, overlap) : 0;
+            const chunkFrames = needsChunking
+              ? Math.max(24, Math.min(900, maxFramesByRam - 2 * overlap))
+              : totalFrames;
             const localToken = bridge.localServerToken || '';
+
+            // Compute consecutive-frame exterior luma MAD (skipping masked watermark pixels)
+            // so we never crossfade across an actual shot cut inside a chunk overlap!
+            const computeExteriorLumaMad = (buf: Uint8Array, offA: number, offB: number): number => {
+              let sum = 0;
+              let cnt = 0;
+              const rw = roi.roiW;
+              const rh = roi.roiH;
+              for (let y = 0; y < rh; y += 2) {
+                const row = y * rw;
+                for (let x = 0; x < rw; x += 2) {
+                  const p = row + x;
+                  if (maskBin[p]) continue;
+                  sum += Math.abs(buf[offA + p] - buf[offB + p]);
+                  cnt++;
+                }
+              }
+              return cnt > 0 ? sum / cnt : 0;
+            };
+
+            let prevTailBuf: Uint8Array | null = null;
+            let prevTailCount = 0;
 
             for (let startF = 0; startF < totalFrames; startF += chunkFrames) {
               if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -1174,6 +1206,45 @@ export async function exportCleanedVideo(params: {
               if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
               const keepStartRel = startF - readStart;
               const keepEndRel = Math.min(actualCount, endF - readStart);
+
+              // Smooth 12-frame linear crossfade across multi-chunk seam when no shot cut lies in
+              // the overlap window (prevents any 1-frame texture pop on long continuous shots!)
+              if (prevTailBuf && prevTailCount > 0 && crossfadeFrames > 0 && keepStartRel >= 1) {
+                const blendCount = Math.min(crossfadeFrames, keepEndRel - keepStartRel, prevTailCount);
+                if (blendCount > 0) {
+                  let hasShotCut = false;
+                  for (let k = 0; k < blendCount; k++) {
+                    const fRel = keepStartRel + k;
+                    const mad = computeExteriorLumaMad(
+                      chunkBuf,
+                      (fRel - 1) * frameBytes,
+                      fRel * frameBytes
+                    );
+                    if (mad >= 14.0) {
+                      hasShotCut = true;
+                      break;
+                    }
+                  }
+                  if (!hasShotCut) {
+                    const den = blendCount + 1;
+                    const half = den >> 1;
+                    for (let k = 0; k < blendCount; k++) {
+                      const wNew = k + 1;
+                      const wOld = den - wNew;
+                      const prevOff = k * frameBytes;
+                      const curOff = (keepStartRel + k) * frameBytes;
+                      for (let b = 0; b < frameBytes; b++) {
+                        const pVal = prevTailBuf[prevOff + b];
+                        const cVal = chunkBuf[curOff + b];
+                        if (pVal !== cVal) {
+                          chunkBuf[curOff + b] = ((pVal * wOld + cVal * wNew + half) / den) | 0;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
               const validSlice = chunkBuf.subarray(keepStartRel * frameBytes, keepEndRel * frameBytes);
 
               const appendResp = await fetch(`/__roi-append/${encodeURIComponent(tempRoi.token)}`, {
@@ -1184,6 +1255,16 @@ export async function exportCleanedVideo(params: {
               });
               if (!appendResp.ok) {
                 throw new Error(`Failed to write cleaned ROI chunk (HTTP ${appendResp.status})`);
+              }
+
+              // Retain the next chunk's leading overlap frames (computed in this chunk) for crossfading
+              if (endF < totalFrames && crossfadeFrames > 0 && keepEndRel < actualCount) {
+                const tailEndRel = Math.min(actualCount, keepEndRel + crossfadeFrames);
+                prevTailCount = tailEndRel - keepEndRel;
+                prevTailBuf = chunkBuf.slice(keepEndRel * frameBytes, tailEndRel * frameBytes);
+              } else {
+                prevTailBuf = null;
+                prevTailCount = 0;
               }
             }
 
