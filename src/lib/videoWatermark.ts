@@ -285,13 +285,63 @@ function extractCoreAndFeatherU8(matte: VideoWatermarkMatteResult): {
   return { coreBin, featherU8 };
 }
 
+function dilateBinaryMaskRoi(mask: Uint8Array, w: number, h: number, radius: number): Uint8Array {
+  if (radius <= 0) return mask.slice();
+  const n = w * h;
+  const tmp = new Uint8Array(n);
+  const out = new Uint8Array(n);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let cnt = 0;
+    const initEnd = Math.min(w - 1, radius);
+    for (let x = 0; x <= initEnd; x++) {
+      if (mask[row + x]) cnt++;
+    }
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = cnt > 0 ? 1 : 0;
+      const addX = x + radius + 1;
+      const subX = x - radius;
+      if (addX < w && mask[row + addX]) cnt++;
+      if (subX >= 0 && mask[row + subX]) cnt--;
+    }
+  }
+
+  const colCnt = new Int32Array(w);
+  const initYEnd = Math.min(h - 1, radius);
+  for (let y = 0; y <= initYEnd; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (tmp[row + x]) colCnt[x]++;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const addY = y + radius + 1;
+    const subY = y - radius;
+    const addRow = addY < h ? addY * w : -1;
+    const subRow = subY >= 0 ? subY * w : -1;
+    for (let x = 0; x < w; x++) {
+      out[row + x] = colCnt[x] > 0 ? 1 : 0;
+      if (addRow >= 0 && tmp[addRow + x]) colCnt[x]++;
+      if (subRow >= 0 && tmp[subRow + x]) colCnt[x]--;
+    }
+  }
+  return out;
+}
+
 /**
  * Projects a region's tight core mask + feather map into the generous context-padded inpaint ROI,
  * and builds the lossless RGBA feather PNG used by FFmpeg `alphamerge` + `overlay`.
- * Ensures complete 2x2 chroma-block alpha coverage around masked pixels (zero 4:2:0 border bleed)
- * and unions the unblended translucent skirt when `matte.effectiveStrategy === 'hybrid'`.
+ *
+ * Sets `compositeAlpha = 255` over `maskBin` dilated by +3px and snapped to full 2x2 4:2:0 chroma
+ * blocks (with a clean 1px transition at +4px) so EVERY `extDist=1..2` ringing pixel and every
+ * `cExtDist=1` chroma block repaired by `inpaintVideoRoiYuv420Chunk` composites at 100% strength!
+ * Untouched pixels outside the repaired area in `cleaned_roi.yuv` are already bit-identical to the
+ * input video, so full-strength alpha over the +3px chroma-snapped halo has zero exterior cost.
+ * Unions the unblended translucent skirt when `matte.effectiveStrategy === 'hybrid'`.
  */
-function buildRoiInpaintMasksAndFeatherPng(
+export function buildRoiInpaintMasksAndFeatherPng(
   matte: VideoWatermarkMatteResult,
   matteSrcX: number,
   matteSrcY: number,
@@ -312,31 +362,65 @@ function buildRoiInpaintMasksAndFeatherPng(
     roi
   );
 
-  const rn = roi.roiW * roi.roiH;
+  const rw = roi.roiW;
+  const rh = roi.roiH;
+  const rn = rw * rh;
   const compositeAlpha = new Uint8Array(rn);
   for (let i = 0; i < rn; i++) {
     compositeAlpha[i] = mapped.maskBin[i] ? 255 : mapped.featherMap[i];
   }
 
-  // Ensure every 2x2 4:2:0 chroma block touching `maskBin` composites cleanly with alpha=255
-  // (outside `maskBin`, cleaned_roi preserves exact original luma while allowing clean updated U/V!).
-  const cw = roi.roiW >> 1;
-  const ch = roi.roiH >> 1;
+  // Dilate `maskBin` by +3px and snap to full 2x2 4:2:0 chroma blocks so 100% of `maskBin`,
+  // `extDist=1..2` ringing repairs, and `cExtDist=1` chroma-block repairs composite with alpha=255!
+  const dil3 = dilateBinaryMaskRoi(mapped.maskBin, rw, rh, 3);
+  const solid2x2 = new Uint8Array(rn);
+  const cw = rw >> 1;
+  const ch = rh >> 1;
   for (let uy = 0; uy < ch; uy++) {
-    const r0 = (uy << 1) * roi.roiW;
-    const r1 = r0 + roi.roiW;
+    const r0 = (uy << 1) * rw;
+    const r1 = r0 + rw;
     for (let ux = 0; ux < cw; ux++) {
       const x0 = ux << 1;
       if (
-        mapped.maskBin[r0 + x0] ||
-        mapped.maskBin[r0 + x0 + 1] ||
-        mapped.maskBin[r1 + x0] ||
-        mapped.maskBin[r1 + x0 + 1]
+        dil3[r0 + x0] ||
+        dil3[r0 + x0 + 1] ||
+        dil3[r1 + x0] ||
+        dil3[r1 + x0 + 1]
       ) {
+        solid2x2[r0 + x0] = 1;
+        solid2x2[r0 + x0 + 1] = 1;
+        solid2x2[r1 + x0] = 1;
+        solid2x2[r1 + x0 + 1] = 1;
         compositeAlpha[r0 + x0] = 255;
         compositeAlpha[r0 + x0 + 1] = 255;
         compositeAlpha[r1 + x0] = 255;
         compositeAlpha[r1 + x0 + 1] = 255;
+      }
+    }
+  }
+
+  // Clean 1px soft transition ring at +4px (immediately outside `solid2x2`)
+  for (let y = 0; y < rh; y++) {
+    const row = y * rw;
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y + 1 < rh ? y + 1 : rh - 1;
+    for (let x = 0; x < rw; x++) {
+      const idx = row + x;
+      if (solid2x2[idx]) continue;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < rw ? x + 1 : rw - 1;
+      let adj = false;
+      for (let ny = y0; ny <= y1 && !adj; ny++) {
+        const nRow = ny * rw;
+        for (let nx = x0; nx <= x1; nx++) {
+          if (solid2x2[nRow + nx]) {
+            adj = true;
+            break;
+          }
+        }
+      }
+      if (adj && compositeAlpha[idx] < 128) {
+        compositeAlpha[idx] = 128;
       }
     }
   }
@@ -347,12 +431,12 @@ function buildRoiInpaintMasksAndFeatherPng(
     const offY = matteSrcY - roi.roiY;
     for (let y = 0; y < matte.padH; y++) {
       const dy = offY + y;
-      if (dy < 0 || dy >= roi.roiH) continue;
+      if (dy < 0 || dy >= rh) continue;
       const srcRow = y * matte.padW;
-      const dstRow = dy * roi.roiW;
+      const dstRow = dy * rw;
       for (let x = 0; x < matte.padW; x++) {
         const dx = offX + x;
-        if (dx < 0 || dx >= roi.roiW) continue;
+        if (dx < 0 || dx >= rw) continue;
         const fv = matte.featherRgba[(srcRow + x) << 2];
         if (fv > compositeAlpha[dstRow + dx]) compositeAlpha[dstRow + dx] = fv;
       }
@@ -372,7 +456,7 @@ function buildRoiInpaintMasksAndFeatherPng(
   return {
     maskBin: mapped.maskBin,
     featherMap: mapped.featherMap,
-    featherPngBytes: encodeLosslessRgbaPng(featherRgba, roi.roiW, roi.roiH),
+    featherPngBytes: encodeLosslessRgbaPng(featherRgba, rw, rh),
   };
 }
 
@@ -1019,7 +1103,9 @@ export async function exportCleanedVideo(params: {
       c.region.mode !== 'delogo' &&
       c.matte &&
       c.matte.hasCoreMask &&
-      (c.matte.effectiveStrategy === 'inpaint' || c.matte.effectiveStrategy === 'hybrid')
+      (c.matte.effectiveStrategy === 'inpaint' ||
+        c.matte.effectiveStrategy === 'hybrid' ||
+        c.matte.effectiveStrategy === 'silhouette')
     ) {
       inpaintIndices.push(i);
     }

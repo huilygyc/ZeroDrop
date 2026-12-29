@@ -3976,12 +3976,16 @@ export function estimateVideoWatermarkMatte(
   let yuv12: VideoWatermarkMatteResult['yuv12'];
 
   /**
-   * Razor-sharp tight opaque core mask builder (#97 #1 & #4):
-   *  - Gates strictly on Pass-2 `estAlphaY` + `varDrop` when background motion exists, preserving
-   *    100% of clean concave valleys (`W` V-valley, `O/A/B` holes, inter-letter gaps)!
-   *  - Expands at most 1px ONLY onto boundary pixels with real luma/chroma residual (`estAlphaY`,
-   *    `medAbsResY`, or 4:2:0 `medAbsResC` bleed) — NEVER blindly dilates into clean valleys!
-   *  - Preserves video-border-touching pixels cleanly (`padLeft/Top/Right/Bottom === 0`).
+   * Halo-complete tight opaque core mask builder:
+   *  - Gates seeds strictly on Pass-2 `estAlphaY` + `varDrop` when background motion exists.
+   *  - Expands cleanly by +1px around solid opaque core pixels (covering 1px AA, H.264 Gibbs
+   *    ringing, and 4:2:0 chroma halo) and +2px specifically on outer boundary pixels where
+   *    persistent temporal residual (`|medResY| >= 1.2 || |medResC| >= 1.5`) or 4:2:0 chroma
+   *    bleed persists, while strictly protecting deep clean interior concave valleys
+   *    (`coreDist >= 2` with `|medResY| < 1.0 && |medResC| < 1.2`) so masks never bloat into bricks.
+   *  - Allows halo expansion up to 2px beyond `scanMin..scanMax` inside the uniform padding ring
+   *    so tight user boxes never clip the watermark's ringing halo, while preserving video-border
+   *    pixels cleanly (`padLeft/Top/Right/Bottom === 0`).
    */
   const populateTightCoreMask = () => {
     coreMaskBin.fill(0);
@@ -3994,6 +3998,10 @@ export function estimateVideoWatermarkMatte(
     const allowTop = padding.padTop === 0 ? 0 : Math.max(1, scanMinY);
     const allowRight = padding.padRight === 0 ? w : Math.min(w - 1, scanMaxX);
     const allowBottom = padding.padBottom === 0 ? h : Math.min(h - 1, scanMaxY);
+    const haloLeft = padding.padLeft === 0 ? 0 : Math.max(1, scanMinX - 2);
+    const haloTop = padding.padTop === 0 ? 0 : Math.max(1, scanMinY - 2);
+    const haloRight = padding.padRight === 0 ? w : Math.min(w - 1, scanMaxX + 2);
+    const haloBottom = padding.padBottom === 0 ? h : Math.min(h - 1, scanMaxY + 2);
     const rangeScaleM = ySpan / 219;
 
     let tightSeed: Uint8Array = new Uint8Array(n);
@@ -4135,12 +4143,284 @@ export function estimateVideoWatermarkMatte(
       }
     }
 
-    hasCoreMask = false;
-    for (let y = allowTop; y < allowBottom; y++) {
+    // Halo-complete expansion for opaque/silhouette regions:
+    //  Step A (+1px): Cleanly cover immediate 8-connected AA / H.264 Gibbs-ringing / 4:2:0 chroma rim
+    //    around all solid opaque core pixels (within safe `haloLeft..haloBottom` bounds so tight
+    //    user boxes never slice off the 1px halo!).
+    const halo1 = new Uint8Array(refined);
+    for (let y = haloTop; y < haloBottom; y++) {
       const row = y * w;
-      for (let x = allowLeft; x < allowRight; x++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < h ? y + 1 : h - 1;
+      for (let x = haloLeft; x < haloRight; x++) {
         const idx = row + x;
-        if (refined[idx]) {
+        if (refined[idx]) continue;
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x + 1 < w ? x + 1 : w - 1;
+        let touchRef = false;
+        for (let ny = y0; ny <= y1 && !touchRef; ny++) {
+          const nRow = ny * w;
+          for (let nx = x0; nx <= x1; nx++) {
+            if (refined[nRow + nx]) {
+              touchRef = true;
+              break;
+            }
+          }
+        }
+        if (touchRef) halo1[idx] = 1;
+      }
+    }
+
+    //  Step B (+2px): Selectively include outer boundary pixels at `coreDist === 2` ONLY where
+    //    persistent temporal luma/chroma residual (`|medResY| >= 1.2 || |medResC| >= 1.5`) or
+    //    4:2:0 chroma bleed persists, while strictly protecting deep clean interior concave
+    //    valleys (`coreDist >= 2` with `|medResY| < 1.0 && |medResC| < 1.2`)!
+    //    Uses local outward-normal linear prediction `I(p) - (2*I(o1) - I(o2))` across the N
+    //    sampled frames so scene curvature / smooth shading gradients NEVER cause false-positive
+    //    harmonic bloat on textured backgrounds!
+    const haloFinal = new Uint8Array(halo1);
+    if (useTemporalGate) {
+      const dist2Cand = new Uint8Array(n);
+      for (let y = haloTop; y < haloBottom; y++) {
+        const row = y * w;
+        const y0 = y > 0 ? y - 1 : 0;
+        const y1 = y + 1 < h ? y + 1 : h - 1;
+        for (let x = haloLeft; x < haloRight; x++) {
+          const idx = row + x;
+          if (halo1[idx]) continue;
+          const x0 = x > 0 ? x - 1 : 0;
+          const x1 = x + 1 < w ? x + 1 : w - 1;
+          let touch1 = false;
+          for (let ny = y0; ny <= y1 && !touch1; ny++) {
+            const nRow = ny * w;
+            for (let nx = x0; nx <= x1; nx++) {
+              if (halo1[nRow + nx]) {
+                touch1 = true;
+                break;
+              }
+            }
+          }
+          if (touch1) dist2Cand[idx] = 1;
+        }
+      }
+
+      // Chroma blocks occupied by `refined` and `halo1` (for local outward-normal chroma bleed check)
+      const cRefined = new Uint8Array(cn);
+      const cHalo1 = new Uint8Array(cn);
+      for (let uy = 0; uy < ch; uy++) {
+        const r0 = (uy << 1) * w;
+        const r1 = r0 + w;
+        const cRow = uy * cw;
+        for (let ux = 0; ux < cw; ux++) {
+          const x0 = ux << 1;
+          if (
+            refined[r0 + x0] ||
+            refined[r0 + x0 + 1] ||
+            refined[r1 + x0] ||
+            refined[r1 + x0 + 1]
+          ) {
+            cRefined[cRow + ux] = 1;
+          }
+          if (
+            halo1[r0 + x0] ||
+            halo1[r0 + x0 + 1] ||
+            halo1[r1 + x0] ||
+            halo1[r1 + x0 + 1]
+          ) {
+            cHalo1[cRow + ux] = 1;
+          }
+        }
+      }
+
+      // Cache outward-normal chroma residuals per chroma block
+      const extResC = new Float32Array(cn).fill(-1);
+      const tmpResBuf = new Float32Array(N);
+      const resYThresh = 1.2 * rangeScaleM;
+      const cleanYFloor = 1.0 * rangeScaleM;
+      const resCThresh = 1.5;
+      const cleanCFloor = 1.2;
+      const dirs8: ReadonlyArray<readonly [number, number]> = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+        [1, 1],
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+      ];
+      const dirs4: ReadonlyArray<readonly [number, number]> = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+
+      const isBracketedConcaveValley = (x: number, y: number): boolean => {
+        // Check if opposing sides within 2..6px along horizontal or vertical axes hit `refined`
+        let hitL = false;
+        let hitR = false;
+        const lx0 = Math.max(0, x - 6);
+        const rx1 = Math.min(w - 1, x + 6);
+        const row = y * w;
+        for (let nx = x - 2; nx >= lx0; nx--) {
+          if (refined[row + nx]) {
+            hitL = true;
+            break;
+          }
+        }
+        if (hitL) {
+          for (let nx = x + 2; nx <= rx1; nx++) {
+            if (refined[row + nx]) {
+              hitR = true;
+              break;
+            }
+          }
+          if (hitR) return true;
+        }
+        let hitU = false;
+        let hitD = false;
+        const uy0 = Math.max(0, y - 6);
+        const dy1 = Math.min(h - 1, y + 6);
+        for (let ny = y - 2; ny >= uy0; ny--) {
+          if (refined[ny * w + x]) {
+            hitU = true;
+            break;
+          }
+        }
+        if (hitU) {
+          for (let ny = y + 2; ny <= dy1; ny++) {
+            if (refined[ny * w + x]) {
+              hitD = true;
+              break;
+            }
+          }
+          if (hitD) return true;
+        }
+        return false;
+      };
+
+      for (let y = haloTop; y < haloBottom; y++) {
+        const row = y * w;
+        const uy = Math.min(ch - 1, y >> 1);
+        const cRow = uy * cw;
+        for (let x = haloLeft; x < haloRight; x++) {
+          const idx = row + x;
+          if (!dist2Cand[idx]) continue;
+
+          // 1) Local outward-normal linear-predicted temporal luma residual `|medResY|`
+          let yPredSum = 0;
+          let yPredCnt = 0;
+          for (let di = 0; di < dirs8.length; di++) {
+            const dx = dirs8[di][0];
+            const dy = dirs8[di][1];
+            const ix = x - dx;
+            const iy = y - dy;
+            const ox1 = x + dx;
+            const oy1 = y + dy;
+            const ox2 = x + dx * 2;
+            const oy2 = y + dy * 2;
+            if (
+              ix < 0 ||
+              ix >= w ||
+              iy < 0 ||
+              iy >= h ||
+              ox2 < 0 ||
+              ox2 >= w ||
+              oy2 < 0 ||
+              oy2 >= h
+            ) {
+              continue;
+            }
+            const iIn = iy * w + ix;
+            const iO1 = oy1 * w + ox1;
+            const iO2 = oy2 * w + ox2;
+            if (halo1[iIn] && !halo1[iO1] && !dist2Cand[iO1] && !halo1[iO2] && !dist2Cand[iO2]) {
+              for (let k = 0; k < N; k++) {
+                const yf = yFrames[k];
+                tmpResBuf[k] = yf[idx] - (2 * yf[iO1] - yf[iO2]);
+              }
+              yPredSum += medianOfArray(tmpResBuf, N);
+              yPredCnt++;
+            }
+          }
+          const absResY = yPredCnt > 0 ? Math.abs(yPredSum / yPredCnt) : 0;
+
+          // 2) Local outward-normal linear-predicted temporal chroma residual `|medResC|`
+          const ux = Math.min(cw - 1, x >> 1);
+          const cidx = cRow + ux;
+          let absResC = extResC[cidx];
+          if (absResC < 0) {
+            let cUSum = 0;
+            let cVSum = 0;
+            let cCnt = 0;
+            if (!cRefined[cidx]) {
+              for (let di = 0; di < dirs4.length; di++) {
+                const dx = dirs4[di][0];
+                const dy = dirs4[di][1];
+                const ix = ux - dx;
+                const iy = uy - dy;
+                const ox1 = ux + dx;
+                const oy1 = uy + dy;
+                const ox2 = ux + dx * 2;
+                const oy2 = uy + dy * 2;
+                if (
+                  ix < 0 ||
+                  ix >= cw ||
+                  iy < 0 ||
+                  iy >= ch ||
+                  ox2 < 0 ||
+                  ox2 >= cw ||
+                  oy2 < 0 ||
+                  oy2 >= ch
+                ) {
+                  continue;
+                }
+                const cIn = iy * cw + ix;
+                const cO1 = oy1 * cw + ox1;
+                const cO2 = oy2 * cw + ox2;
+                if ((cRefined[cIn] || cHalo1[cIn]) && !cHalo1[cO1] && !cHalo1[cO2]) {
+                  for (let k = 0; k < N; k++) {
+                    const uf = uFrames[k];
+                    tmpResBuf[k] = uf[cidx] - (2 * uf[cO1] - uf[cO2]);
+                  }
+                  cUSum += medianOfArray(tmpResBuf, N);
+                  for (let k = 0; k < N; k++) {
+                    const vf = vFrames[k];
+                    tmpResBuf[k] = vf[cidx] - (2 * vf[cO1] - vf[cO2]);
+                  }
+                  cVSum += medianOfArray(tmpResBuf, N);
+                  cCnt++;
+                }
+              }
+            }
+            absResC =
+              cCnt > 0 ? Math.max(Math.abs(cUSum / cCnt), Math.abs(cVSum / cCnt)) : 0;
+            extResC[cidx] = absResC;
+          }
+
+          // Strict clean-valley protection (`coreDist >= 2` with tiny luma & chroma residual)
+          if (absResY < cleanYFloor && absResC < cleanCFloor) continue;
+
+          // Deep interior concave valleys require a stronger persistent residual so noise
+          // never floods clean V-valleys or letter holes (`O`/`A`/`B`/`W`).
+          if (isBracketedConcaveValley(x, y)) {
+            if (absResY >= 2.2 * rangeScaleM || absResC >= 2.2) {
+              haloFinal[idx] = 1;
+            }
+          } else if (absResY >= resYThresh || absResC >= resCThresh) {
+            haloFinal[idx] = 1;
+          }
+        }
+      }
+    }
+
+    hasCoreMask = false;
+    for (let y = haloTop; y < haloBottom; y++) {
+      const row = y * w;
+      for (let x = haloLeft; x < haloRight; x++) {
+        const idx = row + x;
+        if (haloFinal[idx]) {
           coreMaskBin[idx] = 1;
           featherFloat[idx] = 1;
           hasCoreMask = true;
@@ -4387,10 +4667,11 @@ export function estimateVideoWatermarkMatte(
     }
   } else {
     const smoothFeather = blurFloat2D(featherFloat, w, h, 1);
-    const fMinX = padding.padLeft === 0 ? 0 : Math.max(1, innerX - 2);
-    const fMinY = padding.padTop === 0 ? 0 : Math.max(1, innerY - 2);
-    const fMaxX = padding.padRight === 0 ? w : Math.min(w - 1, innerX + innerW + 2);
-    const fMaxY = padding.padBottom === 0 ? h : Math.min(h - 1, innerY + innerH + 2);
+    const fPad = effectiveStrategy === 'inpaint' || effectiveStrategy === 'silhouette' ? 4 : 2;
+    const fMinX = padding.padLeft === 0 ? 0 : Math.max(1, innerX - fPad);
+    const fMinY = padding.padTop === 0 ? 0 : Math.max(1, innerY - fPad);
+    const fMaxX = padding.padRight === 0 ? w : Math.min(w - 1, innerX + innerW + fPad);
+    const fMaxY = padding.padBottom === 0 ? h : Math.min(h - 1, innerY + innerH + fPad);
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
