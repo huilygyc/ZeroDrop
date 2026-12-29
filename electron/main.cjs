@@ -209,11 +209,13 @@ const activeFFmpegJobs = new Map();
 const canceledFFmpegTasks = new Set();
 const nativeFFmpegStagingDirs = new Map();
 const nativeFFmpegOutputs = new Map();
+const nativeTempRoiFiles = new Map();
 const openFileTokens = new Map();
 const inFlightDownloadPaths = new Set();
 const activeBatchSaveDirs = new Map();
 const MAX_CACHED_FFMPEG_OUTPUTS = 10;
 const MAX_FFMPEG_STAGING_DIRS = 16;
+const MAX_TEMP_ROI_FILES = 16;
 const FFMPEG_STAGING_TTL_MS = 30 * 60 * 1000;
 const MAX_FFMPEG_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB cap per staged file
 
@@ -270,6 +272,29 @@ function releaseFFmpegOutputToken(token) {
   safeRemoveDir(entry.tempDir);
 }
 
+function releaseTempRoiToken(token) {
+  if (!token) return;
+  const entry = nativeTempRoiFiles.get(token);
+  if (!entry) return;
+  nativeTempRoiFiles.delete(token);
+  safeRemoveDir(entry.tempDir);
+}
+
+function pruneStaleTempRoiFiles() {
+  const cutoff = Date.now() - FFMPEG_STAGING_TTL_MS;
+  for (const [token, entry] of nativeTempRoiFiles.entries()) {
+    if (!entry || entry.createdAt < cutoff) {
+      nativeTempRoiFiles.delete(token);
+      if (entry?.tempDir) safeRemoveDir(entry.tempDir);
+    }
+  }
+  while (nativeTempRoiFiles.size >= MAX_TEMP_ROI_FILES) {
+    const oldestKey = nativeTempRoiFiles.keys().next().value;
+    if (!oldestKey) break;
+    releaseTempRoiToken(oldestKey);
+  }
+}
+
 function cleanupAllFFmpegTempDirs() {
   for (const entry of nativeFFmpegStagingDirs.values()) {
     if (entry?.dir) safeRemoveDir(entry.dir);
@@ -277,6 +302,8 @@ function cleanupAllFFmpegTempDirs() {
   nativeFFmpegStagingDirs.clear();
   for (const entry of nativeFFmpegOutputs.values()) safeRemoveDir(entry.tempDir);
   nativeFFmpegOutputs.clear();
+  for (const entry of nativeTempRoiFiles.values()) safeRemoveDir(entry.tempDir);
+  nativeTempRoiFiles.clear();
 }
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -547,6 +574,98 @@ function parseFFmpegTimeSeconds(str) {
   const m = str.match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
   if (!m) return null;
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+function formatStandardFpsExpr(fps) {
+  if (!Number.isFinite(fps) || fps <= 0.5 || fps > 240) return '30';
+  if (Math.abs(fps - 23.976) < 0.015) return '24000/1001';
+  if (Math.abs(fps - 29.97) < 0.015) return '30000/1001';
+  if (Math.abs(fps - 59.94) < 0.025) return '60000/1001';
+  const rounded = Math.round(fps);
+  if (Math.abs(fps - rounded) < 0.02) return String(rounded);
+  return fps.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function parseVideoStreamProbe(stderrText) {
+  const text = String(stderrText || '');
+  const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/);
+  const duration = durMatch ? parseFFmpegTimeSeconds(durMatch[1]) || 0 : 0;
+
+  const streamMatch = text.match(/Stream\s+#0:\d+[^\r\n]*?:\s*Video:\s*([^\r\n]+)/i);
+  if (!streamMatch) return null;
+  const line = streamMatch[1];
+
+  // Dimensions: look for `1280x720` (avoid matching `0x1` or hex tags)
+  const dimMatch = line.match(/,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[|$)/);
+  const width = dimMatch ? Number(dimMatch[1]) : 0;
+  const height = dimMatch ? Number(dimMatch[2]) : 0;
+
+  const fpsMatch = line.match(/,\s*([\d.]+)\s*fps\b/i);
+  const tbrMatch = line.match(/,\s*([\d.]+)\s*tbr\b/i);
+  const rawFps = fpsMatch ? Number(fpsMatch[1]) : 0;
+  const rawTbr = tbrMatch ? Number(tbrMatch[1]) : 0;
+  const fps =
+    Number.isFinite(rawFps) && rawFps >= 1 && rawFps <= 240
+      ? rawFps
+      : Number.isFinite(rawTbr) && rawTbr >= 1 && rawTbr <= 240
+        ? rawTbr
+        : 30;
+  const isVfr =
+    Number.isFinite(rawFps) &&
+    Number.isFinite(rawTbr) &&
+    rawFps >= 1 &&
+    rawTbr >= 1 &&
+    Math.abs(rawFps - rawTbr) / Math.max(rawFps, rawTbr) > 0.02;
+
+  // Pixel format & parenthesized color info, e.g.:
+  //   yuv420p(tv, smpte170m/bt709/iec61966-2-1, progressive)
+  //   yuvj420p(pc, bt470bg/unknown/unknown)
+  //   yuv420p(progressive)
+  const pixMatch = line.match(/,\s*(yuv[a-z0-9_]*|nv12|gbrp[a-z0-9_]*|rgb[a-z0-9_]*)(?:\(([^)]*)\))?/i);
+  const pixFmt = pixMatch ? pixMatch[1].toLowerCase() : 'yuv420p';
+  const pixMeta = pixMatch && pixMatch[2] ? pixMatch[2].toLowerCase() : '';
+
+  let colorRange = 'unknown';
+  if (pixFmt.startsWith('yuvj') || /\bpc\b/.test(pixMeta)) {
+    colorRange = 'pc';
+  } else if (/\btv\b/.test(pixMeta)) {
+    colorRange = 'tv';
+  }
+
+  let colorSpace = 'unknown';
+  let colorPrimaries = '';
+  let colorTrc = '';
+  const tripleMatch = pixMeta.match(
+    /\b(bt709|bt470bg|smpte170m|bt2020nc|bt2020c|bt2020|fcc|smpte240m|unknown)\/([a-z0-9_-]+)\/([a-z0-9_-]+)/
+  );
+  if (tripleMatch) {
+    const sp = tripleMatch[1];
+    if (sp === 'bt709') colorSpace = 'bt709';
+    else if (sp === 'bt470bg' || sp === 'smpte170m') colorSpace = 'bt601';
+    else if (sp.startsWith('bt2020')) colorSpace = 'bt2020';
+    colorPrimaries = tripleMatch[2] !== 'unknown' ? tripleMatch[2] : '';
+    colorTrc = tripleMatch[3] !== 'unknown' ? tripleMatch[3] : '';
+  } else if (/\bbt709\b/.test(pixMeta)) {
+    colorSpace = 'bt709';
+  } else if (/\b(bt470bg|smpte170m|bt601)\b/.test(pixMeta)) {
+    colorSpace = 'bt601';
+  } else if (/\bbt2020/.test(pixMeta)) {
+    colorSpace = 'bt2020';
+  }
+
+  return {
+    width,
+    height,
+    duration,
+    fps,
+    fpsExpr: formatStandardFpsExpr(fps),
+    isVfr,
+    pixFmt,
+    colorRange,
+    colorSpace,
+    colorPrimaries,
+    colorTrc,
+  };
 }
 
 let cachedHwCapsPromise = null;
@@ -1002,6 +1121,51 @@ function startLocalServer() {
             finished = true;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end('{"ok":true}');
+          });
+          req.pipe(ws);
+          return;
+        }
+
+        // Authenticated zero-copy HTTP streaming append for chunked spatio-temporal ROI YUV files
+        if (req.method === 'POST' && pathname.startsWith('/__roi-append/')) {
+          if (!hasValidServerToken(req)) {
+            res.writeHead(403);
+            res.end('Forbidden');
+            return;
+          }
+          const token = path.basename(pathname.slice('/__roi-append/'.length));
+          const entry = nativeTempRoiFiles.get(token);
+          if (!entry || !fs.existsSync(entry.tempDir)) {
+            res.writeHead(404);
+            res.end('ROI temp session not found');
+            return;
+          }
+          entry.createdAt = Date.now();
+          const ws = fs.createWriteStream(entry.filePath, { flags: 'a' });
+          let finished = false;
+          const fail = (err, statusCode = 500) => {
+            if (finished) return;
+            finished = true;
+            req.unpipe(ws);
+            if (!ws.destroyed) ws.destroy();
+            if (!res.headersSent) res.writeHead(statusCode);
+            if (!res.writableEnded) res.end(String(err || 'ROI append failed'));
+          };
+          req.on('data', (chunk) => {
+            entry.writtenBytes += chunk.length;
+            if (entry.writtenBytes > MAX_FFMPEG_UPLOAD_BYTES) {
+              fail('ROI stream exceeds maximum size limit', 413);
+              req.destroy();
+            }
+          });
+          req.on('error', (err) => fail(err));
+          req.on('aborted', () => fail('ROI append aborted', 499));
+          ws.on('error', (err) => fail(err));
+          ws.on('finish', () => {
+            if (finished) return;
+            finished = true;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, writtenBytes: entry.writtenBytes }));
           });
           req.pipe(ws);
           return;
@@ -1891,6 +2055,52 @@ function registerIpcHandlers() {
     assertTrusted(event);
     if (typeof token === 'string') {
       releaseFFmpegOutputToken(token);
+    }
+  });
+
+  ipcMain.handle('zerodrop:ffmpeg:probe', async (event, sourcePath) => {
+    assertTrusted(event);
+    const ffmpegBin = resolveNativeFFmpegPath();
+    if (!ffmpegBin || typeof sourcePath !== 'string' || !sourcePath || !fs.existsSync(sourcePath)) {
+      return null;
+    }
+    return new Promise((resolve) => {
+      execFile(
+        ffmpegBin,
+        ['-hide_banner', '-i', sourcePath],
+        { windowsHide: true, timeout: 6000, maxBuffer: 1024 * 1024 },
+        (_err, _stdout, stderr) => {
+          try {
+            resolve(parseVideoStreamProbe(stderr || ''));
+          } catch {
+            resolve(null);
+          }
+        }
+      );
+    });
+  });
+
+  ipcMain.handle('zerodrop:ffmpeg:create-temp-roi', (event, filename) => {
+    assertTrusted(event);
+    pruneStaleTempRoiFiles();
+    const safeName = sanitizeOutputFilename(filename || 'cleaned_roi.yuv', '', 'cleaned_roi.yuv');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zerodrop-roi-'));
+    const filePath = path.join(tempDir, safeName);
+    fs.writeFileSync(filePath, Buffer.alloc(0));
+    const token = `roi-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+    nativeTempRoiFiles.set(token, {
+      filePath,
+      tempDir,
+      writtenBytes: 0,
+      createdAt: Date.now(),
+    });
+    return { token, filePath };
+  });
+
+  ipcMain.handle('zerodrop:ffmpeg:release-temp-roi', (event, token) => {
+    assertTrusted(event);
+    if (typeof token === 'string') {
+      releaseTempRoiToken(token);
     }
   });
 

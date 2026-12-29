@@ -118,6 +118,32 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+function computeFittedVideoRect(
+  boxW: number,
+  boxH: number,
+  videoW: number,
+  videoH: number
+): { left: number; top: number; width: number; height: number } | null {
+  if (boxW <= 0 || boxH <= 0 || videoW <= 0 || videoH <= 0) return null;
+  const videoAspect = videoW / videoH;
+  const boxAspect = boxW / boxH;
+  let width = boxW;
+  let height = boxH;
+  if (boxAspect > videoAspect) {
+    height = boxH;
+    width = height * videoAspect;
+  } else {
+    width = boxW;
+    height = width / videoAspect;
+  }
+  return {
+    left: (boxW - width) * 0.5,
+    top: (boxH - height) * 0.5,
+    width,
+    height,
+  };
+}
+
 let nextRegionSeq = 1;
 function makeRegionId(): string {
   return `vr-${Date.now().toString(36)}-${nextRegionSeq++}`;
@@ -162,10 +188,12 @@ export default function VideoWatermarkPanel({
     Record<
       string,
       {
-        strategy: 'unblend' | 'hybrid' | 'silhouette' | 'delogo';
+        strategy: 'unblend' | 'hybrid' | 'inpaint' | 'silhouette' | 'delogo';
         strokeCoverage: number;
         translucentFraction: number;
         meanAlpha: number;
+        warningLowCoverage?: boolean;
+        activeFrameRatio?: number;
       }
     >
   >({});
@@ -180,7 +208,9 @@ export default function VideoWatermarkPanel({
   const [desktopCaps, setDesktopCaps] = useState<DesktopFFmpegCapabilities | null>(null);
   const [encoderChoice, setEncoderChoice] = useState<EncoderChoice>('cpu');
   const [exporting, setExporting] = useState(false);
-  const [exportStage, setExportStage] = useState<'analyzing' | 'loading-ffmpeg' | 'encoding'>('analyzing');
+  const [exportStage, setExportStage] = useState<
+    'analyzing' | 'inpainting' | 'loading-ffmpeg' | 'encoding'
+  >('analyzing');
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStats, setExportStats] = useState<DesktopFFmpegProgressStats | null>(null);
   const [resultMedia, setResultMedia] = useState<FFmpegMediaResult | null>(null);
@@ -189,8 +219,14 @@ export default function VideoWatermarkPanel({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Interactive draft box while drawing
+  // Interactive draft box while drawing + exact object-contain content rect for overlay alignment
   const [draftBox, setDraftBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [videoContentRect, setVideoContentRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -209,6 +245,27 @@ export default function VideoWatermarkPanel({
     () => regions.find((r) => r.id === selectedId) ?? null,
     [regions, selectedId]
   );
+
+  // Measure exact rendered `object-contain` content rect of <video> so interactive boxes stay 100% pixel-aligned
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !videoMeta || previewMode) {
+      setVideoContentRect(null);
+      return;
+    }
+    const updateRect = () => {
+      const fitted = computeFittedVideoRect(v.clientWidth, v.clientHeight, videoMeta.w, videoMeta.h);
+      setVideoContentRect(fitted);
+    };
+    updateRect();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateRect);
+      ro.observe(v);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', updateRect);
+    return () => window.removeEventListener('resize', updateRect);
+  }, [videoMeta, previewMode]);
 
   // Detect Desktop GPU hardware encoders once
   useEffect(() => {
@@ -506,6 +563,19 @@ export default function VideoWatermarkPanel({
             ny = clamp(drag.origY + dy, 0, bottom - 12);
             nw = right - nx;
             nh = bottom - ny;
+          }
+          // Keep drift keyframes aligned when resizing shifts the box origin or dimensions (#96 P2 #8)
+          if (r.keyframes.length >= 1) {
+            const shiftX = nx - drag.origX;
+            const shiftY = ny - drag.origY;
+            const maxKfX = Math.max(0, videoMeta.w - nw);
+            const maxKfY = Math.max(0, videoMeta.h - nh);
+            const nextKfs = r.keyframes.map((k) => ({
+              ...k,
+              x: clamp(k.x + shiftX, 0, maxKfX),
+              y: clamp(k.y + shiftY, 0, maxKfY),
+            }));
+            return { ...r, x: nx, y: ny, w: nw, h: nh, keyframes: nextKfs };
           }
           return { ...r, x: nx, y: ny, w: nw, h: nh };
         });
@@ -837,10 +907,24 @@ export default function VideoWatermarkPanel({
             strokeCoverage: analyzed.matte.strokeCoverage,
             translucentFraction: analyzed.matte.translucentFraction,
             meanAlpha: analyzed.matte.meanAlpha,
+            warningLowCoverage: analyzed.matte.warningLowCoverage,
+            activeFrameRatio: analyzed.matte.activeFrameRatio,
           };
         }
       }
       setMatteSummaries(nextSummaries);
+
+      const hasLowCoverage = activeRegions.some((r) => {
+        const s = nextSummaries[r.id];
+        return Boolean(s && (s.warningLowCoverage || s.strokeCoverage < 0.005));
+      });
+      if (hasLowCoverage) {
+        setStatusNotice(
+          locale === 'zh'
+            ? '提示：部分选区未检测到明显静止水印（可能仅在局部时段出现、存在跳动或过于淡弱），请核对选区位置与生效时段，或尝试「一键自动寻跳」/ 调高检测灵敏度。'
+            : 'Notice: Little or no stationary watermark detected in one or more boxes (it may be intermittent, jumping, or very faint). Verify box position/time span, or try Auto-Detect Jumps / higher sensitivity.'
+        );
+      }
 
       const pair = await renderSingleFrameBeforeAfter({
         videoEl,
@@ -920,6 +1004,8 @@ export default function VideoWatermarkPanel({
           strokeCoverage: val.matte.strokeCoverage,
           translucentFraction: val.matte.translucentFraction,
           meanAlpha: val.matte.meanAlpha,
+          warningLowCoverage: val.matte.warningLowCoverage,
+          activeFrameRatio: val.matte.activeFrameRatio,
         };
       });
       setMatteSummaries(nextSummaries);
@@ -1079,13 +1165,17 @@ export default function VideoWatermarkPanel({
       ? locale === 'zh'
         ? '多帧分析水印透明层与精细轮廓...'
         : 'Analyzing multi-frame watermark matte...'
-      : exportStage === 'loading-ffmpeg'
+      : exportStage === 'inpainting'
         ? locale === 'zh'
-          ? '正在初始化本地 FFmpeg 视频引擎...'
-          : 'Loading local FFmpeg engine...'
-        : locale === 'zh'
-          ? '正在本地无痕去水印并渲染视频...'
-          : 'Removing watermarks and rendering video...';
+          ? '正在时空重建水印遮挡区域背景纹理...'
+          : 'Reconstructing background textures spatio-temporally...'
+        : exportStage === 'loading-ffmpeg'
+          ? locale === 'zh'
+            ? '正在初始化本地 FFmpeg 视频引擎...'
+            : 'Loading local FFmpeg engine...'
+          : locale === 'zh'
+            ? '正在本地无痕去水印并渲染视频...'
+            : 'Removing watermarks and rendering video...';
 
   return (
     <div className="space-y-4">
@@ -1182,19 +1272,37 @@ export default function VideoWatermarkPanel({
                   checkerboard={false}
                 />
                 {selectedRegion && matteSummaries[selectedRegion.id] && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                      matteSummaries[selectedRegion.id].warningLowCoverage ||
+                      matteSummaries[selectedRegion.id].strokeCoverage < 0.005
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                        : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                    }`}
+                  >
                     <span>
-                      {locale === 'zh'
-                        ? `当前策略：${
-                            matteSummaries[selectedRegion.id].strategy === 'unblend'
-                              ? '多帧精确反推无损还原'
-                              : matteSummaries[selectedRegion.id].strategy === 'hybrid'
-                                ? '多帧反推 + 精细轮廓残影清理'
-                                : matteSummaries[selectedRegion.id].strategy === 'silhouette'
-                                  ? '精准笔画轮廓擦除'
-                                  : '区域平滑补全'
-                          } · 仅修改框内 ${Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100)}% 笔画像素，其余 ${Math.max(0, 100 - Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100))}% 背景保持原片锐度`
-                        : `Strategy: ${matteSummaries[selectedRegion.id].strategy} · ${Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100)}% stroke area · ${Math.max(0, 100 - Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100))}% untouched original background`}
+                      {matteSummaries[selectedRegion.id].warningLowCoverage ||
+                      matteSummaries[selectedRegion.id].strokeCoverage < 0.005
+                        ? locale === 'zh'
+                          ? '未检测到明显静止水印（覆盖率 < 0.5%），请核对选区位置/生效时段，或尝试「一键自动寻跳」/ 调高灵敏度。'
+                          : 'No clear stationary watermark detected (<0.5% coverage). Check box bounds/time span, or try Auto-Detect Jumps / higher sensitivity.'
+                        : locale === 'zh'
+                          ? `当前策略：${
+                              matteSummaries[selectedRegion.id].strategy === 'unblend'
+                                ? '多帧精确反推无损还原'
+                                : matteSummaries[selectedRegion.id].strategy === 'hybrid'
+                                  ? '多帧反推 + 实心核心时空精修'
+                                  : matteSummaries[selectedRegion.id].strategy === 'inpaint'
+                                    ? '时空纹理智能修复'
+                                    : matteSummaries[selectedRegion.id].strategy === 'silhouette'
+                                      ? '精准笔画轮廓擦除'
+                                      : '区域平滑补全'
+                            } · 仅修改框内 ${Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100)}% 笔画像素，其余 ${Math.max(0, 100 - Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100))}% 背景保持原片锐度`
+                          : `Strategy: ${
+                              matteSummaries[selectedRegion.id].strategy === 'inpaint'
+                                ? 'Spatio-Temporal Inpaint'
+                                : matteSummaries[selectedRegion.id].strategy
+                            } · ${Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100)}% stroke area · ${Math.max(0, 100 - Math.round(matteSummaries[selectedRegion.id].strokeCoverage * 100))}% untouched original background`}
                     </span>
                   </div>
                 )}
@@ -1224,15 +1332,25 @@ export default function VideoWatermarkPanel({
                     className="block max-h-[56vh] max-w-full rounded-lg object-contain"
                   />
 
-                  {/* Pixel-Exact Interactive Overlay Matched to Rendered Video Frame */}
+                  {/* Pixel-Exact Interactive Overlay Matched to Rendered `object-contain` Video Content Rect */}
                   {videoMeta && (
                     <div
                       ref={stageOverlayRef}
                       onPointerDown={handleStagePointerDown}
                       onPointerMove={handleStagePointerMove}
                       onPointerUp={handleStagePointerUp}
-                      style={{ touchAction: 'none' }}
-                      className={`absolute inset-0 ${cropRect.enabled ? 'cursor-default' : 'cursor-crosshair'}`}
+                      style={
+                        videoContentRect
+                          ? {
+                              left: `${videoContentRect.left}px`,
+                              top: `${videoContentRect.top}px`,
+                              width: `${videoContentRect.width}px`,
+                              height: `${videoContentRect.height}px`,
+                              touchAction: 'none',
+                            }
+                          : { inset: 0, touchAction: 'none' }
+                      }
+                      className={`absolute ${cropRect.enabled ? 'cursor-default' : 'cursor-crosshair'}`}
                     >
                       {/* Existing Watermark Region Boxes */}
                       {regions.map((reg, idx) => {

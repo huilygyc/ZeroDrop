@@ -22,8 +22,10 @@ import {
 import { getFileExtension } from './format';
 import {
   applyMatteToFramePatch,
+  buildRoiInpaintExtractPlan,
   buildVideoWatermarkFFmpegPlan,
   computeRegionUniformPadding,
+  encodeLosslessRgbaPng,
   getSortedKeyframes,
   interpolateRegionPosition,
   type AutoJumpSegment,
@@ -35,6 +37,14 @@ import {
   type VideoWatermarkMatteResult,
   type VideoWatermarkRegion,
 } from './videoWatermarkCore';
+import {
+  computeVideoInpaintRoiBox,
+  inpaintSingleFrameRgba,
+  inpaintVideoRoiYuv420Chunk,
+  mapMaskToInpaintRoi,
+  type VideoRoiInpaintBox,
+} from './videoWatermarkInpaint';
+import type { DesktopVideoStreamProbe } from '../vite-env';
 
 export type {
   AutoJumpSegment,
@@ -227,6 +237,145 @@ function buildSampleTimestamps(startSec: number, endSec: number, duration: numbe
   return out;
 }
 
+const streamProbeCache = new WeakMap<File, Promise<DesktopVideoStreamProbe | null>>();
+
+function getNativeSourcePath(file: File | null | undefined): string {
+  if (!file || typeof window === 'undefined') return '';
+  const attached = (file as File & { __zerodropNativePath?: string }).__zerodropNativePath;
+  if (typeof attached === 'string' && attached.length > 0) return attached;
+  const bridge = window.zeroDropDesktop;
+  if (typeof bridge?.getPathForFile === 'function') {
+    try {
+      return bridge.getPathForFile(file) || '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export function probeVideoFileMetadata(
+  file: File | null | undefined
+): Promise<DesktopVideoStreamProbe | null> {
+  if (!file || !isNativeFFmpegAvailable()) return Promise.resolve(null);
+  const existing = streamProbeCache.get(file);
+  if (existing) return existing;
+  const bridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
+  const sourcePath = getNativeSourcePath(file);
+  if (!sourcePath || typeof bridge?.probeNativeVideo !== 'function') {
+    return Promise.resolve(null);
+  }
+  const p = bridge.probeNativeVideo(sourcePath).catch(() => null);
+  streamProbeCache.set(file, p);
+  return p;
+}
+
+function extractCoreAndFeatherU8(matte: VideoWatermarkMatteResult): {
+  coreBin: Uint8Array;
+  featherU8: Uint8Array;
+} {
+  const n = matte.padW * matte.padH;
+  const coreBin = new Uint8Array(n);
+  const featherU8 = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p4 = i << 2;
+    if (matte.coreMaskRgba[p4] > 127) coreBin[i] = 1;
+    featherU8[i] = matte.featherRgba[p4];
+  }
+  return { coreBin, featherU8 };
+}
+
+/**
+ * Projects a region's tight core mask + feather map into the generous context-padded inpaint ROI,
+ * and builds the lossless RGBA feather PNG used by FFmpeg `alphamerge` + `overlay`.
+ * Ensures complete 2x2 chroma-block alpha coverage around masked pixels (zero 4:2:0 border bleed)
+ * and unions the unblended translucent skirt when `matte.effectiveStrategy === 'hybrid'`.
+ */
+function buildRoiInpaintMasksAndFeatherPng(
+  matte: VideoWatermarkMatteResult,
+  matteSrcX: number,
+  matteSrcY: number,
+  roi: VideoRoiInpaintBox
+): {
+  maskBin: Uint8Array;
+  featherMap: Uint8Array;
+  featherPngBytes: Uint8Array;
+} {
+  const { coreBin, featherU8 } = extractCoreAndFeatherU8(matte);
+  const mapped = mapMaskToInpaintRoi(
+    coreBin,
+    featherU8,
+    matteSrcX,
+    matteSrcY,
+    matte.padW,
+    matte.padH,
+    roi
+  );
+
+  const rn = roi.roiW * roi.roiH;
+  const compositeAlpha = new Uint8Array(rn);
+  for (let i = 0; i < rn; i++) {
+    compositeAlpha[i] = mapped.maskBin[i] ? 255 : mapped.featherMap[i];
+  }
+
+  // Ensure every 2x2 4:2:0 chroma block touching `maskBin` composites cleanly with alpha=255
+  // (outside `maskBin`, cleaned_roi preserves exact original luma while allowing clean updated U/V!).
+  const cw = roi.roiW >> 1;
+  const ch = roi.roiH >> 1;
+  for (let uy = 0; uy < ch; uy++) {
+    const r0 = (uy << 1) * roi.roiW;
+    const r1 = r0 + roi.roiW;
+    for (let ux = 0; ux < cw; ux++) {
+      const x0 = ux << 1;
+      if (
+        mapped.maskBin[r0 + x0] ||
+        mapped.maskBin[r0 + x0 + 1] ||
+        mapped.maskBin[r1 + x0] ||
+        mapped.maskBin[r1 + x0 + 1]
+      ) {
+        compositeAlpha[r0 + x0] = 255;
+        compositeAlpha[r0 + x0 + 1] = 255;
+        compositeAlpha[r1 + x0] = 255;
+        compositeAlpha[r1 + x0 + 1] = 255;
+      }
+    }
+  }
+
+  // For hybrid regions, also include the translucent unblend skirt feather inside `roi`!
+  if (matte.effectiveStrategy === 'hybrid') {
+    const offX = matteSrcX - roi.roiX;
+    const offY = matteSrcY - roi.roiY;
+    for (let y = 0; y < matte.padH; y++) {
+      const dy = offY + y;
+      if (dy < 0 || dy >= roi.roiH) continue;
+      const srcRow = y * matte.padW;
+      const dstRow = dy * roi.roiW;
+      for (let x = 0; x < matte.padW; x++) {
+        const dx = offX + x;
+        if (dx < 0 || dx >= roi.roiW) continue;
+        const fv = matte.featherRgba[(srcRow + x) << 2];
+        if (fv > compositeAlpha[dstRow + dx]) compositeAlpha[dstRow + dx] = fv;
+      }
+    }
+  }
+
+  const featherRgba = new Uint8ClampedArray(rn * 4);
+  for (let i = 0; i < rn; i++) {
+    const v = compositeAlpha[i];
+    const p4 = i << 2;
+    featherRgba[p4] = v;
+    featherRgba[p4 + 1] = v;
+    featherRgba[p4 + 2] = v;
+    featherRgba[p4 + 3] = 255;
+  }
+
+  return {
+    maskBin: mapped.maskBin,
+    featherMap: mapped.featherMap,
+    featherPngBytes: encodeLosslessRgbaPng(featherRgba, roi.roiW, roi.roiH),
+  };
+}
+
 async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
   file: File;
   startSec: number;
@@ -247,13 +396,17 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
   const safeEnd = Math.max(0.05, Math.min(duration, endSec > startSec ? endSec : duration));
   const safeStart = Math.max(0, Math.min(safeEnd - 0.04, startSec));
   const span = Math.max(0.04, safeEnd - safeStart);
-  const fps = Math.max(0.1, Math.min(15, targetCount / Math.max(0.25, span)));
+  // Sample evenly across the FULL active span (no 0.1 fps 360s truncation cap!)
+  const fps = Math.max(0.002, Math.min(15, targetCount / Math.max(0.25, span)));
   const ext = getFileExtension(file.name) || 'mp4';
   const inputName = `probe_in.${ext}`;
-  const outputName = 'roi_patches.raw';
+  const outputName = 'roi_patches.yuv';
 
-  // Hybrid fast+accurate seek for long videos (> 2 min), exact frame-accurate seek otherwise
   const args: string[] = [];
+  // For ultra-long spans (> 5 min), decode keyframes only so sampling covers the whole video in < 1s
+  if (span > 300) {
+    args.push('-skip_frame', 'nokey');
+  }
   if (safeStart > 120) {
     args.push('-ss', (safeStart - 3).toFixed(3), '-i', inputName, '-ss', '3.000');
   } else {
@@ -265,16 +418,19 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
   if (safeEnd < duration - 0.15) {
     args.push('-t', span.toFixed(3));
   }
+  // Sample DIRECT planar `yuv420p` (1.5 B/px, ZERO RGB<->YUV matrix drift on untagged BT.601/BT.709/PC!)
   args.push(
     '-an',
     '-sn',
     '-dn',
     '-vf',
-    `fps=${fps.toFixed(4)},crop=${padW}:${padH}:${sx}:${sy}:exact=1,format=rgba`,
+    `fps=${fps.toFixed(5)},crop=${padW}:${padH}:${sx}:${sy}:exact=1,format=yuv420p`,
     '-frames:v',
     String(targetCount),
     '-f',
     'rawvideo',
+    '-pix_fmt',
+    'yuv420p',
     outputName
   );
 
@@ -289,9 +445,12 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
     });
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const frameBytes = padW * padH * 4;
+    const frameBytes = (padW * padH * 3) >> 1;
     const count = Math.min(targetCount, Math.floor(bytes.length / frameBytes));
-    if (count < 2) return null;
+    if (count < 2) {
+      console.warn('[ZeroDrop] Native yuv420p ROI sampling returned < 2 frames; falling back to canvas sampler.');
+      return null;
+    }
     const patches: Uint8ClampedArray[] = new Array(count);
     for (let i = 0; i < count; i++) {
       const off = i * frameBytes;
@@ -306,6 +465,7 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
     ) {
       throw new DOMException('Aborted', 'AbortError');
     }
+    console.warn('[ZeroDrop] Native yuv420p ROI sampling failed; falling back to browser canvas sampler:', err);
     return null;
   }
 }
@@ -313,8 +473,8 @@ async function sampleStaticRoiPatchesViaNativeFFmpeg(params: {
 /**
  * Samples padded ROI patches across `[startSec, endSec]` for a region and estimates its
  * pixel-accurate watermark matte off-thread inside `compute.worker`.
- * On Electron Desktop with native FFmpeg, extracts patches directly via FFmpeg so matte colors
- * match the export decoder bit-for-bit (eliminating browser GPU YUV->RGB gamma/black-level bias!).
+ * On Electron Desktop with native FFmpeg, extracts raw planar `yuv420p` directly so matte planes
+ * match the export decoder bit-for-bit (zero RGB<->YUV matrix or TV/PC range drift!).
  */
 export async function analyzeVideoRegionMatte(params: {
   file?: File | null;
@@ -344,9 +504,13 @@ export async function analyzeVideoRegionMatte(params: {
     return { signature, padding, matte };
   }
 
-  let patches: Uint8ClampedArray[] | null = null;
+  const probe = file ? await probeVideoFileMetadata(file) : null;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  // Fast, color-exact Native Desktop FFmpeg ROI sampler (avoids Chromium D3D11 +1.6 Y color shift!)
+  let patches: Uint8ClampedArray[] | null = null;
+  let sampleFormat: 'rgba' | 'yuv420p' = 'rgba';
+
+  // Fast, color-exact Native Desktop FFmpeg direct planar `yuv420p` ROI sampler!
   if (!isDrifting && file && isNativeFFmpegAvailable() && duration >= 0.25) {
     const sx = Math.max(0, Math.min(videoW - padding.padW, Math.round(region.x) - padding.padLeft));
     const sy = Math.max(0, Math.min(videoH - padding.padH, Math.round(region.y) - padding.padTop));
@@ -363,6 +527,9 @@ export async function analyzeVideoRegionMatte(params: {
       signal,
       onProgress,
     });
+    if (patches) {
+      sampleFormat = 'yuv420p';
+    }
   }
 
   if (!patches) {
@@ -403,11 +570,28 @@ export async function analyzeVideoRegionMatte(params: {
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
+  const resolvedBt709 =
+    probe?.colorSpace === 'bt709'
+      ? true
+      : probe?.colorSpace === 'bt601'
+        ? false
+        : videoW >= 1024 || videoH >= 700;
+  const resolvedFullRange =
+    probe?.colorRange === 'pc'
+      ? true
+      : probe?.colorRange === 'tv'
+        ? false
+        : sampleFormat === 'yuv420p'
+          ? undefined
+          : false;
+
   const matte = await estimateVideoWatermarkMatteAsync(patches, padding, {
     mode: region.mode,
     sensitivity: region.sensitivity,
     alignPatches: isDrifting,
-    useBt709: videoW >= 1024 || videoH >= 700,
+    useBt709: resolvedBt709,
+    sampleFormat,
+    isFullRange: resolvedFullRange,
   });
   onProgress?.(100);
   return { signature, padding, matte };
@@ -584,8 +768,56 @@ export async function renderSingleFrameBeforeAfter(params: {
         sy = Math.floor(sy / 2) * 2;
       }
 
+      const matte = cached?.matte;
+      // For opaque/hybrid inpaint regions, provide the full context-padded ROI (48..84px margin)
+      // to `inpaintSingleFrameRgba` so preview matches export structure & texture sharpness!
+      if (
+        matte &&
+        matte.hasCoreMask &&
+        (matte.effectiveStrategy === 'inpaint' ||
+          matte.effectiveStrategy === 'hybrid' ||
+          matte.effectiveStrategy === 'silhouette') &&
+        reg.mode !== 'blur' &&
+        reg.mode !== 'mosaic' &&
+        reg.mode !== 'delogo'
+      ) {
+        if (matte.effectiveStrategy === 'hybrid') {
+          // Stage 1: apply translucent unblend on inner `padding` patch first
+          const subImg = aCtx.getImageData(sx, sy, padding.padW, padding.padH);
+          const unblendOnlyMatte: VideoWatermarkMatteResult = { ...matte, hasCoreMask: false };
+          const unblended = applyMatteToFramePatch(
+            new Uint8ClampedArray(subImg.data),
+            unblendOnlyMatte,
+            reg.mode,
+            reg.blurStrength
+          );
+          aCtx.putImageData(new ImageData(new Uint8ClampedArray(unblended), padding.padW, padding.padH), sx, sy);
+        }
+
+        const roi = computeVideoInpaintRoiBox(
+          { x: pos.x, y: pos.y, w: reg.w, h: reg.h },
+          videoW,
+          videoH
+        );
+        const roiImg = aCtx.getImageData(roi.roiX, roi.roiY, roi.roiW, roi.roiH);
+        const roiWork = new Uint8ClampedArray(roiImg.data);
+        const { coreBin, featherU8 } = extractCoreAndFeatherU8(matte);
+        const mapped = mapMaskToInpaintRoi(
+          coreBin,
+          featherU8,
+          sx,
+          sy,
+          padding.padW,
+          padding.padH,
+          roi
+        );
+        inpaintSingleFrameRgba(roiWork, roi.roiW, roi.roiH, mapped.maskBin, mapped.featherMap);
+        aCtx.putImageData(new ImageData(roiWork, roi.roiW, roi.roiH), roi.roiX, roi.roiY);
+        continue;
+      }
+
       const srcImg = aCtx.getImageData(sx, sy, padding.padW, padding.padH);
-      const fallbackMatte: VideoWatermarkMatteResult = cached?.matte ?? {
+      const fallbackMatte: VideoWatermarkMatteResult = matte ?? {
         padW: padding.padW,
         padH: padding.padH,
         innerX: padding.innerX,
@@ -685,9 +917,10 @@ export interface ExportCleanedVideoResult {
 
 /**
  * Full end-to-end local video watermark removal export:
- *  1. Analyzes any uncached regions via multi-frame off-thread matte recovery
- *  2. Builds zero-seam FFmpeg filter graph + GPU hardware encoder fallback plan
- *  3. Runs native Desktop FFmpeg (zero-copy + GPU) or Web/Android WASM FFmpeg
+ *  1. Analyzes any uncached regions via multi-frame off-thread matte recovery (direct yuv420p on Desktop)
+ *  2. Runs chunked Spatio-Temporal ROI Inpainting for opaque/hybrid cores (< 45 MB peak RAM on Desktop,
+ *     bounded RAM budget on Web/Android with seamless tight-mask fallback for ultra-long mobile clips)
+ *  3. Builds mixed zero-seam FFmpeg filter graph (translucent + opaque in ONE pass!) + GPU hardware encode
  */
 export async function exportCleanedVideo(params: {
   file: File;
@@ -704,7 +937,7 @@ export async function exportCleanedVideo(params: {
   hwEncoder?: DesktopHardwareEncoder;
   isMobile?: boolean;
   signal?: AbortSignal;
-  onStage?: (stage: 'analyzing' | 'loading-ffmpeg' | 'encoding') => void;
+  onStage?: (stage: 'analyzing' | 'inpainting' | 'loading-ffmpeg' | 'encoding') => void;
   onProgress?: (pct: number) => void;
   onStats?: (stats: DesktopFFmpegProgressStats) => void;
 }): Promise<ExportCleanedVideoResult> {
@@ -728,11 +961,14 @@ export async function exportCleanedVideo(params: {
     onStats,
   } = params;
 
+  const isNative = isNativeFFmpegAvailable();
+  const bridge = typeof window !== 'undefined' ? window.zeroDropDesktop : undefined;
   const activeRegions = regions.filter((r) => r.enabled);
   const mattes = new Map<string, CachedRegionMatte>(existingMattes);
   const compiledRegions: CompiledRegionExport[] = [];
+  const streamProbe = await probeVideoFileMetadata(file);
 
-  // Phase 1 (0..18%): Multi-frame matte analysis for every enabled region
+  // Phase 1 (0..15%): Multi-frame matte analysis for every enabled region
   onStage?.('analyzing');
   for (let i = 0; i < activeRegions.length; i++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -750,8 +986,8 @@ export async function exportCleanedVideo(params: {
         sampleCount: isMobile ? 16 : 36,
         signal,
         onProgress: (p) => {
-          const base = (i / Math.max(1, activeRegions.length)) * 18;
-          const span = (1 / Math.max(1, activeRegions.length)) * 18;
+          const base = (i / Math.max(1, activeRegions.length)) * 15;
+          const span = (1 / Math.max(1, activeRegions.length)) * 15;
           onProgress?.(Math.round(base + (p / 100) * span));
         },
       });
@@ -763,67 +999,331 @@ export async function exportCleanedVideo(params: {
       matte: cached.matte,
     });
   }
-  onProgress?.(18);
+  onProgress?.(15);
 
   const ext = getFileExtension(file.name) || 'mp4';
   const inputName = `in_video.${ext}`;
   const outputName = 'cleaned_output.mp4';
+  const syncFpsExpr = streamProbe?.fpsExpr || '30';
+  const syncFpsNum = streamProbe?.fps || 30;
+  const anyFullRange =
+    streamProbe?.colorRange === 'pc' ||
+    compiledRegions.some((c) => Boolean(c.matte?.isFullRange));
+  const streamRangeTag: 'full' | 'limited' | null = anyFullRange
+    ? 'full'
+    : streamProbe?.colorRange === 'tv'
+      ? 'limited'
+      : null;
 
-  const plan = buildVideoWatermarkFFmpegPlan({
-    inputName,
-    inputExt: ext,
-    outputName,
-    videoW,
-    videoH,
-    duration,
-    compiledRegions,
-    cropRect,
-    quality,
-    stripAudio,
-    isNativeDesktop: isNativeFFmpegAvailable(),
-    encoderChoice,
-    hwEncoder,
-  });
+  // Identify static-position regions eligible for Spatio-Temporal ROI Inpainting
+  const inpaintIndices: number[] = [];
+  for (let i = 0; i < compiledRegions.length; i++) {
+    const c = compiledRegions[i];
+    const isDrifting = getSortedKeyframes(c.region).length >= 2;
+    if (
+      !isDrifting &&
+      c.region.mode !== 'blur' &&
+      c.region.mode !== 'mosaic' &&
+      c.region.mode !== 'delogo' &&
+      c.matte &&
+      c.matte.hasCoreMask &&
+      (c.matte.effectiveStrategy === 'inpaint' || c.matte.effectiveStrategy === 'hybrid')
+    ) {
+      inpaintIndices.push(i);
+    }
+  }
 
-  const ffInputs: Array<{ name: string; file: File | Blob }> = [
-    { name: inputName, file },
-    ...plan.extraInputs.map((asset) => ({
-      name: asset.name,
-      file: new Blob([asset.pngBytes as BlobPart], { type: 'image/png' }),
-    })),
-  ];
+  const tempRoiTokensToRelease: string[] = [];
+  const rawOverlayInputs: Array<{ name: string; file: File | Blob }> = [];
 
-  onStage?.('loading-ffmpeg');
-  let startedEncoding = false;
+  try {
+    // Phase 2 (15..55% when opaque/hybrid regions exist): Chunked Spatio-Temporal ROI Inpainting!
+    const hasInpaintPhase = inpaintIndices.length > 0;
+    const encodeStartPct = hasInpaintPhase ? 55 : 15;
 
-  const media = await runFFmpegTaskMedia({
-    inputs: ffInputs,
-    args: plan.primaryArgs,
-    fallbackArgs: plan.fallbackArgs,
-    outputName,
-    outputMime: 'video/mp4',
-    signal,
-    onLoadProgress: (lp) => {
-      if (lp >= 100 && !startedEncoding) {
-        startedEncoding = true;
-        onStage?.('encoding');
+    if (hasInpaintPhase) {
+      onStage?.('inpainting');
+      const canUseDesktopChunked =
+        isNative &&
+        typeof bridge?.createNativeTempRoiFile === 'function' &&
+        typeof bridge?.releaseNativeTempRoiFile === 'function';
+      const maxWasmRoiBytes = isMobile ? 24 * 1024 * 1024 : 36 * 1024 * 1024;
+
+      for (let ii = 0; ii < inpaintIndices.length; ii++) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const idx = inpaintIndices[ii];
+        const comp = compiledRegions[idx];
+        const reg = comp.region;
+        const matte = comp.matte!;
+        const pad = comp.padding;
+        const roi = computeVideoInpaintRoiBox(
+          { x: reg.x, y: reg.y, w: reg.w, h: reg.h },
+          videoW,
+          videoH
+        );
+        const matteSrcX = Math.max(0, Math.min(videoW - pad.padW, Math.round(reg.x) - pad.padLeft));
+        const matteSrcY = Math.max(0, Math.min(videoH - pad.padH, Math.round(reg.y) - pad.padTop));
+        const frameBytes = (roi.roiW * roi.roiH * 3) >> 1;
+        const activeSpan = Math.max(
+          0.1,
+          Math.min(duration, (reg.endSec > reg.startSec ? reg.endSec : duration) - Math.max(0, reg.startSec))
+        );
+
+        const regBasePct = 15 + (ii / inpaintIndices.length) * 40;
+        const regSpanPct = (1 / inpaintIndices.length) * 40;
+
+        // Check Web/Mobile RAM budget before attempting WASM ROI inpaint
+        if (!canUseDesktopChunked) {
+          const estBytes = Math.ceil(activeSpan * syncFpsNum) * frameBytes;
+          if (estBytes > maxWasmRoiBytes) {
+            console.info(
+              `[ZeroDrop] ROI raw stream (~${Math.round(estBytes / (1024 * 1024))} MB) exceeds browser RAM budget; using tight-mask removelogo fallback.`
+            );
+            continue;
+          }
+        }
+
+        const { maskBin, featherMap, featherPngBytes } = buildRoiInpaintMasksAndFeatherPng(
+          matte,
+          matteSrcX,
+          matteSrcY,
+          roi
+        );
+        const extractOutName = `raw_roi_${idx}.yuv`;
+        const extractPlan = buildRoiInpaintExtractPlan({
+          inputName,
+          outputName: extractOutName,
+          roi,
+          syncFps: syncFpsExpr,
+          startSec: reg.startSec,
+          endSec: reg.endSec,
+          duration,
+          hybridUnblend:
+            matte.effectiveStrategy === 'hybrid'
+              ? { matte, matteSrcX, matteSrcY }
+              : undefined,
+          streamRangeTag,
+        });
+
+        const extractInputs: Array<{ name: string; file: File | Blob }> = [
+          { name: inputName, file },
+          ...extractPlan.extraInputs.map((asset) => ({
+            name: asset.name,
+            file: new Blob([asset.pngBytes as BlobPart], { type: 'image/png' }),
+          })),
+        ];
+
+        const cleanedRawName = `cleaned_roi_${idx}.yuv`;
+
+        if (canUseDesktopChunked && bridge?.createNativeTempRoiFile) {
+          // Electron Desktop: extract ROI to disk via zero-copy `runFFmpegTaskMedia`, stream in
+          // bounded <= 28 MB chunks via HTTP Range GET, inpaint each chunk with 16-frame overlap,
+          // and append valid frames straight to temp file via authenticated POST /__roi-append!
+          const extracted = await runFFmpegTaskMedia({
+            inputs: extractInputs,
+            args: extractPlan.args,
+            outputName: extractOutName,
+            outputMime: 'application/octet-stream',
+            signal,
+            onProgress: (ep) => onProgress?.(Math.round(regBasePct + (ep / 100) * regSpanPct * 0.25)),
+          });
+
+          try {
+            const totalFrames = Math.floor(extracted.size / frameBytes);
+            if (totalFrames < 1) continue;
+
+            const tempRoi = await bridge.createNativeTempRoiFile(cleanedRawName);
+            tempRoiTokensToRelease.push(tempRoi.token);
+
+            const chunkFrames = Math.max(60, Math.min(420, Math.floor((28 * 1024 * 1024) / frameBytes)));
+            const overlap = totalFrames > chunkFrames ? 16 : 0;
+            const localToken = bridge.localServerToken || '';
+
+            for (let startF = 0; startF < totalFrames; startF += chunkFrames) {
+              if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+              const endF = Math.min(totalFrames, startF + chunkFrames);
+              const readStart = Math.max(0, startF - overlap);
+              const readEnd = Math.min(totalFrames, endF + overlap);
+              const readCount = readEnd - readStart;
+              const byteStart = readStart * frameBytes;
+              const byteEnd = readEnd * frameBytes - 1;
+
+              const resp = await fetch(extracted.url, {
+                headers: { Range: `bytes=${byteStart}-${byteEnd}` },
+                signal,
+              });
+              if (!resp.ok) {
+                throw new Error(`Failed to read ROI chunk (HTTP ${resp.status})`);
+              }
+              const chunkBuf = new Uint8Array(await resp.arrayBuffer());
+              const actualCount = Math.min(readCount, Math.floor(chunkBuf.byteLength / frameBytes));
+              if (actualCount < 1) continue;
+
+              const chunkFracBase = startF / totalFrames;
+              const chunkFracSpan = (endF - startF) / totalFrames;
+              await inpaintVideoRoiYuv420Chunk(
+                chunkBuf,
+                actualCount,
+                roi.roiW,
+                roi.roiH,
+                maskBin,
+                featherMap,
+                {
+                  fps: syncFpsNum,
+                  isFullRange: Boolean(matte.isFullRange ?? anyFullRange),
+                  isAborted: () => Boolean(signal?.aborted),
+                  onProgress: (f) => {
+                    const overall = chunkFracBase + f * chunkFracSpan;
+                    onProgress?.(Math.round(regBasePct + (0.25 + overall * 0.75) * regSpanPct));
+                  },
+                }
+              );
+
+              if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+              const keepStartRel = startF - readStart;
+              const keepEndRel = Math.min(actualCount, endF - readStart);
+              const validSlice = chunkBuf.subarray(keepStartRel * frameBytes, keepEndRel * frameBytes);
+
+              const appendResp = await fetch(`/__roi-append/${encodeURIComponent(tempRoi.token)}`, {
+                method: 'POST',
+                body: validSlice as BodyInit,
+                headers: localToken ? { 'x-zerodrop-token': localToken } : undefined,
+                signal,
+              });
+              if (!appendResp.ok) {
+                throw new Error(`Failed to write cleaned ROI chunk (HTTP ${appendResp.status})`);
+              }
+            }
+
+            // Attach native OS temp file path directly via `__zerodropNativePath` (0 IPC bytes!)
+            const nativeStub = new Blob([], { type: 'application/octet-stream' }) as Blob & {
+              __zerodropNativePath?: string;
+            };
+            nativeStub.__zerodropNativePath = tempRoi.filePath;
+            rawOverlayInputs.push({ name: cleanedRawName, file: nativeStub });
+            comp.inpaintOverlay = {
+              rawInputName: cleanedRawName,
+              roi,
+              syncFps: syncFpsExpr,
+              startOffsetSec: extractPlan.startOffsetSec,
+              featherPngBytes,
+              isFullRange: Boolean(matte.isFullRange ?? anyFullRange),
+            };
+          } finally {
+            extracted.release();
+          }
+        } else {
+          // Web / Android WASM: bounded in-memory ROI extraction & spatio-temporal inpainting
+          const rawBlob = await runFFmpegTask({
+            inputs: extractInputs,
+            args: extractPlan.args,
+            outputName: extractOutName,
+            outputMime: 'application/octet-stream',
+            signal,
+            onProgress: (ep) => onProgress?.(Math.round(regBasePct + (ep / 100) * regSpanPct * 0.25)),
+          });
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const packed = new Uint8Array(await rawBlob.arrayBuffer());
+          const totalFrames = Math.floor(packed.byteLength / frameBytes);
+          if (totalFrames < 1) continue;
+
+          await inpaintVideoRoiYuv420Chunk(
+            packed,
+            totalFrames,
+            roi.roiW,
+            roi.roiH,
+            maskBin,
+            featherMap,
+            {
+              fps: syncFpsNum,
+              isFullRange: Boolean(matte.isFullRange ?? anyFullRange),
+              isAborted: () => Boolean(signal?.aborted),
+              onProgress: (f) => {
+                onProgress?.(Math.round(regBasePct + (0.25 + f * 0.75) * regSpanPct));
+              },
+            }
+          );
+
+          rawOverlayInputs.push({
+            name: cleanedRawName,
+            file: new Blob([packed as BlobPart], { type: 'application/octet-stream' }),
+          });
+          comp.inpaintOverlay = {
+            rawInputName: cleanedRawName,
+            roi,
+            syncFps: syncFpsExpr,
+            startOffsetSec: extractPlan.startOffsetSec,
+            featherPngBytes,
+            isFullRange: Boolean(matte.isFullRange ?? anyFullRange),
+          };
+        }
       }
-    },
-    onProgress: (ep) => {
-      if (!startedEncoding) {
-        startedEncoding = true;
-        onStage?.('encoding');
-      }
-      onProgress?.(18 + Math.round((ep / 100) * 82));
-    },
-    onStats,
-  });
+      onProgress?.(encodeStartPct);
+    }
 
-  onProgress?.(100);
-  return {
-    media,
-    mattes,
-    attemptLabelsZh: plan.attemptLabelsZh,
-    attemptLabelsEn: plan.attemptLabelsEn,
-  };
+    // Phase 3 (encodeStartPct..100%): Unified single-pass composite & GPU/CPU encode!
+    const plan = buildVideoWatermarkFFmpegPlan({
+      inputName,
+      inputExt: ext,
+      outputName,
+      videoW,
+      videoH,
+      duration,
+      compiledRegions,
+      cropRect,
+      quality,
+      stripAudio,
+      isNativeDesktop: isNative,
+      encoderChoice,
+      hwEncoder,
+      streamProbe,
+    });
+
+    const ffInputs: Array<{ name: string; file: File | Blob }> = [
+      { name: inputName, file },
+      ...rawOverlayInputs,
+      ...plan.extraInputs.map((asset) => ({
+        name: asset.name,
+        file: new Blob([asset.pngBytes as BlobPart], { type: 'image/png' }),
+      })),
+    ];
+
+    onStage?.('loading-ffmpeg');
+    let startedEncoding = false;
+
+    const media = await runFFmpegTaskMedia({
+      inputs: ffInputs,
+      args: plan.primaryArgs,
+      fallbackArgs: plan.fallbackArgs,
+      outputName,
+      outputMime: 'video/mp4',
+      signal,
+      onLoadProgress: (lp) => {
+        if (lp >= 100 && !startedEncoding) {
+          startedEncoding = true;
+          onStage?.('encoding');
+        }
+      },
+      onProgress: (ep) => {
+        if (!startedEncoding) {
+          startedEncoding = true;
+          onStage?.('encoding');
+        }
+        onProgress?.(encodeStartPct + Math.round((ep / 100) * (100 - encodeStartPct)));
+      },
+      onStats,
+    });
+
+    onProgress?.(100);
+    return {
+      media,
+      mattes,
+      attemptLabelsZh: plan.attemptLabelsZh,
+      attemptLabelsEn: plan.attemptLabelsEn,
+    };
+  } finally {
+    for (let i = 0; i < tempRoiTokensToRelease.length; i++) {
+      void bridge?.releaseNativeTempRoiFile?.(tempRoiTokensToRelease[i]);
+    }
+  }
 }

@@ -99,4 +99,10 @@ contextBridge.exposeInMainWorld('zeroDropDesktop', {
     ipcRenderer.invoke('zerodrop:ffmpeg:save', { token, filename }),
   releaseNativeFFmpegOutput: (token) =>
     ipcRenderer.invoke('zerodrop:ffmpeg:release', token),
+  probeNativeVideo: (sourcePath) =>
+    ipcRenderer.invoke('zerodrop:ffmpeg:probe', sourcePath),
+  createNativeTempRoiFile: (filename) =>
+    ipcRenderer.invoke('zerodrop:ffmpeg:create-temp-roi', filename),
+  releaseNativeTempRoiFile: (token) =>
+    ipcRenderer.invoke('zerodrop:ffmpeg:release-temp-roi', token),
 });

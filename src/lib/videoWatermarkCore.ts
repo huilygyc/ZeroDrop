@@ -27,7 +27,8 @@
  */
 
 import UPNG from 'upng-js';
-import type { DesktopHardwareEncoder } from '../vite-env';
+import type { DesktopHardwareEncoder, DesktopVideoStreamProbe } from '../vite-env';
+import { inpaintSingleFrameRgba, type VideoRoiInpaintBox } from './videoWatermarkInpaint';
 
 export type VideoWatermarkMode =
   | 'auto'
@@ -100,17 +101,19 @@ export interface VideoWatermarkMatteResult {
   innerW: number;
   innerH: number;
   /** Resolved effective strategy chosen for this region */
-  effectiveStrategy: 'unblend' | 'hybrid' | 'silhouette' | 'delogo';
+  effectiveStrategy: 'unblend' | 'hybrid' | 'inpaint' | 'silhouette' | 'delogo';
   /** Per-pixel pre-multiplied watermark color O_c = round(alpha * W_c) as RGBA (padW * padH * 4) */
   offsetRgba: Uint8ClampedArray;
   /** Per-pixel transmission factor K = round((1 - alpha) * 255) as RGBA (padW * padH * 4) */
   keepRgba: Uint8ClampedArray;
-  /** Binary core mask for FFmpeg `removelogo` (white=255 on opaque core / stroke pixels, strict black border) */
+  /** Binary core mask for inpainting / FFmpeg `removelogo` (white=255 on opaque core / stroke pixels) */
   coreMaskRgba: Uint8ClampedArray;
   /** Soft feathered compositing mask (0 on untouched background, 255 on repaired pixels) as RGBA */
   featherRgba: Uint8ClampedArray;
-  /** True if coreMask has >= 1 white pixel and needs `removelogo` pass */
+  /** True if coreMask has >= 1 white pixel and needs inpainting / `removelogo` pass */
   hasCoreMask: boolean;
+  /** Number of pixels set in `coreMaskRgba` */
+  coreMaskPixelCount?: number;
   /** Fraction of inner box covered by watermark strokes (0..1) */
   strokeCoverage: number;
   /** Fraction of detected watermark pixels repaired by exact translucent unblend (0..1) */
@@ -121,6 +124,14 @@ export interface VideoWatermarkMatteResult {
   motionStd: number;
   /** Estimated sample frame count used */
   sampleCount: number;
+  /** True when source stream uses full-range (PC 0..255) YUV rather than TV limited-range (16..235) */
+  isFullRange?: boolean;
+  /** Closed-loop post-unblend stationary gradient reduction ratio (0..1) */
+  closedLoopGradReduction?: number;
+  /** Fraction of sampled frames in which the watermark was consistently present (0..1) */
+  activeFrameRatio?: number;
+  /** True when almost no watermark signal was detected (`strokeCoverage < 0.005`) */
+  warningLowCoverage?: boolean;
   /**
    * Plane-native 12-bit YUV420p unblend planes (stored as u16 = v12 << 4 for lossless gray16be -> gray12le).
    * Eliminates 4:2:0 chroma subsampling mismatch (alpha_Y != alpha_UV), RGB<->YUV matrix drift,
@@ -139,8 +150,10 @@ export interface VideoWatermarkMatteResult {
     rimMaskRgba?: Uint8ClampedArray;
     /** Tight 3px un-dilated step contour mask (255 on alpha transition) for edge-preserving median+bilateral hairline polish */
     rimEdgeMaskRgba?: Uint8ClampedArray;
-    /** True when HD BT.709 matrix was used for RGBA <-> TV-YUV420 conversion */
+    /** True when HD BT.709 matrix was used for RGBA <-> YUV420 conversion */
     useBt709?: boolean;
+    /** True when full-range (PC 0..255) YUV bounds were used */
+    isFullRange?: boolean;
     hasRimPolish: boolean;
   };
 }
@@ -148,12 +161,16 @@ export interface VideoWatermarkMatteResult {
 export interface VideoMatteEstimateOptions {
   mode: VideoWatermarkMode;
   sensitivity?: number;
-  /** Max alpha allowed for pure unblend before routing core pixels to `removelogo` (default 0.78) */
+  /** Max alpha allowed for pure unblend before routing core pixels to inpaint/`removelogo` (default 0.72) */
   maxUnblendAlpha?: number;
   /** Whether to align sampled patches via local NCC before estimating (recommended for drifting tracks) */
   alignPatches?: boolean;
-  /** Use ITU-R BT.709 matrix for HD (>= 700p) RGBA <-> TV-YUV420 conversion */
+  /** Use ITU-R BT.709 matrix for RGBA <-> YUV420 conversion (ignored for direct `yuv420p` samples) */
   useBt709?: boolean;
+  /** Input sample byte layout: `'rgba'` (4 B/px, browser canvas) or `'yuv420p'` (1.5 B/px, native FFmpeg) */
+  sampleFormat?: 'rgba' | 'yuv420p';
+  /** Explicit color range (`true` = PC full-range 0..255, `false` = TV limited 16..235). Auto-detected on raw `yuv420p` if omitted. */
+  isFullRange?: boolean;
 }
 
 export interface AutoJumpSegment {
@@ -206,7 +223,8 @@ function enforceEvenPadding(
   headroomLeft: number,
   headroomTop: number,
   headroomRight: number,
-  headroomBottom: number
+  headroomBottom: number,
+  lockLeftTopParity = false
 ): RoiPadding {
   let pl = padLeft;
   let pt = padTop;
@@ -217,20 +235,25 @@ function enforceEvenPadding(
 
   // FFmpeg yuv420p crop/removelogo/blend/alphamerge strictly require even dimensions
   // so cropped video frames ALWAYS match generated lossless PNG sizes 1:1!
-  // Prefer adjusting right/bottom padding BEFORE left/top so even crop origins (rx - pl, ry - pt) stay intact!
+  // When lockLeftTopParity=true, NEVER adjust pl/pt by ±1 so even crop origins (rx - pl, ry - pt)
+  // stay strictly even on the 4:2:0 chroma grid even when the box touches right/bottom edges!
   if ((iw + pl + pr) % 2 !== 0) {
     if (pr < headroomRight) pr += 1;
     else if (pr > 0) pr -= 1;
+    else if (!lockLeftTopParity && pl < headroomLeft) pl += 1;
+    else if (!lockLeftTopParity && pl > 0) pl -= 1;
+    else if (iw > 4) iw -= 1;
     else if (pl < headroomLeft) pl += 1;
     else if (pl > 0) pl -= 1;
-    else if (iw > 4) iw -= 1;
   }
   if ((ih + pt + pb) % 2 !== 0) {
     if (pb < headroomBottom) pb += 1;
     else if (pb > 0) pb -= 1;
+    else if (!lockLeftTopParity && pt < headroomTop) pt += 1;
+    else if (!lockLeftTopParity && pt > 0) pt -= 1;
+    else if (ih > 4) ih -= 1;
     else if (pt < headroomTop) pt += 1;
     else if (pt > 0) pt -= 1;
-    else if (ih > 4) ih -= 1;
   }
 
   return {
@@ -302,7 +325,8 @@ export function computeRoiPadding(
     headroomLeft,
     headroomTop,
     headroomRight,
-    headroomBottom
+    headroomBottom,
+    true
   );
 }
 
@@ -884,7 +908,8 @@ function bilateral3x3Float(
 }
 
 /**
- * Removes tiny isolated speckles (< minArea pixels) from a binary mask using fast iterative BFS.
+ * Removes tiny isolated speckles (< minArea pixels) from a binary mask using fast 8-connected BFS
+ * (8-connectivity preserves 1px diagonal strokes like `/`, `\`, and thin Latin/CJK font serifs).
  */
 function pruneSmallComponents(mask: Uint8Array, w: number, h: number, minArea: number): Uint8Array {
   const n = w * h;
@@ -905,21 +930,19 @@ function pruneSmallComponents(mask: Uint8Array, w: number, h: number, minArea: n
       comp[cLen++] = idx;
       const x = idx % w;
       const y = (idx - x) / w;
-      if (x > 0 && out[idx - 1] && !visited[idx - 1]) {
-        visited[idx - 1] = 1;
-        queue[qt++] = idx - 1;
-      }
-      if (x + 1 < w && out[idx + 1] && !visited[idx + 1]) {
-        visited[idx + 1] = 1;
-        queue[qt++] = idx + 1;
-      }
-      if (y > 0 && out[idx - w] && !visited[idx - w]) {
-        visited[idx - w] = 1;
-        queue[qt++] = idx - w;
-      }
-      if (y + 1 < h && out[idx + w] && !visited[idx + w]) {
-        visited[idx + w] = 1;
-        queue[qt++] = idx + w;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < h ? y + 1 : h - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < w ? x + 1 : w - 1;
+      for (let ny = y0; ny <= y1; ny++) {
+        const nRow = ny * w;
+        for (let nx = x0; nx <= x1; nx++) {
+          const ni = nRow + nx;
+          if (out[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            queue[qt++] = ni;
+          }
+        }
       }
     }
     if (cLen < minArea) {
@@ -930,8 +953,9 @@ function pruneSmallComponents(mask: Uint8Array, w: number, h: number, minArea: n
 }
 
 /**
- * Solves 2D Poisson integration: Laplacian(u) = div(gx, gy) on a small ROI with
- * Dirichlet u = 0 on clean padding ring pixels (and Neumann zero-flux on video-touching edges).
+ * Solves 2D Poisson integration: Laplacian(u) = div(gx, gy) on the full padded ROI with
+ * Dirichlet u = 0 ONLY on the outermost 1px padded boundary (and Neumann zero-flux on video-touching edges),
+ * using optimal dynamic SOR omega = 2 / (1 + sin(pi / maxDim)) so wide banners & tight boxes converge cleanly.
  */
 function solvePoissonFromGradients(
   gx: Float32Array,
@@ -942,14 +966,13 @@ function solvePoissonFromGradients(
   innerY: number,
   innerW: number,
   innerH: number,
-  iterations = 70
+  iterations = 140
 ): Float32Array {
   const n = w * h;
   const div = new Float32Array(n);
   const u = new Float32Array(n);
 
-  // Compute discrete divergence div(gx, gy) = (gx(x,y) - gx(x-1,y)) + (gy(x,y) - gy(x,y-1))
-  // Wait: using forward differences gx[x,y] = I(x+1,y)-I(x,y), Laplacian I(x+1)+I(x-1)+I(y+1)+I(y-1)-4I = gx(x)-gx(x-1)+gy(y)-gy(y-1)
+  // Using forward differences gx[x,y] = I(x+1,y)-I(x,y), Laplacian = gx(x)-gx(x-1)+gy(y)-gy(y-1)
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
@@ -963,13 +986,15 @@ function solvePoissonFromGradients(
     }
   }
 
-  // Interior solve box: pixels inside inner box are solved; clean border ring pixels are pinned to 0.
-  const xStart = innerX > 0 ? innerX : 0;
-  const yStart = innerY > 0 ? innerY : 0;
-  const xEnd = innerX + innerW < w ? innerX + innerW : w;
-  const yEnd = innerY + innerH < h ? innerY + innerH : h;
+  // Solve on full padded ROI, pinning ONLY the outermost 1px border where padded
+  // (avoids pinching tight boxes at innerX-1 while keeping Neumann zero-flux at video borders).
+  const xStart = innerX > 0 ? 1 : 0;
+  const yStart = innerY > 0 ? 1 : 0;
+  const xEnd = innerX + innerW < w ? w - 1 : w;
+  const yEnd = innerY + innerH < h ? h - 1 : h;
 
-  const omega = 1.65;
+  const maxDim = Math.max(8, Math.max(xEnd - xStart, yEnd - yStart));
+  const omega = clamp(2 / (1 + Math.sin(Math.PI / maxDim)), 1.55, 1.93);
   for (let it = 0; it < iterations; it++) {
     for (let y = yStart; y < yEnd; y++) {
       const row = y * w;
@@ -1269,7 +1294,7 @@ function solveHarmonicScalarInpaint(
     }
   }
 
-  const omega = 1.68;
+  const omega = clamp(2 / (1 + Math.sin(Math.PI / Math.max(8, Math.min(w, h)))), 1.6, 1.92);
   for (let it = 0; it < iterations; it++) {
     for (let k = 0; k < mLen; k++) {
       const idx = maskedIndices[k];
@@ -1303,14 +1328,40 @@ function solveHarmonicScalarInpaint(
 }
 
 /**
- * Converts an RGBA patch (`w x h`, both even) to TV-range planar Y (`w x h`) and 2x2-averaged U, V (`w/2 x h/2`).
- * Note: For neutral white/gray/black watermarks, W_Y/W_U/W_V are invariant to BT.601 vs BT.709 decode!
+ * Directly unpacks a raw planar `yuv420p` patch (`w * h * 1.5` bytes, zero RGB<->YUV drift!).
  */
-function rgbaToTvYuv420(
+function unpackYuv420pPatch(
+  raw: Uint8ClampedArray | Uint8Array,
+  w: number,
+  h: number
+): { y: Float32Array; u: Float32Array; v: Float32Array } {
+  const n = w * h;
+  const cw = w >> 1;
+  const ch = h >> 1;
+  const cn = cw * ch;
+  const yPlane = new Float32Array(n);
+  const uPlane = new Float32Array(cn);
+  const vPlane = new Float32Array(cn);
+  for (let i = 0; i < n; i++) yPlane[i] = raw[i];
+  const uOff = n;
+  const vOff = n + cn;
+  for (let i = 0; i < cn; i++) {
+    uPlane[i] = raw[uOff + i];
+    vPlane[i] = raw[vOff + i];
+  }
+  return { y: yPlane, u: uPlane, v: vPlane };
+}
+
+/**
+ * Converts an RGBA patch (`w x h`, both even) to planar Y (`w x h`) and 2x2-averaged U, V (`w/2 x h/2`)
+ * in either TV limited range (`16..235 / 16..240`) or PC full range (`0..255`).
+ */
+function rgbaToYuv420(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
-  useBt709 = false
+  useBt709 = false,
+  isFullRange = false
 ): { y: Float32Array; u: Float32Array; v: Float32Array } {
   const n = w * h;
   const cw = w >> 1;
@@ -1318,8 +1369,9 @@ function rgbaToTvYuv420(
   const yPlane = new Float32Array(n);
   const uFull = new Float32Array(n);
   const vFull = new Float32Array(n);
-  const yScale = 219 / 255;
-  const cScale = 224 / 255;
+  const yOff = isFullRange ? 0 : 16;
+  const yScale = isFullRange ? 1 : 219 / 255;
+  const cScale = isFullRange ? 1 : 224 / 255;
   const kr = useBt709 ? 0.2126 : 0.299;
   const kg = useBt709 ? 0.7152 : 0.587;
   const kb = useBt709 ? 0.0722 : 0.114;
@@ -1333,7 +1385,7 @@ function rgbaToTvYuv420(
     const r = rgba[p4];
     const g = rgba[p4 + 1];
     const b = rgba[p4 + 2];
-    yPlane[i] = 16 + (kr * r + kg * g + kb * b) * yScale;
+    yPlane[i] = yOff + (kr * r + kg * g + kb * b) * yScale;
     uFull[i] = 128 + (ur * r + ug * g + 0.5 * b) * cScale;
     vFull[i] = 128 + (0.5 * r + vg * g + vb * b) * cScale;
   }
@@ -1493,14 +1545,19 @@ export function estimateVideoWatermarkMatte(
   const ch = h >> 1;
   const cn = cw * ch;
   const sensitivity = clamp(options.sensitivity ?? 0.65, 0.25, 1.0);
-  const maxUnblendAlpha = clamp(options.maxUnblendAlpha ?? 0.82, 0.55, 0.88);
+  const maxUnblendAlpha = clamp(options.maxUnblendAlpha ?? 0.72, 0.55, 0.85);
   const mode = options.mode;
+  const isRawYuv420 =
+    options.sampleFormat === 'yuv420p' &&
+    rawSamples.length > 0 &&
+    rawSamples[0].length >= n + 2 * cn &&
+    rawSamples[0].length < n * 4;
 
   const samples =
-    options.alignPatches && rawSamples.length >= 3
+    !isRawYuv420 && options.alignPatches && rawSamples.length >= 3
       ? alignDriftingPatches(rawSamples, w, h, innerX, innerY, innerW, innerH, 3)
       : rawSamples;
-  const N = samples.length;
+  const rawN = samples.length;
 
   const offsetRgba = new Uint8ClampedArray(n * 4);
   const keepRgba = new Uint8ClampedArray(n * 4);
@@ -1519,7 +1576,7 @@ export function estimateVideoWatermarkMatte(
     featherRgba[p4 + 3] = 255;
   }
 
-  if (N === 0 || w < 4 || h < 4) {
+  if (rawN === 0 || w < 4 || h < 4) {
     return {
       padW: w,
       padH: h,
@@ -1533,134 +1590,569 @@ export function estimateVideoWatermarkMatte(
       coreMaskRgba,
       featherRgba,
       hasCoreMask: false,
+      coreMaskPixelCount: 0,
       strokeCoverage: 0,
       translucentFraction: 0,
       meanAlpha: 0,
       motionStd: 0,
-      sampleCount: N,
+      sampleCount: rawN,
+      isFullRange: Boolean(options.isFullRange),
+      activeFrameRatio: 0,
+      warningLowCoverage: true,
     };
   }
 
-  // Convert N RGBA patches to TV-range planar Y (w x h) and 2x2-averaged U, V (cw x ch)
+  // Decode samples into planar Y (w x h) and 2x2 U, V (cw x ch):
+  //  - Native Desktop path passes direct raw `yuv420p` (zero RGB<->YUV matrix drift!)
+  //  - Web/Android canvas fallback passes RGBA and converts using exact color matrix & range.
   const useBt709 = Boolean(options.useBt709);
-  const yFrames: Float32Array[] = new Array(N);
-  const uFrames: Float32Array[] = new Array(N);
-  const vFrames: Float32Array[] = new Array(N);
-  for (let k = 0; k < N; k++) {
-    const yuv = rgbaToTvYuv420(samples[k], w, h, useBt709);
-    yFrames[k] = yuv.y;
-    uFrames[k] = yuv.u;
-    vFrames[k] = yuv.v;
+  const rawYFrames: Float32Array[] = new Array(rawN);
+  const rawUFrames: Float32Array[] = new Array(rawN);
+  const rawVFrames: Float32Array[] = new Array(rawN);
+  let isFullRange = Boolean(options.isFullRange);
+
+  if (isRawYuv420) {
+    let extremeCnt = 0;
+    let minYVal = 255;
+    let maxYVal = 0;
+    for (let k = 0; k < rawN; k++) {
+      const yuv = unpackYuv420pPatch(samples[k], w, h);
+      rawYFrames[k] = yuv.y;
+      rawUFrames[k] = yuv.u;
+      rawVFrames[k] = yuv.v;
+      if (options.isFullRange === undefined) {
+        const yf = yuv.y;
+        for (let i = 0; i < n; i++) {
+          const v = yf[i];
+          if (v < minYVal) minYVal = v;
+          if (v > maxYVal) maxYVal = v;
+          if (v <= 10 || v >= 244) extremeCnt++;
+        }
+      }
+    }
+    if (options.isFullRange === undefined) {
+      isFullRange = extremeCnt / Math.max(1, rawN * n) > 0.004 || (minYVal <= 6 && maxYVal >= 248);
+    }
+  } else {
+    for (let k = 0; k < rawN; k++) {
+      const yuv = rgbaToYuv420(samples[k], w, h, useBt709, isFullRange);
+      rawYFrames[k] = yuv.y;
+      rawUFrames[k] = yuv.u;
+      rawVFrames[k] = yuv.v;
+    }
   }
+
+  // Range-aware YUV limits (TV limited [16..235 / 16..240] vs PC full-range [0..255])
+  const yMin = isFullRange ? 0 : 16;
+  const yMax = isFullRange ? 255 : 235;
+  const cMin = isFullRange ? 0 : 16;
+  const cMax = isFullRange ? 255 : 240;
+  const ySpan = yMax - yMin;
+  const yToRgbScale = isFullRange ? 1.0 : 255 / 219;
+  const yLowClip = yMin + 2;
+  const yHighClip = yMax - 2;
+
+  // Deduplicate frozen/identical VFR pause frames BEFORE Pass-1 temporal median so repeated
+  // identical frames cannot hijack the median, while keeping all frames on genuinely static clips!
+  let yFrames = rawYFrames;
+  let uFrames = rawUFrames;
+  let vFrames = rawVFrames;
+  if (rawN >= 6) {
+    const stride = Math.max(1, Math.floor(n / 256));
+    const subCnt = Math.ceil(n / stride);
+    const kept: number[] = [0];
+    for (let k = 1; k < rawN; k++) {
+      const yk = rawYFrames[k];
+      let isDup = false;
+      for (let j = 0; j < kept.length; j++) {
+        const yj = rawYFrames[kept[j]];
+        let ae = 0;
+        for (let i = 0; i < n; i += stride) {
+          ae += Math.abs(yk[i] - yj[i]);
+        }
+        if (ae / subCnt < 0.75) {
+          isDup = true;
+          break;
+        }
+      }
+      if (!isDup) kept.push(k);
+    }
+    if (kept.length >= Math.min(rawN, 8) && kept.length < rawN) {
+      yFrames = kept.map((idx) => rawYFrames[idx]);
+      uFrames = kept.map((idx) => rawUFrames[idx]);
+      vFrames = kept.map((idx) => rawVFrames[idx]);
+    }
+  }
+
+  let N = yFrames.length;
+  let activeFrameRatio = 1.0;
 
   // ---- Pass 1: Temporal Median Gradient Poisson (Y, U, V) + Outer-Ring Smoothness Weights ----
-  const gxY = new Float32Array(n);
-  const gyY = new Float32Array(n);
-  const medY = new Float32Array(n);
-  const stdY = new Float32Array(n);
-  const buf = new Float32Array(N);
-  const gBuf = new Float32Array(N);
+  // Wrapped in a helper so intermittent / partial-presence watermarks (<50% of frames) can
+  // automatically re-run Pass 1 on their coherent active frame cluster instead of outputting 0!
+  const scanMinX = innerX >= 4 ? innerX - 1 : innerX;
+  const scanMinY = innerY >= 4 ? innerY - 1 : innerY;
+  const scanMaxX = innerX + innerW <= w - 4 ? innerX + innerW + 1 : innerX + innerW;
+  const scanMaxY = innerY + innerH <= h - 4 ? innerY + innerH + 1 : innerY + innerH;
 
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const idx = row + x;
-      let sum = 0;
-      let sum2 = 0;
-      for (let k = 0; k < N; k++) {
-        const v = yFrames[k][idx];
-        buf[k] = v;
-        sum += v;
-        sum2 += v * v;
-      }
-      medY[idx] = medianOfArray(buf, N);
-      const mean = sum / N;
-      stdY[idx] = Math.sqrt(Math.max(0, sum2 / N - mean * mean));
+  const computePass1 = (
+    curY: Float32Array[],
+    curU: Float32Array[],
+    curV: Float32Array[]
+  ) => {
+    const curN = curY.length;
+    const gxY = new Float32Array(n);
+    const gyY = new Float32Array(n);
+    const medY = new Float32Array(n);
+    const stdY = new Float32Array(n);
+    const buf = new Float32Array(curN);
+    const gBuf = new Float32Array(curN);
 
-      if (x + 1 < w) {
-        for (let k = 0; k < N; k++) gBuf[k] = yFrames[k][idx + 1] - yFrames[k][idx];
-        gxY[idx] = medianOfArray(gBuf, N);
-      }
-      if (y + 1 < h) {
-        for (let k = 0; k < N; k++) gBuf[k] = yFrames[k][idx + w] - yFrames[k][idx];
-        gyY[idx] = medianOfArray(gBuf, N);
-      }
-    }
-  }
-
-  // Temporal median gradients on 2x2 chroma planes U, V (catches colored logos even when Y matches bg!)
-  const gxU = new Float32Array(cn);
-  const gyU = new Float32Array(cn);
-  const gxV = new Float32Array(cn);
-  const gyV = new Float32Array(cn);
-  const medU = new Float32Array(cn);
-  const medV = new Float32Array(cn);
-
-  for (let uy = 0; uy < ch; uy++) {
-    const row = uy * cw;
-    for (let ux = 0; ux < cw; ux++) {
-      const idx = row + ux;
-      for (let k = 0; k < N; k++) buf[k] = uFrames[k][idx];
-      medU[idx] = medianOfArray(buf, N);
-      for (let k = 0; k < N; k++) buf[k] = vFrames[k][idx];
-      medV[idx] = medianOfArray(buf, N);
-
-      if (ux + 1 < cw) {
-        for (let k = 0; k < N; k++) gBuf[k] = uFrames[k][idx + 1] - uFrames[k][idx];
-        gxU[idx] = medianOfArray(gBuf, N);
-        for (let k = 0; k < N; k++) gBuf[k] = vFrames[k][idx + 1] - vFrames[k][idx];
-        gxV[idx] = medianOfArray(gBuf, N);
-      }
-      if (uy + 1 < ch) {
-        for (let k = 0; k < N; k++) gBuf[k] = uFrames[k][idx + cw] - uFrames[k][idx];
-        gyU[idx] = medianOfArray(gBuf, N);
-        for (let k = 0; k < N; k++) gBuf[k] = vFrames[k][idx + cw] - vFrames[k][idx];
-        gyV[idx] = medianOfArray(gBuf, N);
-      }
-    }
-  }
-
-  // Estimate background motion level (scaled to 0..255 equivalent for consistent thresholds),
-  // outer-ring Poisson gradient leak, and per-frame outer-ring smoothness weights!
-  let ringStdSum = 0;
-  let ringGradLeakSum = 0;
-  let ringRefSpatialSum = 0;
-  let ringCnt = 0;
-  const refY = yFrames[Math.floor(N / 2)];
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const inside = x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH;
-      if (!inside) {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
         const idx = row + x;
-        ringStdSum += stdY[idx];
-        let leak = 0;
-        let refG = 0;
+        let sum = 0;
+        let sum2 = 0;
+        for (let k = 0; k < curN; k++) {
+          const v = curY[k][idx];
+          buf[k] = v;
+          sum += v;
+          sum2 += v * v;
+        }
+        medY[idx] = medianOfArray(buf, curN);
+        const mean = sum / curN;
+        stdY[idx] = Math.sqrt(Math.max(0, sum2 / curN - mean * mean));
+
         if (x + 1 < w) {
-          leak += Math.abs(gxY[idx]);
-          refG += Math.abs(refY[idx + 1] - refY[idx]);
+          for (let k = 0; k < curN; k++) gBuf[k] = curY[k][idx + 1] - curY[k][idx];
+          gxY[idx] = medianOfArray(gBuf, curN);
         }
         if (y + 1 < h) {
-          leak += Math.abs(gyY[idx]);
-          refG += Math.abs(refY[idx + w] - refY[idx]);
+          for (let k = 0; k < curN; k++) gBuf[k] = curY[k][idx + w] - curY[k][idx];
+          gyY[idx] = medianOfArray(gBuf, curN);
         }
-        ringGradLeakSum += leak;
-        ringRefSpatialSum += refG;
-        ringCnt++;
+      }
+    }
+
+    const gxU = new Float32Array(cn);
+    const gyU = new Float32Array(cn);
+    const gxV = new Float32Array(cn);
+    const gyV = new Float32Array(cn);
+    const medU = new Float32Array(cn);
+    const medV = new Float32Array(cn);
+    const stdU = new Float32Array(cn);
+    const stdV = new Float32Array(cn);
+
+    for (let uy = 0; uy < ch; uy++) {
+      const row = uy * cw;
+      for (let ux = 0; ux < cw; ux++) {
+        const idx = row + ux;
+        let su = 0;
+        let su2 = 0;
+        let sv = 0;
+        let sv2 = 0;
+        for (let k = 0; k < curN; k++) {
+          const uv = curU[k][idx];
+          buf[k] = uv;
+          su += uv;
+          su2 += uv * uv;
+        }
+        medU[idx] = medianOfArray(buf, curN);
+        const mu = su / curN;
+        stdU[idx] = Math.sqrt(Math.max(0, su2 / curN - mu * mu));
+
+        for (let k = 0; k < curN; k++) {
+          const vv = curV[k][idx];
+          buf[k] = vv;
+          sv += vv;
+          sv2 += vv * vv;
+        }
+        medV[idx] = medianOfArray(buf, curN);
+        const mv = sv / curN;
+        stdV[idx] = Math.sqrt(Math.max(0, sv2 / curN - mv * mv));
+
+        if (ux + 1 < cw) {
+          for (let k = 0; k < curN; k++) gBuf[k] = curU[k][idx + 1] - curU[k][idx];
+          gxU[idx] = medianOfArray(gBuf, curN);
+          for (let k = 0; k < curN; k++) gBuf[k] = curV[k][idx + 1] - curV[k][idx];
+          gxV[idx] = medianOfArray(gBuf, curN);
+        }
+        if (uy + 1 < ch) {
+          for (let k = 0; k < curN; k++) gBuf[k] = curU[k][idx + cw] - curU[k][idx];
+          gyU[idx] = medianOfArray(gBuf, curN);
+          for (let k = 0; k < curN; k++) gBuf[k] = curV[k][idx + cw] - curV[k][idx];
+          gyV[idx] = medianOfArray(gBuf, curN);
+        }
+      }
+    }
+
+    // Outer-ring statistics: use MEDIAN (p50) for ringGradLeak so a stationary UI bar / letterbox
+    // edge touching one side of the padding ring NEVER spikes poissonThresh to 12.0!
+    let ringStdSum = 0;
+    let ringRefSpatialSum = 0;
+    let ringCnt = 0;
+    const ringLeakVals: number[] = [];
+    const refY = curY[Math.floor(curN / 2)];
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const inside = x >= innerX && x < innerX + innerW && y >= innerY && y < innerY + innerH;
+        if (!inside) {
+          const idx = row + x;
+          ringStdSum += stdY[idx];
+          let leak = 0;
+          let refG = 0;
+          if (x + 1 < w) {
+            leak += Math.abs(gxY[idx]);
+            refG += Math.abs(refY[idx + 1] - refY[idx]);
+          }
+          if (y + 1 < h) {
+            leak += Math.abs(gyY[idx]);
+            refG += Math.abs(refY[idx + w] - refY[idx]);
+          }
+          ringLeakVals.push(leak * 0.5);
+          ringRefSpatialSum += refG;
+          ringCnt++;
+        }
+      }
+    }
+
+    let ringCStdSum = 0;
+    let ringCCnt = 0;
+    for (let uy = 0; uy < ch; uy++) {
+      const cRow = uy * cw;
+      const ly = uy << 1;
+      for (let ux = 0; ux < cw; ux++) {
+        const lx = ux << 1;
+        const inside = lx >= innerX && lx < innerX + innerW && ly >= innerY && ly < innerY + innerH;
+        if (!inside) {
+          const cidx = cRow + ux;
+          ringCStdSum += Math.max(stdU[cidx], stdV[cidx]);
+          ringCCnt++;
+        }
+      }
+    }
+
+    let motionStdY = ringCnt > 0 ? ringStdSum / ringCnt : 0;
+    let ringGradLeak = 0.8;
+    if (ringLeakVals.length > 0) {
+      ringLeakVals.sort((a, b) => a - b);
+      ringGradLeak = ringLeakVals[ringLeakVals.length >> 1];
+    }
+    const ringSpatialRoughness = ringCnt > 0 ? (ringRefSpatialSum / ringCnt) * yToRgbScale : 6;
+    if (ringCnt === 0) {
+      const tmpStd = new Float32Array(stdY);
+      tmpStd.sort();
+      motionStdY = tmpStd[Math.floor(n * 0.75)] || 0;
+    }
+    const motionStd = motionStdY * yToRgbScale;
+    const motionStdC = ringCCnt > 0 ? ringCStdSum / ringCCnt : 0;
+
+    // Solve 2D Poisson integration on full padded ROI with optimal dynamic SOR
+    const poissonIters = clamp(Math.round(Math.max(w, h) * 2.4), 140, 360);
+    const pY = solvePoissonFromGradients(gxY, gyY, w, h, innerX, innerY, innerW, innerH, poissonIters);
+    const cInnerX = innerX >> 1;
+    const cInnerY = innerY >> 1;
+    const cInnerW = Math.max(1, (innerX + innerW + 1) >> 1) - cInnerX;
+    const cInnerH = Math.max(1, (innerY + innerH + 1) >> 1) - cInnerY;
+    const cPoissonIters = clamp(Math.round(Math.max(cw, ch) * 2.4), 85, 200);
+    const pU = solvePoissonFromGradients(gxU, gyU, cw, ch, cInnerX, cInnerY, cInnerW, cInnerH, cPoissonIters);
+    const pV = solvePoissonFromGradients(gxV, gyV, cw, ch, cInnerX, cInnerY, cInnerW, cInnerH, cPoissonIters);
+
+    // Spatial top-hat + bottom-hat on temporal median (essential for static/slow scenes)
+    const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.16), 5, 20);
+    const openY = morphBox2D(morphBox2D(medY, w, h, morphRadius, false), w, h, morphRadius, true);
+    const closeY = morphBox2D(morphBox2D(medY, w, h, morphRadius, true), w, h, morphRadius, false);
+    const cMorphR = clamp(morphRadius >> 1, 3, 10);
+    const openU = morphBox2D(morphBox2D(medU, cw, ch, cMorphR, false), cw, ch, cMorphR, true);
+    const closeU = morphBox2D(morphBox2D(medU, cw, ch, cMorphR, true), cw, ch, cMorphR, false);
+    const openV = morphBox2D(morphBox2D(medV, cw, ch, cMorphR, false), cw, ch, cMorphR, true);
+    const closeV = morphBox2D(morphBox2D(medV, cw, ch, cMorphR, true), cw, ch, cMorphR, false);
+
+    const tempTrust = curN >= 4 ? clamp((motionStd - 3) / 10, 0, 1) : 0;
+
+    // Range-scaled hysteresis thresholds (exact TV-range thresholds when ySpan=219; scaled cleanly for 0..255 PC!)
+    const rangeScale = ySpan / 219;
+    const poissonThresh = clamp((9.5 - sensitivity * 6.0) * rangeScale + ringGradLeak * 1.4, 3.6 * rangeScale, 12.0 * rangeScale);
+    const spatialThresh = (14.5 - sensitivity * 8.5) * rangeScale;
+    const weakMagThresh = clamp(1.6 * rangeScale + ringGradLeak * 1.1, 1.6 * rangeScale, 4.2 * rangeScale);
+    const weakGradThresh = clamp(2.4 * rangeScale + ringGradLeak * 1.5, 2.4 * rangeScale, 6.2 * rangeScale);
+
+    const strongMask = new Uint8Array(n);
+    const weakMask = new Uint8Array(n);
+    const softWeakMask = new Uint8Array(n);
+    const varDropMap = new Float32Array(n);
+    const varDropYMap = new Float32Array(n);
+    const sMagMap = new Float32Array(n);
+
+    for (let y = scanMinY; y < scanMaxY; y++) {
+      const row = y * w;
+      const uy = Math.min(ch - 1, y >> 1);
+      const cRow = uy * cw;
+      for (let x = scanMinX; x < scanMaxX; x++) {
+        const idx = row + x;
+        const cidx = cRow + Math.min(cw - 1, x >> 1);
+
+        // Compensate 4:2:0 half-resolution chroma attenuation (1.30x weight on thin colored text)
+        const pMag = Math.max(Math.abs(pY[idx]), Math.abs(pU[cidx]) * 1.3, Math.abs(pV[cidx]) * 1.3);
+        const gFwd =
+          Math.max(Math.abs(gxY[idx]), Math.abs(gxU[cidx]) * 1.2, Math.abs(gxV[cidx]) * 1.2) +
+          Math.max(Math.abs(gyY[idx]), Math.abs(gyU[cidx]) * 1.2, Math.abs(gyV[cidx]) * 1.2);
+        const gBwd =
+          (x > 0 ? Math.abs(gxY[idx - 1]) : 0) + (y > 0 ? Math.abs(gyY[idx - w]) : 0);
+        const pGrad = Math.max(gFwd, gBwd);
+
+        const varDropY =
+          motionStd >= 8 && curN >= 5
+            ? clamp(1 - stdY[idx] / Math.max(6.8 * rangeScale, motionStdY), 0, 1)
+            : 0;
+        const varDropC =
+          motionStdC >= 4.5 && curN >= 5
+            ? clamp(1 - Math.max(stdU[cidx], stdV[cidx]) / Math.max(4.0, motionStdC), 0, 1)
+            : 0;
+        const varDrop = Math.max(varDropY, varDropC * 0.9);
+        varDropMap[idx] = varDrop;
+        varDropYMap[idx] = varDropY;
+
+        const topHat = Math.max(
+          medY[idx] - openY[idx],
+          (medU[cidx] - openU[cidx]) * 1.25,
+          (medV[cidx] - openV[cidx]) * 1.25
+        );
+        const botHat = Math.max(
+          closeY[idx] - medY[idx],
+          (closeU[cidx] - medU[cidx]) * 1.25,
+          (closeV[cidx] - medV[cidx]) * 1.25
+        );
+        const sMag = Math.max(topHat, botHat);
+        sMagMap[idx] = sMag;
+
+        const hitStrong =
+          (tempTrust > 0.2 &&
+            (pMag >= poissonThresh ||
+              pGrad >= poissonThresh * 1.15 ||
+              (pMag >= poissonThresh * 0.55 && pGrad >= poissonThresh * 0.65) ||
+              (varDrop >= 0.45 - sensitivity * 0.14 &&
+                (pMag >= 2.4 * rangeScale || pGrad >= 3.4 * rangeScale || varDrop >= 0.58)))) ||
+          (1 - tempTrust > 0.2 && sMag >= spatialThresh);
+
+        const hitWeak =
+          hitStrong ||
+          (tempTrust > 0.15 && (pMag >= weakMagThresh || pGrad >= weakGradThresh)) ||
+          (1 - tempTrust > 0.25 && sMag >= 3.8 * rangeScale);
+
+        const hitSoftGlow =
+          tempTrust > 0.15 && (pMag >= weakMagThresh * 1.35 || pGrad >= weakGradThresh * 1.35);
+
+        if (hitStrong) strongMask[idx] = 1;
+        if (hitWeak) weakMask[idx] = 1;
+        if (hitSoftGlow) softWeakMask[idx] = 1;
+      }
+    }
+
+    const isSmoothScene = ringSpatialRoughness < 2.2 && motionStd < 14;
+    const prunedStrong = pruneSmallComponents(strongMask, w, h, 3);
+    const nearSeedRegion = dilateBinaryMask(prunedStrong, w, h, 2);
+    const glowSeedRegion = dilateBinaryMask(prunedStrong, w, h, 4);
+    const rawMask = new Uint8Array(n);
+    const qHyst = new Int32Array(n);
+    let qh = 0;
+    let qt = 0;
+    for (let i = 0; i < n; i++) {
+      if (prunedStrong[i]) {
+        rawMask[i] = 1;
+        qHyst[qt++] = i;
+      }
+    }
+    while (qh < qt) {
+      const idx = qHyst[qh++];
+      const x = idx % w;
+      const y = (idx - x) / w;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < scanMinY || ny >= scanMaxY) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < scanMinX || nx >= scanMaxX) continue;
+          const ni = ny * w + nx;
+          if (
+            !rawMask[ni] &&
+            ((weakMask[ni] && nearSeedRegion[ni]) || (softWeakMask[ni] && glowSeedRegion[ni]))
+          ) {
+            rawMask[ni] = 1;
+            qHyst[qt++] = ni;
+          }
+        }
+      }
+    }
+
+    let supportMask = pruneSmallComponents(rawMask, w, h, 3);
+    if (!options.alignPatches && (isSmoothScene || sensitivity >= 0.85)) {
+      supportMask = dilateBinaryMask(supportMask, w, h, 1);
+    }
+
+    let strongCount = 0;
+    let maskedCount = 0;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        const inside = x >= scanMinX && x < scanMaxX && y >= scanMinY && y < scanMaxY;
+        if (!inside) supportMask[idx] = 0;
+        else {
+          if (supportMask[idx]) maskedCount++;
+          if (prunedStrong[idx]) strongCount++;
+        }
+      }
+    }
+
+    return {
+      gxY,
+      gyY,
+      medY,
+      stdY,
+      gxU,
+      gyU,
+      gxV,
+      gyV,
+      medU,
+      medV,
+      stdU,
+      stdV,
+      ringCnt,
+      motionStdY,
+      motionStd,
+      motionStdC,
+      ringGradLeak,
+      ringSpatialRoughness,
+      pY,
+      pU,
+      pV,
+      openY,
+      closeY,
+      openU,
+      closeU,
+      openV,
+      closeV,
+      tempTrust,
+      spatialThresh,
+      isSmoothScene,
+      strongMask: prunedStrong,
+      supportMask,
+      varDropMap,
+      varDropYMap,
+      sMagMap,
+      strongCount,
+      maskedCount,
+    };
+  };
+
+  let p1 = computePass1(yFrames, uFrames, vFrames);
+
+  // Partial-presence / intermittent watermark rescue (#96 P0 #4):
+  // If all-frame temporal median found almost nothing (< 6 strong pixels) on a clip with >= 6 frames,
+  // cluster frames by interior gradient cosine similarity to isolate the active subset where the
+  // watermark is actually present (e.g., intro/outro fade, pause screens, or un-segmented jump)!
+  if (p1.strongCount < 6 && N >= 6 && mode !== 'delogo') {
+    const gxList: Float32Array[] = new Array(N);
+    const gyList: Float32Array[] = new Array(N);
+    const normList = new Float32Array(N);
+    const stepX = Math.max(1, Math.floor(innerW / 32));
+    const stepY = Math.max(1, Math.floor(innerH / 32));
+    const pts: number[] = [];
+    for (let y = innerY; y < innerY + innerH - 1; y += stepY) {
+      const row = y * w;
+      for (let x = innerX; x < innerX + innerW - 1; x += stepX) {
+        pts.push(row + x);
+      }
+    }
+    const pLen = pts.length;
+    if (pLen >= 16) {
+      for (let k = 0; k < N; k++) {
+        const yf = yFrames[k];
+        const gx = new Float32Array(pLen);
+        const gy = new Float32Array(pLen);
+        let sq = 0;
+        for (let i = 0; i < pLen; i++) {
+          const idx = pts[i];
+          const dx = yf[idx + 1] - yf[idx];
+          const dy = yf[idx + w] - yf[idx];
+          gx[i] = dx;
+          gy[i] = dy;
+          sq += dx * dx + dy * dy;
+        }
+        gxList[k] = gx;
+        gyList[k] = gy;
+        normList[k] = Math.sqrt(sq);
+      }
+
+      // Find the largest coherent cluster of frames with pairwise gradient cosine similarity >= 0.38
+      let bestCluster: number[] = [];
+      for (let seed = 0; seed < N; seed++) {
+        if (normList[seed] < 20) continue;
+        const members: number[] = [seed];
+        for (let j = 0; j < N; j++) {
+          if (j === seed || normList[j] < 20) continue;
+          let dot = 0;
+          const gxs = gxList[seed];
+          const gys = gyList[seed];
+          const gxj = gxList[j];
+          const gyj = gyList[j];
+          for (let i = 0; i < pLen; i++) {
+            dot += gxs[i] * gxj[i] + gys[i] * gyj[i];
+          }
+          const cosSim = dot / Math.max(1e-4, normList[seed] * normList[j]);
+          if (cosSim >= 0.38) members.push(j);
+        }
+        if (members.length > bestCluster.length) {
+          bestCluster = members;
+        }
+      }
+
+      if (bestCluster.length >= 3 && bestCluster.length < Math.ceil(N * 0.78)) {
+        const subY = bestCluster.map((idx) => yFrames[idx]);
+        const subU = bestCluster.map((idx) => uFrames[idx]);
+        const subV = bestCluster.map((idx) => vFrames[idx]);
+        const p1Sub = computePass1(subY, subU, subV);
+        if (p1Sub.strongCount > p1.strongCount + 4) {
+          activeFrameRatio = bestCluster.length / N;
+          yFrames = subY;
+          uFrames = subU;
+          vFrames = subV;
+          N = yFrames.length;
+          p1 = p1Sub;
+        }
       }
     }
   }
 
-  const yToRgbScale = 255 / 219;
-  let motionStdY = ringCnt > 0 ? ringStdSum / ringCnt : 0;
-  const ringGradLeak = ringCnt > 0 ? ringGradLeakSum / (2 * ringCnt) : 0.8;
-  const ringSpatialRoughness = ringCnt > 0 ? (ringRefSpatialSum / ringCnt) * yToRgbScale : 6;
-  if (ringCnt === 0) {
-    const tmpStd = new Float32Array(stdY);
-    tmpStd.sort();
-    motionStdY = tmpStd[Math.floor(n * 0.75)] || 0;
-  }
-  const motionStd = motionStdY * yToRgbScale;
+  const {
+    gxY,
+    gyY,
+    medY,
+    stdY,
+    gxU,
+    gyU,
+    gxV,
+    gyV,
+    stdU,
+    stdV,
+    ringCnt,
+    motionStdY,
+    motionStd,
+    motionStdC,
+    pY,
+    openY,
+    closeY,
+    spatialThresh,
+    strongMask,
+    varDropMap,
+    varDropYMap,
+    sMagMap,
+  } = p1;
+  let supportMask = p1.supportMask;
+  let maskedCount = p1.maskedCount;
 
   // Per-frame smoothness + temporal-diversity weights on outer clean ring:
   // downweights stone-crack / sharp-edge frames 10-30x AND prevents repeated static-scene
@@ -1700,7 +2192,7 @@ export function estimateVideoWatermarkMatte(
       const std = Math.sqrt(Math.max(0, sY2 / ringCnt - mean * mean));
       const grad = gSum / (2 * ringCnt);
       // Guard against a single completely dead black/solid fade frame grabbing 100% weight
-      const isFlatFade = maxV - minV < 0.5 && (mean < 18 || mean > 233);
+      const isFlatFade = maxV - minV < 0.5 && (mean < yLowClip || mean > yHighClip);
       frameWeights[k] = isFlatFade ? 0.05 : 1 / (1 + 0.08 * std * std + 0.6 * grad * grad);
     }
 
@@ -1745,154 +2237,15 @@ export function estimateVideoWatermarkMatte(
     frameWeights.fill(1);
   }
 
-  // Solve 2D Poisson integration from temporal median gradients -> isolates stationary watermark!
-  const poissonIters = clamp(Math.round(Math.max(w, h) * 2.2), 140, 260);
-  const pY = solvePoissonFromGradients(gxY, gyY, w, h, innerX, innerY, innerW, innerH, poissonIters);
-  const cInnerX = innerX >> 1;
-  const cInnerY = innerY >> 1;
-  const cInnerW = Math.max(1, (innerX + innerW + 1) >> 1) - cInnerX;
-  const cInnerH = Math.max(1, (innerY + innerH + 1) >> 1) - cInnerY;
-  const cPoissonIters = clamp(Math.round(Math.max(cw, ch) * 2.2), 80, 160);
-  const pU = solvePoissonFromGradients(gxU, gyU, cw, ch, cInnerX, cInnerY, cInnerW, cInnerH, cPoissonIters);
-  const pV = solvePoissonFromGradients(gxV, gyV, cw, ch, cInnerX, cInnerY, cInnerW, cInnerH, cPoissonIters);
-
-  // Spatial top-hat + bottom-hat on temporal median (essential for static/slow scenes)
-  const morphRadius = clamp(Math.round(Math.min(innerW, innerH) * 0.16), 5, 20);
-  const openY = morphBox2D(morphBox2D(medY, w, h, morphRadius, false), w, h, morphRadius, true);
-  const closeY = morphBox2D(morphBox2D(medY, w, h, morphRadius, true), w, h, morphRadius, false);
-  const cMorphR = clamp(morphRadius >> 1, 3, 10);
-  const openU = morphBox2D(morphBox2D(medU, cw, ch, cMorphR, false), cw, ch, cMorphR, true);
-  const closeU = morphBox2D(morphBox2D(medU, cw, ch, cMorphR, true), cw, ch, cMorphR, false);
-  const openV = morphBox2D(morphBox2D(medV, cw, ch, cMorphR, false), cw, ch, cMorphR, true);
-  const closeV = morphBox2D(morphBox2D(medV, cw, ch, cMorphR, true), cw, ch, cMorphR, false);
-
-  const tempTrust = N >= 4 ? clamp((motionStd - 3) / 10, 0, 1) : 0;
-
-  // Dual-threshold hysteresis discovery gated by actual temporal gradient noise floor `ringGradLeak`
-  // (NEVER inflated by single-frame texture roughness so 1-2px AA star skirts/tips stay 100% captured!)
-  const poissonThresh = clamp(9.5 - sensitivity * 6.0 + ringGradLeak * 1.4, 3.6, 12.0);
-  const spatialThresh = 14.5 - sensitivity * 8.5; // ~9.0 at 0.65 (TV-range Y)
-  const weakMagThresh = clamp(1.6 + ringGradLeak * 1.1, 1.6, 4.2);
-  const weakGradThresh = clamp(2.4 + ringGradLeak * 1.5, 2.4, 6.2);
-
-  const strongMask = new Uint8Array(n);
-  const weakMask = new Uint8Array(n);
-
-  // Allow tight boxes around star tips to discover 1px into the padding ring if pad >= 4
-  const scanMinX = innerX >= 4 ? innerX - 1 : innerX;
-  const scanMinY = innerY >= 4 ? innerY - 1 : innerY;
-  const scanMaxX = innerX + innerW <= w - 4 ? innerX + innerW + 1 : innerX + innerW;
-  const scanMaxY = innerY + innerH <= h - 4 ? innerY + innerH + 1 : innerY + innerH;
-
-  for (let y = scanMinY; y < scanMaxY; y++) {
-    const row = y * w;
-    const uy = Math.min(ch - 1, y >> 1);
-    const cRow = uy * cw;
-    for (let x = scanMinX; x < scanMaxX; x++) {
-      const idx = row + x;
-      const cidx = cRow + Math.min(cw - 1, x >> 1);
-
-      const pMag = Math.max(Math.abs(pY[idx]), Math.abs(pU[cidx]) * 1.15, Math.abs(pV[cidx]) * 1.15);
-      const gFwd =
-        Math.max(Math.abs(gxY[idx]), Math.abs(gxU[cidx]), Math.abs(gxV[cidx])) +
-        Math.max(Math.abs(gyY[idx]), Math.abs(gyU[cidx]), Math.abs(gyV[cidx]));
-      const gBwd =
-        (x > 0 ? Math.abs(gxY[idx - 1]) : 0) + (y > 0 ? Math.abs(gyY[idx - w]) : 0);
-      const pGrad = Math.max(gFwd, gBwd);
-
-      const varDrop =
-        motionStd >= 8 && N >= 5
-          ? clamp(1 - stdY[idx] / Math.max(6.8, motionStdY), 0, 1)
-          : 0;
-
-      const topHat = Math.max(
-        medY[idx] - openY[idx],
-        (medU[cidx] - openU[cidx]) * 1.15,
-        (medV[cidx] - openV[cidx]) * 1.15
-      );
-      const botHat = Math.max(
-        closeY[idx] - medY[idx],
-        (closeU[cidx] - medU[cidx]) * 1.15,
-        (closeV[cidx] - medV[cidx]) * 1.15
-      );
-      const sMag = Math.max(topHat, botHat);
-
-      const hitStrong =
-        (tempTrust > 0.2 &&
-          (pMag >= poissonThresh ||
-            pGrad >= poissonThresh * 1.15 ||
-            (pMag >= poissonThresh * 0.55 && pGrad >= poissonThresh * 0.65) ||
-            (varDrop >= 0.45 - sensitivity * 0.14 &&
-              (pMag >= 2.4 || pGrad >= 3.4 || varDrop >= 0.58)))) ||
-        (1 - tempTrust > 0.2 && sMag >= spatialThresh);
-
-      const hitWeak =
-        hitStrong ||
-        (tempTrust > 0.15 && (pMag >= weakMagThresh || pGrad >= weakGradThresh)) ||
-        (1 - tempTrust > 0.25 && sMag >= 3.8);
-
-      if (hitStrong) strongMask[idx] = 1;
-      if (hitWeak) weakMask[idx] = 1;
-    }
-  }
-
-  const isSmoothScene = ringSpatialRoughness < 2.2 && motionStd < 14;
-  const seedReach = 2;
-  const seedRegion = dilateBinaryMask(pruneSmallComponents(strongMask, w, h, 3), w, h, seedReach);
-  const rawMask = new Uint8Array(n);
-  const qHyst = new Int32Array(n);
-  let qh = 0;
-  let qt = 0;
-  for (let i = 0; i < n; i++) {
-    if (strongMask[i] && seedRegion[i]) {
-      rawMask[i] = 1;
-      qHyst[qt++] = i;
-    }
-  }
-  while (qh < qt) {
-    const idx = qHyst[qh++];
-    const x = idx % w;
-    const y = (idx - x) / w;
-    for (let dy = -1; dy <= 1; dy++) {
-      const ny = y + dy;
-      if (ny < scanMinY || ny >= scanMaxY) continue;
-      for (let dx = -1; dx <= 1; dx++) {
-        const nx = x + dx;
-        if (nx < scanMinX || nx >= scanMaxX) continue;
-        const ni = ny * w + nx;
-        if (!rawMask[ni] && weakMask[ni] && seedRegion[ni]) {
-          rawMask[ni] = 1;
-          qHyst[qt++] = ni;
-        }
-      }
-    }
-  }
-
-  let supportMask = pruneSmallComponents(rawMask, w, h, 3);
-  if (!options.alignPatches && (isSmoothScene || sensitivity >= 0.85)) {
-    supportMask = dilateBinaryMask(supportMask, w, h, 1);
-  }
-
-  // Strictly clip supportMask inside scan bounds (keep >= 2px clean border ring whenever padded!)
-  let maskedCount = 0;
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const idx = row + x;
-      const inside = x >= scanMinX && x < scanMaxX && y >= scanMinY && y < scanMaxY;
-      if (!inside) supportMask[idx] = 0;
-      else if (supportMask[idx]) maskedCount++;
-    }
-  }
-
   // Fallback if detection was nearly empty
   if (maskedCount < 6) {
+    const fallbackThresh = 6.8 * (ySpan / 219);
     for (let y = innerY; y < innerY + innerH; y++) {
       const row = y * w;
       for (let x = innerX; x < innerX + innerW; x++) {
         const idx = row + x;
         const sMag = Math.max(medY[idx] - openY[idx], closeY[idx] - medY[idx]);
-        if (sMag >= 6.8 || mode === 'delogo') {
+        if (sMag >= fallbackThresh || mode === 'delogo') {
           supportMask[idx] = 1;
         }
       }
@@ -1936,11 +2289,15 @@ export function estimateVideoWatermarkMatte(
       coreMaskRgba,
       featherRgba,
       hasCoreMask: false,
+      coreMaskPixelCount: 0,
       strokeCoverage: 1,
       translucentFraction: 0,
       meanAlpha: 1,
       motionStd,
       sampleCount: N,
+      isFullRange,
+      activeFrameRatio,
+      warningLowCoverage: false,
     };
   }
 
@@ -1990,8 +2347,8 @@ export function estimateVideoWatermarkMatte(
     if (bgMaskC[i]) bgCIndices[bcp++] = i;
   }
 
-  const harmonicItersY = clamp(Math.round(Math.max(w, h) * 1.3), 85, 170);
-  const harmonicItersC = clamp(Math.round(Math.max(cw, ch) * 1.3), 55, 110);
+  const harmonicItersY = clamp(Math.round(Math.max(w, h) * 1.5), 90, 220);
+  const harmonicItersC = clamp(Math.round(Math.max(cw, ch) * 1.5), 60, 140);
   const bgY: Float32Array[] = new Array(N);
   const bgU: Float32Array[] = new Array(N);
   const bgV: Float32Array[] = new Array(N);
@@ -2001,42 +2358,99 @@ export function estimateVideoWatermarkMatte(
     bgV[k] = solveHarmonicScalarInpaint(vFrames[k], bgMaskC, cw, ch, bgCIndices, harmonicItersC);
   }
 
+  // Per-pixel temporal median residuals (I_k - B_k) on Y, U, V:
+  // Used for accurate bi-polar polarity (even white-in-dark-pill), neutral-removed chromaticity,
+  // clean boundary-step exterior hygiene, and residual-gated tight opaque core masks!
+  const medResY = new Float32Array(n);
+  const medAbsResY = new Float32Array(n);
+  const medResU = new Float32Array(cn);
+  const medResV = new Float32Array(cn);
+  const medAbsResC = new Float32Array(cn);
+  const resBuf = new Float32Array(N);
+  const absBuf = new Float32Array(N);
+  for (let bi = 0; bi < bgMaskCount; bi++) {
+    const idx = bgIndices[bi];
+    for (let k = 0; k < N; k++) {
+      const d = yFrames[k][idx] - bgY[k][idx];
+      resBuf[k] = d;
+      absBuf[k] = Math.abs(d);
+    }
+    medResY[idx] = medianOfArray(resBuf, N);
+    medAbsResY[idx] = medianOfArray(absBuf, N);
+  }
+  for (let ci = 0; ci < bgMaskCCnt; ci++) {
+    const cidx = bgCIndices[ci];
+    for (let k = 0; k < N; k++) {
+      const du = uFrames[k][cidx] - bgU[k][cidx];
+      resBuf[k] = du;
+      absBuf[k] = Math.abs(du);
+    }
+    medResU[cidx] = medianOfArray(resBuf, N);
+    const absU = medianOfArray(absBuf, N);
+    for (let k = 0; k < N; k++) {
+      const dv = vFrames[k][cidx] - bgV[k][cidx];
+      resBuf[k] = dv;
+      absBuf[k] = Math.abs(dv);
+    }
+    medResV[cidx] = medianOfArray(resBuf, N);
+    const absV = medianOfArray(absBuf, N);
+    medAbsResC[cidx] = Math.max(absU, absV);
+  }
+
   // ---- Pass 2b: Classify Watermark Color Structure (Uniform / Bi-Polar / Multi-Color) ----
   let maxPosPY = 0;
   let maxNegPY = 0;
+  let maxPosRes = 0;
+  let maxNegRes = 0;
   for (let i = 0; i < bgMaskCount; i++) {
     const idx = bgIndices[i];
     if (!supportMask[idx]) continue;
     const v = pY[idx];
     if (v > maxPosPY) maxPosPY = v;
     if (-v > maxNegPY) maxNegPY = -v;
+    const rv = medResY[idx];
+    if (rv > maxPosRes) maxPosRes = rv;
+    if (-rv > maxNegRes) maxNegRes = -rv;
   }
   const maxAbsPY = Math.max(maxPosPY, maxNegPY);
+  const maxAbsRes = Math.max(maxPosRes, maxNegRes);
   const posThresh = Math.max(3.5, maxPosPY * 0.45);
   const negThresh = Math.max(3.5, maxNegPY * 0.45);
+  const posResThresh = Math.max(4.0, maxPosRes * 0.48);
+  const negResThresh = Math.max(4.0, maxNegRes * 0.48);
 
   const posCore: number[] = [];
   const negCore: number[] = [];
   for (let i = 0; i < bgMaskCount; i++) {
     const idx = bgIndices[i];
     if (!supportMask[idx]) continue;
-    if (pY[idx] >= posThresh) posCore.push(idx);
-    else if (pY[idx] <= -negThresh) negCore.push(idx);
+    const rv = medResY[idx];
+    // Classify per-pixel polarity primarily by `medResY` (handles white text inside dark pill!)
+    if (rv >= posResThresh || (pY[idx] >= posThresh && rv >= 1.5)) {
+      posCore.push(idx);
+    } else if (rv <= -negResThresh || (pY[idx] <= -negThresh && rv <= -1.5)) {
+      negCore.push(idx);
+    }
   }
 
-  // Measure chroma magnitude & spatial uniformity across ALL supportMask chroma blocks
-  // (must scan all support blocks, not just luma domCore, so mid-luma colored icons like Bilibili pink are caught!)
-  let maxAbsChroma = 0;
-  let minPU = 1e9;
-  let maxPU = -1e9;
-  let minPV = 1e9;
-  let maxPV = -1e9;
-  let sumPU = 0;
-  let sumPV = 0;
-  let sumPU2 = 0;
-  let sumPV2 = 0;
+  // Evaluate NEUTRAL-REMOVED chromaticity coherence across support chroma blocks:
+  // A pure white/black watermark (W_UV = 128) over a vivid colored scene produces `dU = a*(128 - B_U)`,
+  // so subtracting `a_prelim * (128 - B_UV)` cancels scene-induced chroma delta to ~0!
+  let maxRemChroma = 0;
+  let minRemU = 1e9;
+  let maxRemU = -1e9;
+  let minRemV = 1e9;
+  let maxRemV = -1e9;
+  let sumRemU = 0;
+  let sumRemV = 0;
+  let sumRemU2 = 0;
+  let sumRemV2 = 0;
   let supportCCnt = 0;
   const domCore = posCore.length >= negCore.length ? posCore : negCore;
+
+  let wSumNorm = 0;
+  for (let k = 0; k < N; k++) wSumNorm += frameWeights[k];
+  const invWSumNorm = wSumNorm > 1e-6 ? 1 / wSumNorm : 1 / Math.max(1, N);
 
   for (let uy = 0; uy < ch; uy++) {
     const row0 = (uy << 1) * w;
@@ -2045,34 +2459,49 @@ export function estimateVideoWatermarkMatte(
     for (let ux = 0; ux < cw; ux++) {
       const x0 = ux << 1;
       const cidx = cRow + ux;
-      if (
-        supportMask[row0 + x0] ||
-        supportMask[row0 + x0 + 1] ||
-        supportMask[row1 + x0] ||
-        supportMask[row1 + x0 + 1]
-      ) {
-        const pu = pU[cidx];
-        const pv = pV[cidx];
-        const am = Math.max(Math.abs(pu), Math.abs(pv));
-        if (am > maxAbsChroma) maxAbsChroma = am;
-        if (pu < minPU) minPU = pu;
-        if (pu > maxPU) maxPU = pu;
-        if (pv < minPV) minPV = pv;
-        if (pv > maxPV) maxPV = pv;
-        sumPU += pu;
-        sumPV += pv;
-        sumPU2 += pu * pu;
-        sumPV2 += pv * pv;
+      const i00 = row0 + x0;
+      const i01 = i00 + 1;
+      const i10 = row1 + x0;
+      const i11 = i10 + 1;
+      if (supportMask[i00] || supportMask[i01] || supportMask[i10] || supportMask[i11]) {
+        const dY = 0.25 * (medResY[i00] + medResY[i01] + medResY[i10] + medResY[i11]);
+        let meanBY = 0;
+        let meanBU = 0;
+        let meanBV = 0;
+        for (let k = 0; k < N; k++) {
+          const wk = frameWeights[k] * invWSumNorm;
+          meanBY += wk * 0.25 * (bgY[k][i00] + bgY[k][i01] + bgY[k][i10] + bgY[k][i11]);
+          meanBU += wk * bgU[k][cidx];
+          meanBV += wk * bgV[k][cidx];
+        }
+        const priorYL = dY >= 0 ? yMax : yMin;
+        const aPrelim = clamp(
+          Math.abs(dY) / Math.max(24, Math.abs(priorYL - meanBY)),
+          0.03,
+          0.96
+        );
+        const remU = medResU[cidx] - aPrelim * (128 - meanBU);
+        const remV = medResV[cidx] - aPrelim * (128 - meanBV);
+        const am = Math.max(Math.abs(remU), Math.abs(remV));
+        if (am > maxRemChroma) maxRemChroma = am;
+        if (remU < minRemU) minRemU = remU;
+        if (remU > maxRemU) maxRemU = remU;
+        if (remV < minRemV) minRemV = remV;
+        if (remV > maxRemV) maxRemV = remV;
+        sumRemU += remU;
+        sumRemV += remV;
+        sumRemU2 += remU * remU;
+        sumRemV2 += remV * remV;
         supportCCnt++;
       }
     }
   }
-  const chromaSpan = supportCCnt >= 2 ? Math.max(maxPU - minPU, maxPV - minPV) : 0;
-  const chromaStd =
+  const remChromaSpan = supportCCnt >= 2 ? Math.max(maxRemU - minRemU, maxRemV - minRemV) : 0;
+  const remChromaStd =
     supportCCnt >= 2
       ? Math.max(
-          Math.sqrt(Math.max(0, sumPU2 / supportCCnt - (sumPU / supportCCnt) ** 2)),
-          Math.sqrt(Math.max(0, sumPV2 / supportCCnt - (sumPV / supportCCnt) ** 2))
+          Math.sqrt(Math.max(0, sumRemU2 / supportCCnt - (sumRemU / supportCCnt) ** 2)),
+          Math.sqrt(Math.max(0, sumRemV2 / supportCCnt - (sumRemV / supportCCnt) ** 2))
         )
       : 0;
 
@@ -2094,18 +2523,22 @@ export function estimateVideoWatermarkMatte(
     }
     return wSum > 1e-6 ? total / wSum : 0;
   };
-  const meanDiffPos = posCore.length >= 6 ? computeWeightedCoreDiff(posCore) : 0;
-  const meanDiffNeg = negCore.length >= 6 ? computeWeightedCoreDiff(negCore) : 0;
+  const meanDiffPos = posCore.length >= 4 ? computeWeightedCoreDiff(posCore) : 0;
+  const meanDiffNeg = negCore.length >= 4 ? computeWeightedCoreDiff(negCore) : 0;
 
+  const maxLumaSig = Math.max(maxAbsPY, maxAbsRes);
   const isMultiColor =
-    maxAbsPY < 7.0 ||
-    (maxAbsChroma >= 7.0 &&
-      (chromaSpan >= 7.0 || chromaStd >= 2.2 || maxAbsChroma > 0.35 * maxAbsPY));
-  // Require real frame-level residual (not just Poisson zero-Dirichlet ringing moat outside a bright icon!)
-  const hasSignificantPos = posCore.length >= 6 && maxPosPY >= 6.0 && meanDiffPos >= 4.2;
-  const hasSignificantNeg = negCore.length >= 6 && maxNegPY >= 6.0 && meanDiffNeg <= -4.2;
+    (maxLumaSig < 2.8 && maxRemChroma >= 3.5) ||
+    (maxRemChroma >= 6.5 &&
+      (remChromaSpan >= 7.0 || remChromaStd >= 2.2 || maxRemChroma > 0.32 * maxLumaSig));
+  // Allow bi-polar two-component fitting whenever a secondary cluster exists (>= 4 px / 2% of support)
+  const minSecCore = Math.max(4, Math.min(6, Math.round(maskedCount * 0.02)));
+  const hasSignificantPos =
+    posCore.length >= minSecCore && Math.max(maxPosPY, maxPosRes) >= 4.0 && meanDiffPos >= 2.8;
+  const hasSignificantNeg =
+    negCore.length >= minSecCore && Math.max(maxNegPY, maxNegRes) >= 4.0 && meanDiffNeg <= -2.8;
   const isBiPolarMono = !isMultiColor && hasSignificantPos && hasSignificantNeg;
-  const isUniformMono = !isMultiColor && !isBiPolarMono && domCore.length >= 6;
+  const isUniformMono = !isMultiColor && !isBiPolarMono && domCore.length >= 4;
 
   // Helper: Smoothness-weighted pooled core Huber-IRLS on Y (+ chroma W_U, W_V)
   const fitPooledCore = (
@@ -2176,19 +2609,44 @@ export function estimateVideoWatermarkMatte(
         0.96
       );
       const mPrior = 1 - aPriorEst;
-      mCore = clamp((sxy + tinyRidge * mPrior) / Math.max(1e-6, sxx + tinyRidge), 0.0, 0.99);
-      const oRaw = my - mCore * mx;
-      if (oRaw > 235 * (1 - mCore) && my > mx + 1) {
-        // Physical feasibility: harmonic damping cannot push W_Y > 235; enforce exact a_min at W_Y=235!
-        const aMin = clamp((my - mx) / Math.max(12, 235 - mx), 0.02, 0.98);
-        mCore = Math.min(mCore, 1 - aMin);
-        oCore = (1 - mCore) * 235;
-      } else if (oRaw < 16 * (1 - mCore) && my < mx - 1) {
-        const aMin = clamp((mx - my) / Math.max(12, mx - 16), 0.02, 0.98);
-        mCore = Math.min(mCore, 1 - aMin);
-        oCore = (1 - mCore) * 16;
-      } else {
-        oCore = clamp(oRaw, 16 * (1 - mCore), 235 * (1 - mCore));
+      const mUncon = clamp((sxy + tinyRidge * mPrior) / Math.max(1e-6, sxx + tinyRidge), 0.0, 0.99);
+      const oRaw = my - mUncon * mx;
+      mCore = mUncon;
+
+      // Apply physical feasibility clamp unless high background contrast (`sxx > 450 * ws`)
+      // strongly identifies an additive (`m≈1, o>0`) or Screen/gamma blend!
+      let needsClamp = true;
+      if (sxx > 450 * ws && (oRaw > yMax * (1 - mUncon) || oRaw < yMin * (1 - mUncon))) {
+        const mCl =
+          oRaw > yMax * (1 - mUncon)
+            ? Math.min(mUncon, 1 - clamp((my - mx) / Math.max(12, yMax - mx), 0.02, 0.98))
+            : Math.min(mUncon, 1 - clamp((mx - my) / Math.max(12, mx - yMin), 0.02, 0.98));
+        const oCl = oRaw > yMax * (1 - mUncon) ? (1 - mCl) * yMax : (1 - mCl) * yMin;
+        let errUnc = 0;
+        let errCl = 0;
+        for (let k = 0; k < N; k++) {
+          errUnc += wIter[k] * Math.abs(mIk[k] - (mUncon * mBk[k] + oRaw));
+          errCl += wIter[k] * Math.abs(mIk[k] - (mCl * mBk[k] + oCl));
+        }
+        if (errUnc < errCl * 0.72) {
+          needsClamp = false;
+          oCore = clamp(oRaw, -yMax, yMax);
+        }
+      }
+
+      if (needsClamp) {
+        if (oRaw > yMax * (1 - mCore) && my > mx + 1) {
+          // Physical feasibility: harmonic damping cannot push W_Y > yMax; enforce exact a_min at W_Y=yMax!
+          const aMin = clamp((my - mx) / Math.max(12, yMax - mx), 0.02, 0.98);
+          mCore = Math.min(mCore, 1 - aMin);
+          oCore = (1 - mCore) * yMax;
+        } else if (oRaw < yMin * (1 - mCore) && my < mx - 1) {
+          const aMin = clamp((mx - my) / Math.max(12, mx - yMin), 0.02, 0.98);
+          mCore = Math.min(mCore, 1 - aMin);
+          oCore = (1 - mCore) * yMin;
+        } else {
+          oCore = clamp(oRaw, yMin * (1 - mCore), yMax * (1 - mCore));
+        }
       }
 
       for (let k = 0; k < N; k++) {
@@ -2198,7 +2656,7 @@ export function estimateVideoWatermarkMatte(
     }
 
     let aCore = 1 - mCore;
-    let W_Y = clamp(oCore / Math.max(0.02, aCore), 16, 235);
+    let W_Y = clamp(oCore / Math.max(0.02, aCore), yMin, yMax);
 
     // Estimate chroma W_U, W_V on interior 2x2 core blocks (fallback to partial core blocks on thin strokes)
     const cSet = new Uint8Array(n);
@@ -2248,8 +2706,8 @@ export function estimateVideoWatermarkMatte(
         denW += wk;
       }
       if (denW > 1e-6) {
-        W_U = clamp(numWU / denW, 16, 240);
-        W_V = clamp(numWV / denW, 16, 240);
+        W_U = clamp(numWU / denW, cMin, cMax);
+        W_V = clamp(numWV / denW, cMin, cMax);
       }
     }
 
@@ -2265,18 +2723,15 @@ export function estimateVideoWatermarkMatte(
     let wMae = wSumFinal > 1e-6 ? fitErrSum / wSumFinal : 0;
     const rawDiff = wSumFinal > 1e-6 ? rawDiffSum / wSumFinal : 0;
 
-    // De-bias errors-in-variables attenuation on achromatic near-white (TV Y=235) / near-black (Y=16) logos:
-    // Harmonic B_k damping slightly tilts unconstrained slope (making aCore high & W_Y ~225 instead of 235),
-    // which under-subtracts on bright flashlight/sky highlights! If exact pure white (235, 128, 128) or
-    // pure black (16, 128, 128) matches within +0.45 Y MAE, lock to the true physical endpoint!
+    // De-bias errors-in-variables attenuation on achromatic near-white (yMax) / near-black (yMin) logos:
     const isNeutralChroma = Math.abs(W_U - 128) <= 7.5 && Math.abs(W_V - 128) <= 7.5;
     const snapTargetY =
-      isNeutralChroma && W_Y >= 205
-        ? 235
-        : isNeutralChroma && W_Y <= 42
-          ? 16
+      isNeutralChroma && W_Y >= yMax - 30
+        ? yMax
+        : isNeutralChroma && W_Y <= yMin + 26
+          ? yMin
           : -1;
-    if (snapTargetY > 0) {
+    if (snapTargetY >= 0) {
       let aSnap = aCore;
       const wSnap = Float32Array.from(frameWeights);
       for (let it = 0; it < 5; it++) {
@@ -2329,7 +2784,7 @@ export function estimateVideoWatermarkMatte(
 
   if (isUniformMono) {
     // ---- Path 1: Uniform Single-Color (Gemini/Veo/Doubao/Kling/Sora) ----
-    const priorW = posCore.length >= negCore.length ? 235 : 16;
+    const priorW = posCore.length >= negCore.length ? yMax : yMin;
     const fit = fitPooledCore(domCore, priorW);
     coreFitMae = fit.wMae;
     coreRawDiff = fit.rawDiff;
@@ -2427,7 +2882,8 @@ export function estimateVideoWatermarkMatte(
                 }
                 const idx = row + x;
                 if (mn >= medIntA * 0.8 && mx <= medIntA * 1.2) isStrictInt[idx] = 1;
-                if (mx <= 0.01) isStrictExt[idx] = 1;
+                // Exclude unmasked adjacent shadows/letters (`|medResY| > 2.5`) from exterior step anchors (#96 P1 #7)
+                if (mx <= 0.01 && Math.abs(medResY[idx]) <= 2.5) isStrictExt[idx] = 1;
               }
             }
             const pairIn: number[] = [];
@@ -2520,7 +2976,7 @@ export function estimateVideoWatermarkMatte(
                 varOut = sxx / wt;
                 const tinyR = varOut < 40 ? wt * 20 : 0;
                 m2 = clamp((sxy + tinyR * (1 - medIntA)) / Math.max(1e-6, sxx + tinyR), 0.02, 0.98);
-                o2 = clamp(my - m2 * mx, 16 * (1 - m2), 235 * (1 - m2));
+                o2 = clamp(my - m2 * mx, yMin * (1 - m2), yMax * (1 - m2));
                 for (let k = 0; k < N; k++) {
                   const err = Math.abs(mIn[k] - (m2 * mOut[k] + o2));
                   w2[k] = stepBaseW[k] * (err <= 1.5 ? 1.0 : 1.5 / err);
@@ -2528,13 +2984,12 @@ export function estimateVideoWatermarkMatte(
               }
               const aStep2 = 1 - m2;
               const wStep2 = o2 / Math.max(0.02, aStep2);
-              // When the clip spans real dark+bright contrast (varOut >= 300) and snapped to TV white/black,
+              // When the clip spans real dark+bright contrast (varOut >= 300) and snapped to white/black,
               // de-bias W_Y toward the halo-free (r=3..5) boundary-step estimate with light regularization
-              // (gives exact 235 on pure #FFFFFF logos and ~231 on slightly off-white icons!)
-              if (varOut >= 300 && fit.W_Y >= 234.5 && wStep2 >= 215 && wStep2 <= 235) {
-                refWY = 0.92 * wStep2 + 0.08 * 235;
-              } else if (varOut >= 300 && fit.W_Y <= 16.5 && wStep2 >= 16 && wStep2 <= 36) {
-                refWY = 0.92 * wStep2 + 0.08 * 16;
+              if (varOut >= 300 && fit.W_Y >= yMax - 0.5 && wStep2 >= yMax - 20 && wStep2 <= yMax) {
+                refWY = 0.92 * wStep2 + 0.08 * yMax;
+              } else if (varOut >= 300 && fit.W_Y <= yMin + 0.5 && wStep2 >= yMin && wStep2 <= yMin + 20) {
+                refWY = 0.92 * wStep2 + 0.08 * yMin;
               }
               let aRef = medIntA;
               const w1 = Float32Array.from(stepBaseW);
@@ -2798,8 +3253,8 @@ export function estimateVideoWatermarkMatte(
             if (wsv > 1e-6) wv = sv / wsv;
           }
           if (Math.abs(wu - fit.W_U) <= 12 && Math.abs(wv - fit.W_V) <= 12) {
-            refWU = Math.abs(wu - 128) <= 3.0 ? 0.7 * wu + 0.3 * 128 : clamp(wu, 16, 240);
-            refWV = Math.abs(wv - 128) <= 3.0 ? 0.7 * wv + 0.3 * 128 : clamp(wv, 16, 240);
+            refWU = Math.abs(wu - 128) <= 3.0 ? 0.7 * wu + 0.3 * 128 : clamp(wu, cMin, cMax);
+            refWV = Math.abs(wv - 128) <= 3.0 ? 0.7 * wv + 0.3 * 128 : clamp(wv, cMin, cMax);
           }
         }
       }
@@ -2814,9 +3269,9 @@ export function estimateVideoWatermarkMatte(
       }
     }
   } else if (isBiPolarMono) {
-    // ---- Path 2: Bi-Polar Monochrome (Douyin white text + dark drop shadow, Veo/Doubao + shadow) ----
-    const fitPos = fitPooledCore(posCore, 235);
-    const fitNeg = fitPooledCore(negCore, 16);
+    // ---- Path 2: Bi-Polar Monochrome (Douyin white text + dark drop shadow, white text inside dark pill) ----
+    const fitPos = fitPooledCore(posCore, yMax);
+    const fitNeg = fitPooledCore(negCore, yMin);
     coreFitMae = fitPos.wMae;
     coreRawDiff = fitPos.rawDiff;
     coreFitChecked = posCore.length >= 12;
@@ -2831,12 +3286,15 @@ export function estimateVideoWatermarkMatte(
 
     for (let bi = 0; bi < bgMaskCount; bi++) {
       const idx = bgIndices[bi];
+      // Route polarity per pixel via `medResY` (handles white letters inside a dark pill where global pY < 0!)
+      const rv = medResY[idx];
       const pv = pY[idx];
-      if (pv >= 1.5 || pv <= -1.5) {
-        const isPos = pv > 0;
+      if (rv >= 1.5 || rv <= -1.5) {
+        const isPos = rv > 0;
         const fit = isPos ? fitPos : fitNeg;
         const sc = isPos ? scalePos : scaleNeg;
-        let a = clamp(pv * sc, 0, 0.96);
+        const pInit = isPos === pv > 0 ? clamp(pv * sc, 0.02, 0.96) : clamp(Math.abs(rv) / Math.max(24, ySpan * 0.5), 0.05, 0.92);
+        let a = pInit;
         let validDen = 0;
         for (let it = 0; it < 3; it++) {
           let num = 0;
@@ -2854,7 +3312,7 @@ export function estimateVideoWatermarkMatte(
           validDen = den;
           if (den > 1e-6) a = clamp(num / den, 0, 0.98);
         }
-        if (validDen <= 1e-6) a = clamp(pv * sc, 0, 0.96);
+        if (validDen <= 1e-6) a = pInit;
         if (a > 0.015) {
           estAlphaY[idx] = a;
           estOffY[idx] = a * fit.W_Y;
@@ -2862,7 +3320,7 @@ export function estimateVideoWatermarkMatte(
           pixWV[idx] = fit.W_V;
         }
       } else {
-        // Transition pixel between white text and dark shadow: smoothness-weighted 2-param Huber-IRLS on Y
+        // Transition pixel between bright text and dark shadow: smoothness-weighted 2-param Huber-IRLS on Y
         const wK = Float32Array.from(frameWeights);
         let m = 0.85;
         let oY = 0.15 * 128;
@@ -2887,9 +3345,9 @@ export function estimateVideoWatermarkMatte(
             sxx += wk * dx * dx;
             sxy += wk * dx * (yFrames[k][idx] - my);
           }
-          const ridge = ws * 25;
+          const ridge = ws * 20;
           m = clamp((sxy + ridge * 1.0) / Math.max(1e-6, sxx + ridge), 0, 1);
-          oY = clamp(my - m * mx, 16 * (1 - m), 235 * (1 - m));
+          oY = clamp(my - m * mx, yMin * (1 - m), yMax * (1 - m));
           for (let k = 0; k < N; k++) {
             const err = Math.abs(yFrames[k][idx] - (m * bgY[k][idx] + oY));
             wK[k] = frameWeights[k] * (err <= 5.0 ? 1.0 : 5.0 / err);
@@ -2933,17 +3391,18 @@ export function estimateVideoWatermarkMatte(
       }
     }
   } else {
-    // ---- Path 3: Multi-Color Joint YUV Huber-IRLS (Bilibili pink/blue + white text, colored logos) ----
+    // ---- Path 3: Multi-Color Joint YUV Huber-IRLS (Bilibili pink/blue, colored/opaque logos) ----
     if (domCore.length >= 12) {
-      const fitCheck = fitPooledCore(domCore, posCore.length >= negCore.length ? 235 : 16);
+      const fitCheck = fitPooledCore(domCore, posCore.length >= negCore.length ? yMax : yMin);
       coreFitMae = fitCheck.wMae;
       coreRawDiff = fitCheck.rawDiff;
       coreFitChecked = true;
     }
 
     const wK = new Float32Array(N);
-    const dBuf = new Float32Array(N);
-    const ridgeBase = motionStd >= 10 ? 3 * 5 * 5 : 3 * 12 * 12;
+    // Noise-variance-scaled ridge (~18-28, NOT 432!) so opaque colored/mid-tone logos are never
+    // pulled down to false translucent alpha by the prior (#96 P0 #3)!
+    const ridgeBase = motionStd >= 8 ? 18 : 28;
 
     for (let bi = 0; bi < bgMaskCount; bi++) {
       const idx = bgIndices[bi];
@@ -2955,28 +3414,36 @@ export function estimateVideoWatermarkMatte(
       for (let k = 0; k < N; k++) {
         const yv = yFrames[k][idx];
         const byv = bgY[k][idx];
-        dBuf[k] = yv - byv;
-        const clipped = yv >= 233 || yv <= 18;
+        const clipped = yv >= yHighClip || yv <= yLowClip;
         wK[k] = frameWeights[k] * (clipped ? 0.2 : 1.0);
         meanBx += byv;
       }
       meanBx /= N;
 
-      const medDY = medianOfArray(dBuf, N);
-      for (let k = 0; k < N; k++) dBuf[k] = uFrames[k][cidx] - bgU[k][cidx];
-      const medDU = medianOfArray(dBuf, N);
-      for (let k = 0; k < N; k++) dBuf[k] = vFrames[k][cidx] - bgV[k][cidx];
-      const medDV = medianOfArray(dBuf, N);
+      const medDY = medResY[idx];
+      const medDU = medResU[cidx];
+      const medDV = medResV[cidx];
 
+      const stdRatioY =
+        motionStd >= 8 && N >= 5 ? stdY[idx] / Math.max(5.0, motionStdY) : 1.0;
+      const stdRatioC =
+        motionStdC >= 4.0 && N >= 5 ? Math.max(stdU[cidx], stdV[cidx]) / motionStdC : 1.0;
       let alphaPrior = 0;
       if (medDY >= 1.5) {
-        alphaPrior = clamp(medDY / Math.max(20, 235 - meanBx), 0, 0.96);
+        alphaPrior = clamp(medDY / Math.max(20, yMax - meanBx), 0, 0.96);
       } else if (medDY <= -1.5) {
-        alphaPrior = clamp(-medDY / Math.max(20, meanBx - 16), 0, 0.96);
+        alphaPrior = clamp(-medDY / Math.max(20, meanBx - yMin), 0, 0.96);
       }
       const cDiff = Math.max(Math.abs(medDU), Math.abs(medDV));
-      if (cDiff >= 3.0) {
-        alphaPrior = Math.max(alphaPrior, clamp(cDiff / 110, 0, 0.9));
+      // Gate 2x2 chroma prior by per-pixel luma corroboration (unless entire mark is isoluminant)
+      // so clean exterior pixels merely sharing a 2x2 chroma cell with a colored stroke aren't inflated!
+      if (cDiff >= 3.0 && (maxLumaSig < 5.0 || Math.abs(medDY) >= 2.5 || stdRatioY < 0.72)) {
+        alphaPrior = Math.max(alphaPrior, clamp(cDiff / 110, 0, 0.92));
+      }
+      // Direct temporal-variance opaque prior (independent of W_Y=235 white assumption!)
+      const hasStaticSignal = Math.abs(medDY) >= 3.0 || (cDiff >= 3.0 && (maxLumaSig < 5.0 || stdRatioY < 0.5));
+      if (motionStd >= 8 && N >= 5 && stdRatioY < 0.28 && hasStaticSignal) {
+        alphaPrior = Math.max(alphaPrior, clamp(1 - stdRatioY, 0.72, 0.98));
       }
       const mPrior = 1 - alphaPrior;
 
@@ -3023,34 +3490,52 @@ export function estimateVideoWatermarkMatte(
           sxy += wk * (dxY * dyY + dxU * dyU + dxV * dyV);
         }
 
-        const effLambda = N >= 4 ? ridgeBase * ws : ridgeBase * ws * 4;
-        m = clamp((sxy + effLambda * mPrior) / Math.max(1e-6, sxx + effLambda), 0, 1);
-        // Physical feasibility bounds on Y, U, V prevent damped harmonic bg from underestimating alpha!
-        if (myY - m * mxY > 235 * (1 - m) && myY > mxY + 2) {
-          const aMin = clamp((myY - mxY) / Math.max(12, 235 - mxY), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
-        } else if (myY - m * mxY < 16 * (1 - m) && myY < mxY - 2) {
-          const aMin = clamp((mxY - myY) / Math.max(12, mxY - 16), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
+        // Direct opaque detection: low temporal variance + near-zero regression slope -> true opaque!
+        const rawSlope = sxx > ws * 25 ? sxy / sxx : 1.0;
+        if (
+          motionStd >= 8 &&
+          N >= 5 &&
+          hasStaticSignal &&
+          ((stdRatioY < 0.24 && Math.abs(rawSlope) < 0.16) ||
+            (stdRatioY < 0.16 && stdRatioC < 0.28))
+        ) {
+          m = clamp(rawSlope, 0, 0.14);
+        } else {
+          const effLambda = N >= 4 ? ridgeBase * ws : ridgeBase * ws * 3;
+          m = clamp((sxy + effLambda * mPrior) / Math.max(1e-6, sxx + effLambda), 0, 1);
         }
-        if (myU - m * mxU > 240 * (1 - m) && myU > mxU + 3) {
-          const aMin = clamp((myU - mxU) / Math.max(16, 240 - mxU), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
-        } else if (myU - m * mxU < 16 * (1 - m) && myU < mxU - 3) {
-          const aMin = clamp((mxU - myU) / Math.max(16, mxU - 16), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
-        }
-        if (myV - m * mxV > 240 * (1 - m) && myV > mxV + 3) {
-          const aMin = clamp((myV - mxV) / Math.max(16, 240 - mxV), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
-        } else if (myV - m * mxV < 16 * (1 - m) && myV < mxV - 3) {
-          const aMin = clamp((mxV - myV) / Math.max(16, mxV - 16), 0, 0.96);
-          m = Math.min(m, 1 - aMin);
+
+        // Physical feasibility bounds (skipped if high sxx strongly identifies additive/Screen slope!)
+        const strongUnconstrained = sxx > ws * 450 && Math.abs(rawSlope) >= 0.35;
+        if (!strongUnconstrained) {
+          if (myY - m * mxY > yMax * (1 - m) && myY > mxY + 2) {
+            const aMin = clamp((myY - mxY) / Math.max(12, yMax - mxY), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          } else if (myY - m * mxY < yMin * (1 - m) && myY < mxY - 2) {
+            const aMin = clamp((mxY - myY) / Math.max(12, mxY - yMin), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          }
+          if (myU - m * mxU > cMax * (1 - m) && myU > mxU + 3) {
+            const aMin = clamp((myU - mxU) / Math.max(16, cMax - mxU), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          } else if (myU - m * mxU < cMin * (1 - m) && myU < mxU - 3) {
+            const aMin = clamp((mxU - myU) / Math.max(16, mxU - cMin), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          }
+          if (myV - m * mxV > cMax * (1 - m) && myV > mxV + 3) {
+            const aMin = clamp((myV - mxV) / Math.max(16, cMax - mxV), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          } else if (myV - m * mxV < cMin * (1 - m) && myV < mxV - 3) {
+            const aMin = clamp((mxV - myV) / Math.max(16, mxV - cMin), 0, 0.96);
+            m = Math.min(m, 1 - aMin);
+          }
         }
         const a = 1 - m;
-        oY = clamp(myY - m * mxY, 16 * a, 235 * a);
-        const oU = clamp(myU - m * mxU, 16 * a, 240 * a);
-        const oV = clamp(myV - m * mxV, 16 * a, 240 * a);
+        oY = strongUnconstrained
+          ? clamp(myY - m * mxY, -yMax, yMax)
+          : clamp(myY - m * mxY, yMin * a, yMax * a);
+        const oU = clamp(myU - m * mxU, cMin * a, cMax * a);
+        const oV = clamp(myV - m * mxV, cMin * a, cMax * a);
 
         if (it < 2) {
           const huberD = 8.5;
@@ -3060,7 +3545,7 @@ export function estimateVideoWatermarkMatte(
             const eV = vFrames[k][cidx] - (m * bgV[k][cidx] + oV);
             const err = Math.sqrt((eY * eY + eU * eU + eV * eV) / 3);
             const yv = yFrames[k][idx];
-            const baseW = frameWeights[k] * (yv >= 233 || yv <= 18 ? 0.2 : 1.0);
+            const baseW = frameWeights[k] * (yv >= yHighClip || yv <= yLowClip ? 0.2 : 1.0);
             wK[k] = err <= huberD ? baseW : baseW * (huberD / err);
           }
         }
@@ -3109,8 +3594,8 @@ export function estimateVideoWatermarkMatte(
             wsV += wkV;
             sumV += wkV * resV;
           }
-          if (wsU > 1e-6) oU = clamp(sumU / wsU, 16 * aUV, 240 * aUV);
-          if (wsV > 1e-6) oV = clamp(sumV / wsV, 16 * aUV, 240 * aUV);
+          if (wsU > 1e-6) oU = clamp(sumU / wsU, cMin * aUV, cMax * aUV);
+          if (wsV > 1e-6) oV = clamp(sumV / wsV, cMin * aUV, cMax * aUV);
         }
         estAlphaUV[cidx] = aUV;
         estOffU[cidx] = oU;
@@ -3119,7 +3604,7 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // ---- Step 3: Geometry Stats, Strategy Routing & 12-bit Plane Construction ----
+  // ---- Step 3: Geometry Stats, Closed-Loop Verification & Strategy Routing ----
   let activeCount = 0;
   let strongActiveCount = 0;
   let strongOpaqueCount = 0;
@@ -3139,8 +3624,7 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
-  // Detect filled icon/star components (>= 5px thick) for silhouette halo clearance & 1px rim bilateral polish
-  // (NEVER used to force translucent icons into blurry silhouette!)
+  // Detect filled icon/star components (>= 5px thick) for 1px rim bilateral polish on translucent stars/badges
   const invStrong = new Uint8Array(n);
   for (let i = 0; i < n; i++) invStrong[i] = strongMask[i] ? 0 : 1;
   const dilInvStrong = dilateBinaryMask(invStrong, w, h, 2);
@@ -3175,10 +3659,6 @@ export function estimateVideoWatermarkMatte(
     }
   }
   const hasFilledBody = filledBodyPixels >= 10;
-  let filledCompTotal = 0;
-  for (let i = 0; i < n; i++) {
-    if (filledCompMask[i]) filledCompTotal++;
-  }
 
   const meanAlpha = activeCount > 0 ? alphaSum / activeCount : 0;
   const opaqueRatio =
@@ -3192,22 +3672,198 @@ export function estimateVideoWatermarkMatte(
   const failedCoreModelFit =
     coreFitChecked && coreFitMae > 5.5 && coreFitMae > 0.3 * coreRawDiff;
 
+  // ---- Step 3b: Closed-Loop Post-Unblend Verification (#96 P0 #2, ~2ms) ----
+  // Simulate exact inverse unblend `(I_k - off) / (1 - a)` on the N sampled frames across Y, U, V
+  // to verify stationary watermark gradient energy actually vanished; promote stubborn individual
+  // pixels to `coreMaskBin`, or auto-upgrade the entire region to `'inpaint'` if unblend failed!
+  const unblendCap = mode === 'translucent' ? Math.max(maxUnblendAlpha, 0.84) : maxUnblendAlpha;
+  let closedLoopGradReduction = 1.0;
+  let closedLoopFailed = false;
+  const promotedCoreMask = new Uint8Array(n);
+  let promotedCoreCount = 0;
+
+  if (
+    activeCount >= 6 &&
+    N >= 4 &&
+    mode !== 'silhouette' &&
+    opaqueRatio < 0.35 &&
+    motionStd >= 6.0 &&
+    !failedCoreModelFit
+  ) {
+    // Active region dilated by 1px so boundary transition gradients are evaluated
+    const activeBin = new Uint8Array(n);
+    for (let bi = 0; bi < bgMaskCount; bi++) {
+      const idx = bgIndices[bi];
+      if (estAlphaY[idx] >= 0.03) activeBin[idx] = 1;
+    }
+    const evalMask = dilateBinaryMask(activeBin, w, h, 1);
+    const evalMaskC = new Uint8Array(cn);
+    for (let uy = 0; uy < ch; uy++) {
+      const row0 = (uy << 1) * w;
+      const row1 = row0 + w;
+      const cRow = uy * cw;
+      for (let ux = 0; ux < cw; ux++) {
+        const x0 = ux << 1;
+        if (
+          evalMask[row0 + x0] ||
+          evalMask[row0 + x0 + 1] ||
+          evalMask[row1 + x0] ||
+          evalMask[row1 + x0 + 1]
+        ) {
+          evalMaskC[cRow + ux] = 1;
+        }
+      }
+    }
+
+    const unbYFrames: Float32Array[] = new Array(N);
+    const unbUFrames: Float32Array[] = new Array(N);
+    const unbVFrames: Float32Array[] = new Array(N);
+    for (let k = 0; k < N; k++) {
+      const uy = new Float32Array(yFrames[k]);
+      const uu = new Float32Array(uFrames[k]);
+      const uv = new Float32Array(vFrames[k]);
+      for (let bi = 0; bi < bgMaskCount; bi++) {
+        const idx = bgIndices[bi];
+        const a = estAlphaY[idx];
+        if (a <= 0.005) continue;
+        const aC = Math.min(a, unblendCap);
+        const sc = aC / a;
+        uy[idx] = clamp((uy[idx] - estOffY[idx] * sc) / Math.max(0.15, 1 - aC), yMin, yMax);
+      }
+      for (let ci = 0; ci < bgMaskCCnt; ci++) {
+        const cidx = bgCIndices[ci];
+        const aUV = estAlphaUV[cidx];
+        if (aUV <= 0.004) continue;
+        const aC = Math.min(aUV, unblendCap);
+        const sc = aC / aUV;
+        const invK = 1 / Math.max(0.15, 1 - aC);
+        uu[cidx] = clamp((uu[cidx] - estOffU[cidx] * sc) * invK, cMin, cMax);
+        uv[cidx] = clamp((uv[cidx] - estOffV[cidx] * sc) * invK, cMin, cMax);
+      }
+      unbYFrames[k] = uy;
+      unbUFrames[k] = uu;
+      unbVFrames[k] = uv;
+    }
+
+    const clBuf = new Float32Array(N);
+    let beforeGradE = 0;
+    let afterGradE = 0;
+    let beforeResSum = 0;
+    let afterResSum = 0;
+    let evalResCnt = 0;
+    const rangeScaleCL = ySpan / 219;
+
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (!evalMask[idx]) continue;
+
+        let preG = 0;
+        let postG = 0;
+        if (x + 1 < w) {
+          preG += Math.abs(gxY[idx]);
+          for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + 1] - unbYFrames[k][idx];
+          postG += Math.abs(medianOfArray(clBuf, N));
+        }
+        if (y + 1 < h) {
+          preG += Math.abs(gyY[idx]);
+          for (let k = 0; k < N; k++) clBuf[k] = unbYFrames[k][idx + w] - unbYFrames[k][idx];
+          postG += Math.abs(medianOfArray(clBuf, N));
+        }
+        beforeGradE += preG;
+        afterGradE += postG;
+
+        if (activeBin[idx]) {
+          for (let k = 0; k < N; k++) clBuf[k] = Math.abs(unbYFrames[k][idx] - bgY[k][idx]);
+          const postResY = medianOfArray(clBuf, N);
+          const preResY = medAbsResY[idx];
+          beforeResSum += preResY;
+          afterResSum += postResY;
+          evalResCnt++;
+
+          // Promote stubborn individual pixel ONLY when BOTH residual & stationary gradient stay high
+          // (never false-fires on crisp translucent stars like Gemini where postResY ~ 1.5 Y!)
+          const a = estAlphaY[idx];
+          if (
+            a <= unblendCap &&
+            postResY > Math.max(9.0 * rangeScaleCL, preResY * 0.65) &&
+            postG > Math.max(4.5 * rangeScaleCL, preG * 0.55)
+          ) {
+            promotedCoreMask[idx] = 1;
+            promotedCoreCount++;
+          }
+        }
+      }
+    }
+
+    for (let uy = 0; uy < ch; uy++) {
+      const cRow = uy * cw;
+      for (let ux = 0; ux < cw; ux++) {
+        const cidx = cRow + ux;
+        if (!evalMaskC[cidx]) continue;
+        let preCG = 0;
+        let postCG = 0;
+        if (ux + 1 < cw) {
+          preCG += Math.abs(gxU[cidx]) + Math.abs(gxV[cidx]);
+          for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + 1] - unbUFrames[k][cidx];
+          postCG += Math.abs(medianOfArray(clBuf, N));
+          for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + 1] - unbVFrames[k][cidx];
+          postCG += Math.abs(medianOfArray(clBuf, N));
+        }
+        if (uy + 1 < ch) {
+          preCG += Math.abs(gyU[cidx]) + Math.abs(gyV[cidx]);
+          for (let k = 0; k < N; k++) clBuf[k] = unbUFrames[k][cidx + cw] - unbUFrames[k][cidx];
+          postCG += Math.abs(medianOfArray(clBuf, N));
+          for (let k = 0; k < N; k++) clBuf[k] = unbVFrames[k][cidx + cw] - unbVFrames[k][cidx];
+          postCG += Math.abs(medianOfArray(clBuf, N));
+        }
+        beforeGradE += preCG * 1.15;
+        afterGradE += postCG * 1.15;
+      }
+    }
+
+    if (beforeGradE > 1e-3) {
+      closedLoopGradReduction = clamp(1 - afterGradE / beforeGradE, -1, 1);
+    }
+    const avgBeforeRes = evalResCnt > 0 ? beforeResSum / evalResCnt : 0;
+    const avgAfterRes = evalResCnt > 0 ? afterResSum / evalResCnt : 0;
+    if (
+      closedLoopGradReduction < 0.6 ||
+      (avgBeforeRes >= 4.0 && avgAfterRes > avgBeforeRes * 0.85)
+    ) {
+      closedLoopFailed = true;
+    }
+  }
+
+  const totalCoreCandidates = opaqueCoreCount + promotedCoreCount;
+  const totalCoreRatio =
+    strongActiveCount >= 8
+      ? (strongOpaqueCount + promotedCoreCount) / strongActiveCount
+      : activeCount > 0
+        ? totalCoreCandidates / activeCount
+        : 0;
+
   let effectiveStrategy: VideoWatermarkMatteResult['effectiveStrategy'];
   if (mode === 'silhouette') {
     effectiveStrategy = 'silhouette';
   } else if (mode === 'translucent') {
-    effectiveStrategy = opaqueCoreCount >= 6 ? 'hybrid' : 'unblend';
+    effectiveStrategy = totalCoreCandidates >= 6 ? 'hybrid' : 'unblend';
   } else {
-    // Route to silhouette ONLY when genuinely opaque, static camera, drifting, or shimmering/non-linear!
+    // Route opaque (`opaqueRatio >= 0.35`), static-camera (`motionStd < 6`), or closed-loop-failed
+    // regions to Spatio-Temporal ROI Inpaint (or tight `silhouette` if drifting trajectory)!
     if (
-      options.alignPatches ||
       activeCount === 0 ||
-      opaqueRatio >= 0.55 ||
+      opaqueRatio >= 0.35 ||
+      totalCoreRatio >= 0.35 ||
       motionStd < 6.0 ||
-      failedCoreModelFit
+      failedCoreModelFit ||
+      closedLoopFailed
     ) {
+      effectiveStrategy = options.alignPatches ? 'silhouette' : 'inpaint';
+    } else if (options.alignPatches) {
       effectiveStrategy = 'silhouette';
-    } else if (opaqueCoreCount >= 6) {
+    } else if (totalCoreCandidates >= 6) {
       effectiveStrategy = 'hybrid';
     } else {
       effectiveStrategy = 'unblend';
@@ -3219,64 +3875,144 @@ export function estimateVideoWatermarkMatte(
   let hasCoreMask = false;
   let yuv12: VideoWatermarkMatteResult['yuv12'];
 
-  const populateCleanSilhouette = () => {
+  /**
+   * Razor-sharp tight opaque core mask builder (#97 #1 & #4):
+   *  - Gates strictly on Pass-2 `estAlphaY` + `varDrop` when background motion exists, preserving
+   *    100% of clean concave valleys (`W` V-valley, `O/A/B` holes, inter-letter gaps)!
+   *  - Expands at most 1px ONLY onto boundary pixels with real luma/chroma residual (`estAlphaY`,
+   *    `medAbsResY`, or 4:2:0 `medAbsResC` bleed) — NEVER blindly dilates into clean valleys!
+   *  - Preserves video-border-touching pixels cleanly (`padLeft/Top/Right/Bottom === 0`).
+   */
+  const populateTightCoreMask = () => {
     coreMaskBin.fill(0);
     featherFloat.fill(0);
     offsetRgba.fill(0);
     keepRgba.fill(255);
     for (let i = 0; i < n; i++) offsetRgba[(i << 2) + 3] = 255;
 
-    let silMask: Uint8Array = new Uint8Array(supportMask);
-    const shouldExpandHalo = hasFilledBody || isSmoothScene;
-    if (shouldExpandHalo) {
-      const seedExpand = isSmoothScene
-        ? silMask
-        : filledCompTotal > 0
-          ? filledCompMask
-          : silMask;
-      const exp = dilateBinaryMask(seedExpand, w, h, 1);
-      for (let i = 0; i < n; i++) {
-        if (exp[i]) silMask[i] = 1;
-      }
+    const allowLeft = padding.padLeft === 0 ? 0 : Math.max(1, scanMinX);
+    const allowTop = padding.padTop === 0 ? 0 : Math.max(1, scanMinY);
+    const allowRight = padding.padRight === 0 ? w : Math.min(w - 1, scanMaxX);
+    const allowBottom = padding.padBottom === 0 ? h : Math.min(h - 1, scanMaxY);
+    const rangeScaleM = ySpan / 219;
 
-      const ringBuf: number[] = [];
-      const nextRing = dilateBinaryMask(silMask, w, h, 2);
-      for (let y = 3; y < h - 3; y++) {
+    let tightSeed: Uint8Array = new Uint8Array(n);
+    let seedCnt = 0;
+    const useTemporalGate = motionStd >= 6.0 && N >= 5 && activeCount >= 6;
+
+    if (useTemporalGate) {
+      for (let y = allowTop; y < allowBottom; y++) {
         const row = y * w;
-        const cRow = (y >> 1) * cw;
-        for (let x = 3; x < w - 3; x++) {
+        const cRow = Math.min(ch - 1, y >> 1) * cw;
+        for (let x = allowLeft; x < allowRight; x++) {
           const idx = row + x;
-          if (!nextRing[idx] || silMask[idx]) continue;
-          const cidx = cRow + (x >> 1);
-          const pMag =
-            Math.max(Math.abs(pY[idx]), Math.abs(pU[cidx]), Math.abs(pV[cidx])) * yToRgbScale;
-          const sMag = Math.max(medY[idx] - openY[idx], closeY[idx] - medY[idx]) * yToRgbScale;
-          ringBuf.push(tempTrust * pMag + (1 - tempTrust) * sMag);
+          if (!bgMask[idx]) continue;
+          const cidx = cRow + Math.min(cw - 1, x >> 1);
+          const a = estAlphaY[idx];
+          const vdY = varDropYMap[idx];
+          const vdAll = varDropMap[idx];
+          const rY = medAbsResY[idx];
+          const rC = medAbsResC[cidx];
+          // Gate core seed strictly on FULL-RES per-pixel cues (`a`, `vdY`, `rY`) so 2x2 subsampled
+          // chroma cells never bleed onto adjacent clean background pixels (except isoluminant marks)!
+          const hitCore =
+            a >= 0.55 ||
+            (vdY >= 0.55 && rY >= 4.0 * rangeScaleM) ||
+            (maxLumaSig < 5.0 && vdAll >= 0.6 && rC >= 5.5) ||
+            ((closedLoopFailed || failedCoreModelFit) &&
+              supportMask[idx] &&
+              (rY >= 6.5 * rangeScaleM || (maxLumaSig < 5.0 && rC >= 5.0)));
+          if (hitCore) {
+            tightSeed[idx] = 1;
+            seedCnt++;
+          }
         }
       }
-      if (ringBuf.length >= 12) {
-        ringBuf.sort((a, b) => a - b);
-        const p85 = ringBuf[Math.floor(ringBuf.length * 0.85)];
-        if (p85 >= 4.5 || sensitivity >= 0.85) {
-          silMask = dilateBinaryMask(silMask, w, h, 1);
+      tightSeed = pruneSmallComponents(tightSeed, w, h, 3);
+      seedCnt = 0;
+      for (let i = 0; i < n; i++) if (tightSeed[i]) seedCnt++;
+    }
+
+    // Static-camera / fallback gating: use spatial top-hat/bot-hat strictly inside supportMask
+    if (seedCnt < 4) {
+      tightSeed.fill(0);
+      const spGate = Math.max(4.5 * rangeScaleM, spatialThresh * 0.62);
+      for (let y = allowTop; y < allowBottom; y++) {
+        const row = y * w;
+        for (let x = allowLeft; x < allowRight; x++) {
+          const idx = row + x;
+          if (supportMask[idx] && (sMagMap[idx] >= spGate || !useTemporalGate)) {
+            tightSeed[idx] = 1;
+            seedCnt++;
+          }
         }
-      } else if (sensitivity >= 0.85) {
-        silMask = dilateBinaryMask(silMask, w, h, 1);
+      }
+      if (seedCnt < 4) {
+        for (let y = allowTop; y < allowBottom; y++) {
+          const row = y * w;
+          for (let x = allowLeft; x < allowRight; x++) {
+            const idx = row + x;
+            if (supportMask[idx]) tightSeed[idx] = 1;
+          }
+        }
+      }
+      tightSeed = pruneSmallComponents(tightSeed, w, h, 3);
+    }
+
+    // Residual-gated 1px AA / 4:2:0-chroma fringe expansion:
+    // ONLY includes 8-neighbors that carry real AA/chroma residual OR close a 1px internal pinhole
+    // (>= 6 of 8 neighbors in tightSeed). NEVER floods clean concave valleys!
+    const refined = new Uint8Array(tightSeed);
+    for (let y = allowTop; y < allowBottom; y++) {
+      const row = y * w;
+      const cRow = Math.min(ch - 1, y >> 1) * cw;
+      for (let x = allowLeft; x < allowRight; x++) {
+        const idx = row + x;
+        if (tightSeed[idx]) continue;
+
+        let nbrCore = 0;
+        const y0 = y > 0 ? y - 1 : 0;
+        const y1 = y + 1 < h ? y + 1 : h - 1;
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x + 1 < w ? x + 1 : w - 1;
+        for (let ny = y0; ny <= y1; ny++) {
+          const nRow = ny * w;
+          for (let nx = x0; nx <= x1; nx++) {
+            if (tightSeed[nRow + nx]) nbrCore++;
+          }
+        }
+        if (nbrCore === 0) continue;
+
+        const cidx = cRow + Math.min(cw - 1, x >> 1);
+        let includeFringe = nbrCore >= 6;
+        if (!includeFringe) {
+          if (useTemporalGate) {
+            const a = estAlphaY[idx];
+            const vdY = varDropYMap[idx];
+            const rY = medAbsResY[idx];
+            const rC = medAbsResC[cidx];
+            const relResThresh = Math.max(10.0 * rangeScaleM, maxAbsRes * 0.14);
+            includeFringe =
+              a >= 0.3 ||
+              (vdY >= 0.42 && rY >= 6.0 * rangeScaleM) ||
+              rY >= relResThresh ||
+              (maxLumaSig < 5.0 && rC >= 6.0);
+          } else {
+            includeFringe = sMagMap[idx] >= 3.5 * rangeScaleM;
+          }
+        }
+        if (includeFringe) {
+          refined[idx] = 1;
+        }
       }
     }
 
-    const marginPastBox = shouldExpandHalo ? 2 : 0;
-    const safeMinX = Math.max(3, innerX - marginPastBox);
-    const safeMinY = Math.max(3, innerY - marginPastBox);
-    const safeMaxX = Math.min(w - 3, innerX + innerW + marginPastBox);
-    const safeMaxY = Math.min(h - 3, innerY + innerH + marginPastBox);
-
     hasCoreMask = false;
-    for (let y = safeMinY; y < safeMaxY; y++) {
+    for (let y = allowTop; y < allowBottom; y++) {
       const row = y * w;
-      for (let x = safeMinX; x < safeMaxX; x++) {
+      for (let x = allowLeft; x < allowRight; x++) {
         const idx = row + x;
-        if (silMask[idx]) {
+        if (refined[idx]) {
           coreMaskBin[idx] = 1;
           featherFloat[idx] = 1;
           hasCoreMask = true;
@@ -3285,15 +4021,15 @@ export function estimateVideoWatermarkMatte(
     }
   };
 
-  if (effectiveStrategy === 'silhouette') {
-    populateCleanSilhouette();
+  if (effectiveStrategy === 'inpaint' || effectiveStrategy === 'silhouette') {
+    populateTightCoreMask();
   } else {
     // ---- Plane-Native 12-bit YUV420p12le Unblend (+ sparse opaque core for `hybrid`) ----
-    const cap = mode === 'translucent' ? Math.max(maxUnblendAlpha, 0.86) : maxUnblendAlpha;
-    const safeMinX = Math.max(2, innerX);
-    const safeMinY = Math.max(2, innerY);
-    const safeMaxX = Math.min(w - 2, innerX + innerW);
-    const safeMaxY = Math.min(h - 2, innerY + innerH);
+    const cap = unblendCap;
+    const safeMinX = padding.padLeft === 0 ? 0 : Math.max(1, innerX);
+    const safeMinY = padding.padTop === 0 ? 0 : Math.max(1, innerY);
+    const safeMaxX = padding.padRight === 0 ? w : Math.min(w - 1, innerX + innerW);
+    const safeMaxY = padding.padBottom === 0 ? h : Math.min(h - 1, innerY + innerH);
 
     const offY16 = new Uint16Array(n);
     const keepY16 = new Uint16Array(n);
@@ -3316,13 +4052,19 @@ export function estimateVideoWatermarkMatte(
       const y = (idx - x) / w;
       const p4 = idx << 2;
 
-      if (a > cap && x >= safeMinX && x < safeMaxX && y >= safeMinY && y < safeMaxY) {
+      if (
+        (a > cap || promotedCoreMask[idx]) &&
+        x >= safeMinX &&
+        x < safeMaxX &&
+        y >= safeMinY &&
+        y < safeMaxY
+      ) {
         coreMaskBin[idx] = 1;
         featherFloat[idx] = 1;
         hasCoreMask = true;
-        // Still apply bounded unblend underneath so `removelogo` receives clean surroundings
-        const scale = cap / a;
-        const effA = cap;
+        // Still apply bounded unblend underneath so inpaint / `removelogo` receives clean surroundings
+        const effA = Math.min(a, cap);
+        const scale = a > 1e-5 ? effA / a : 1;
         offY16[idx] = toPng12(estOffY[idx] * scale * 16);
         keepY16[idx] = toPng12(Math.max(410, (1 - effA) * 4095));
         activeYAlpha[idx] = effA;
@@ -3336,7 +4078,7 @@ export function estimateVideoWatermarkMatte(
 
         // Approximate 8-bit legacy fields for diagnostics
         const kb = clamp(Math.round((1 - clampedA) * 255), 32, 255);
-        const ob = clamp255((estOffY[idx] * scale - 16 * clampedA) * yToRgbScale);
+        const ob = clamp255((estOffY[idx] * scale - yMin * clampedA) * yToRgbScale);
         offsetRgba[p4] = ob;
         offsetRgba[p4 + 1] = ob;
         offsetRgba[p4 + 2] = ob;
@@ -3373,9 +4115,6 @@ export function estimateVideoWatermarkMatte(
     // Hollow-contour rim mask for flatness-gated edge-preserving rim bridging (erases H.264
     // DCT/deblocking contour etch on smooth walls & bright beams while shutting off cleanly on
     // moving rain mist, diagonal shadows, stone steps, and dark grass so zero glass-lens warp appears!).
-    // Restricted to filled-icon/star components so thin 2-4px text strokes are never touched.
-    // Uses 0.06 step sensitivity (captures all sharp tapered tips) + tight 4-connected +1px expansion,
-    // strictly clipped to [2..w-3, 2..h-3] to guarantee >= 2px clean black border for `removelogo`.
     let rimMaskRgba: Uint8ClampedArray | undefined;
     let rimEdgeMaskRgba: Uint8ClampedArray | undefined;
     let hasRimPolish = false;
@@ -3438,7 +4177,6 @@ export function estimateVideoWatermarkMatte(
       }
 
       if (rimCount >= 6) {
-        // Mark all 4 pixels of every 2x2 chroma block touching the rim so U/V bridging stays seam-free
         for (let uy = 0; uy < ch; uy++) {
           const row0 = (uy << 1) * w;
           const row1 = row0 + w;
@@ -3475,19 +4213,25 @@ export function estimateVideoWatermarkMatte(
       rimMaskRgba,
       rimEdgeMaskRgba,
       useBt709,
+      isFullRange,
       hasRimPolish,
     };
   }
 
-  // Only dilate `coreMaskBin` by 1px for sparse hybrid opaque cores (NEVER double-dilate `silhouette`!)
+  // Only dilate sparse hybrid opaque cores by 1px (NEVER blindly dilate tight `inpaint`/`silhouette` masks!)
   const finalCore =
-    hasCoreMask && effectiveStrategy !== 'silhouette'
+    hasCoreMask && effectiveStrategy === 'hybrid'
       ? dilateBinaryMask(coreMaskBin, w, h, 1)
       : coreMaskBin;
+  const cMinX = padding.padLeft === 0 ? 0 : 1;
+  const cMinY = padding.padTop === 0 ? 0 : 1;
+  const cMaxX = padding.padRight === 0 ? w : w - 1;
+  const cMaxY = padding.padBottom === 0 ? h : h - 1;
   hasCoreMask = false;
-  for (let y = 2; y < h - 2; y++) {
+  let coreMaskPixelCount = 0;
+  for (let y = cMinY; y < cMaxY; y++) {
     const row = y * w;
-    for (let x = 2; x < w - 2; x++) {
+    for (let x = cMinX; x < cMaxX; x++) {
       const idx = row + x;
       if (finalCore[idx]) {
         const p4 = idx << 2;
@@ -3496,6 +4240,7 @@ export function estimateVideoWatermarkMatte(
         coreMaskRgba[p4 + 2] = 255;
         featherFloat[idx] = 1.0;
         hasCoreMask = true;
+        coreMaskPixelCount++;
       }
     }
   }
@@ -3503,7 +4248,7 @@ export function estimateVideoWatermarkMatte(
   // Feather mask compositing:
   //  - Pure `unblend`: keep crisp 0/255 on exact active 2x2 chroma blocks (clean pixels inside edge
   //    blocks have aY=0 => bit-exact identity; zero partial re-blending of watermarked pixels on rim!)
-  //  - `silhouette` / `hybrid`: smooth 1-2px feather around `removelogo` regions
+  //  - `inpaint` / `silhouette` / `hybrid`: tight 1px soft feather around core mask (ZERO valley flooding!)
   if (effectiveStrategy === 'unblend') {
     for (let i = 0; i < n; i++) {
       const fv = featherFloat[i] >= 0.5 ? 255 : 0;
@@ -3513,13 +4258,11 @@ export function estimateVideoWatermarkMatte(
       featherRgba[p4 + 2] = fv;
     }
   } else {
-    const featherRad = effectiveStrategy === 'silhouette' && (hasFilledBody || isSmoothScene) ? 2 : 1;
-    const smoothFeather = blurFloat2D(featherFloat, w, h, featherRad);
-    const fMargin = effectiveStrategy === 'silhouette' && (hasFilledBody || isSmoothScene) ? 3 : 1;
-    const fMinX = Math.max(1, innerX - fMargin);
-    const fMinY = Math.max(1, innerY - fMargin);
-    const fMaxX = Math.min(w - 1, innerX + innerW + fMargin);
-    const fMaxY = Math.min(h - 1, innerY + innerH + fMargin);
+    const smoothFeather = blurFloat2D(featherFloat, w, h, 1);
+    const fMinX = padding.padLeft === 0 ? 0 : Math.max(1, innerX - 2);
+    const fMinY = padding.padTop === 0 ? 0 : Math.max(1, innerY - 2);
+    const fMaxX = padding.padRight === 0 ? w : Math.min(w - 1, innerX + innerW + 2);
+    const fMaxY = padding.padBottom === 0 ? h : Math.min(h - 1, innerY + innerH + 2);
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
@@ -3535,6 +4278,13 @@ export function estimateVideoWatermarkMatte(
     }
   }
 
+  const strokeCoverage =
+    effectiveStrategy === 'inpaint' || effectiveStrategy === 'silhouette'
+      ? coreMaskPixelCount / innerArea
+      : activeCount > 0
+        ? activeCount / innerArea
+        : maskedCount / innerArea;
+
   return {
     padW: w,
     padH: h,
@@ -3548,16 +4298,21 @@ export function estimateVideoWatermarkMatte(
     coreMaskRgba,
     featherRgba,
     hasCoreMask,
-    strokeCoverage: activeCount > 0 ? activeCount / innerArea : maskedCount / innerArea,
+    coreMaskPixelCount,
+    strokeCoverage,
     translucentFraction:
-      effectiveStrategy === 'silhouette'
+      effectiveStrategy === 'inpaint' || effectiveStrategy === 'silhouette'
         ? 0
         : activeCount > 0
-          ? (activeCount - opaqueCoreCount) / activeCount
+          ? Math.max(0, activeCount - totalCoreCandidates) / activeCount
           : 0,
     meanAlpha,
     motionStd,
     sampleCount: N,
+    isFullRange,
+    closedLoopGradReduction,
+    activeFrameRatio,
+    warningLowCoverage: strokeCoverage < 0.005,
     yuv12,
   };
 }
@@ -3680,9 +4435,11 @@ export function applyMatteToFramePatch(
         keepV16,
         rimMaskRgba,
         useBt709: matteBt709,
+        isFullRange: matteFullRange,
         hasRimPolish,
       } = matte.yuv12;
-      const yuvIn = rgbaToTvYuv420(srcPatchRgba, w, h, Boolean(matteBt709));
+      const isFull = Boolean(matteFullRange ?? matte.isFullRange);
+      const yuvIn = rgbaToYuv420(srcPatchRgba, w, h, Boolean(matteBt709), isFull);
       const yOut = new Float32Array(n);
       const uOut = new Float32Array(cw * ch);
       const vOut = new Float32Array(cw * ch);
@@ -3845,9 +4602,9 @@ export function applyMatteToFramePatch(
         }
       }
 
-      // Apply exact TV-range YUV delta onto `srcPatchRgba` so untouched pixels remain bit-exact!
-      const yScale = 255 / 219;
-      const cScale = 255 / 224;
+      // Apply exact range-matched YUV delta onto `srcPatchRgba` so untouched pixels remain bit-exact!
+      const yScale = isFull ? 1 : 255 / 219;
+      const cScale = isFull ? 1 : 255 / 224;
       const rvCoeff = matteBt709 ? 1.5748 : 1.402;
       const guCoeff = matteBt709 ? 0.187324 : 0.344136;
       const gvCoeff = matteBt709 ? 0.468124 : 0.714136;
@@ -3890,39 +4647,21 @@ export function applyMatteToFramePatch(
     }
   }
 
-  // Step 2: Core mask harmonic fill (mirrors FFmpeg `removelogo`)
+  // Step 2: Crisp structure-aware single-frame inpaint for opaque core / silhouette preview parity!
   if (matte.hasCoreMask) {
     const coreBin = new Uint8Array(n);
-    const idxs: number[] = [];
+    const feathU8 = new Uint8Array(n);
+    let coreCnt = 0;
     for (let i = 0; i < n; i++) {
-      if (matte.coreMaskRgba[i << 2] > 127) {
+      const p4 = i << 2;
+      if (matte.coreMaskRgba[p4] > 127) {
         coreBin[i] = 1;
-        idxs.push(i);
+        coreCnt++;
       }
+      feathU8[i] = matte.featherRgba[p4];
     }
-    if (idxs.length > 0) {
-      const previewIters = clamp(Math.round(Math.max(w, h) * 1.15), 55, 160);
-      const filled = solveHarmonicRgbInpaint(work, coreBin, w, h, new Int32Array(idxs), previewIters);
-      if (matte.effectiveStrategy === 'silhouette') {
-        const br = blurFloat2D(filled.r, w, h, 1);
-        const bg = blurFloat2D(filled.g, w, h, 1);
-        const bb = blurFloat2D(filled.b, w, h, 1);
-        for (let k = 0; k < idxs.length; k++) {
-          const idx = idxs[k];
-          const p4 = idx << 2;
-          work[p4] = clamp255(br[idx]);
-          work[p4 + 1] = clamp255(bg[idx]);
-          work[p4 + 2] = clamp255(bb[idx]);
-        }
-      } else {
-        for (let k = 0; k < idxs.length; k++) {
-          const idx = idxs[k];
-          const p4 = idx << 2;
-          work[p4] = clamp255(filled.r[idx]);
-          work[p4 + 1] = clamp255(filled.g[idx]);
-          work[p4 + 2] = clamp255(filled.b[idx]);
-        }
-      }
+    if (coreCnt > 0) {
+      inpaintSingleFrameRgba(work, w, h, coreBin, feathU8);
     }
   }
 
@@ -4446,10 +5185,174 @@ export function encodeLosslessRgbaPng(
 // FFmpeg Filter Graph & Hardware-Accelerated Export Plan Builder
 // ============================================================================
 
+export interface CompiledRegionInpaintOverlay {
+  /** Raw planar yuv420p stream filename fed via `-f rawvideo ... -i <rawInputName>` */
+  rawInputName: string;
+  /** Context-padded ROI coordinates in source video pixels */
+  roi: VideoRoiInpaintBox;
+  /** Exact sync framerate expression (e.g. "30" or "30000/1001") */
+  syncFps: string;
+  /** Start PTS offset in seconds if partial-span extracted (0 for full video) */
+  startOffsetSec: number;
+  /** Grayscale RGBA PNG feather mask (`roi.roiW x roi.roiH`) so ONLY repaired pixels composite */
+  featherPngBytes: Uint8Array;
+  /** True when the raw stream carries full-range (PC 0..255) YUV */
+  isFullRange?: boolean;
+}
+
 export interface CompiledRegionExport {
   region: VideoWatermarkRegion;
   padding: RoiPadding;
   matte?: VideoWatermarkMatteResult;
+  /** Present when this region's opaque core was reconstructed via Spatio-Temporal ROI Inpainting */
+  inpaintOverlay?: CompiledRegionInpaintOverlay;
+}
+
+function padCoreMaskBy2Px(
+  coreMaskRgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): Uint8ClampedArray {
+  const pw = w + 4;
+  const ph = h + 4;
+  const out = new Uint8ClampedArray(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) out[(i << 2) + 3] = 255;
+  for (let y = 0; y < h; y++) {
+    const srcRow = y * w;
+    const dstRow = (y + 2) * pw + 2;
+    for (let x = 0; x < w; x++) {
+      const sp = (srcRow + x) << 2;
+      const dp = (dstRow + x) << 2;
+      const v = coreMaskRgba[sp];
+      out[dp] = v;
+      out[dp + 1] = v;
+      out[dp + 2] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds FFmpeg extraction args & PNG assets for extracting a context-padded `roiW x roiH`
+ * planar `yuv420p` stream, optionally pre-applying Stage A 12-bit YUV420p12le translucent
+ * unblending on the inner `padW x padH` sub-rect for `'hybrid'` regions BEFORE spatio-temporal
+ * opaque core inpainting runs!
+ */
+export function buildRoiInpaintExtractPlan(params: {
+  inputName: string;
+  outputName: string;
+  roi: VideoRoiInpaintBox;
+  syncFps: string;
+  startSec: number;
+  endSec: number;
+  duration: number;
+  /** Optional inner matte + source crop origin for `'hybrid'` pre-unblending */
+  hybridUnblend?: {
+    matte: VideoWatermarkMatteResult;
+    matteSrcX: number;
+    matteSrcY: number;
+  };
+  streamRangeTag?: 'full' | 'limited' | null;
+}): {
+  extraInputs: VideoWatermarkFilterAsset[];
+  args: string[];
+  startOffsetSec: number;
+} {
+  const { inputName, outputName, roi, syncFps, startSec, endSec, duration, hybridUnblend, streamRangeTag } =
+    params;
+  const safeStart = clamp(startSec, 0, Math.max(0.05, duration));
+  const safeEnd = clamp(
+    endSec > startSec ? endSec : duration,
+    safeStart + 0.04,
+    Math.max(safeStart + 0.04, duration)
+  );
+  const span = safeEnd - safeStart;
+  const usePartialTrim =
+    duration > 8 &&
+    span < duration * 0.7 &&
+    (safeStart > 0.25 || safeEnd < duration - 0.25);
+  const trimPrefix = usePartialTrim
+    ? `trim=start=${fmtNum(safeStart)}:end=${fmtNum(safeEnd)},setpts=PTS-STARTPTS,`
+    : '';
+  const startOffsetSec = usePartialTrim ? safeStart : 0;
+
+  const y12 = hybridUnblend?.matte.yuv12;
+  if (!hybridUnblend || !y12) {
+    return {
+      extraInputs: [],
+      startOffsetSec,
+      args: [
+        '-i',
+        inputName,
+        '-an',
+        '-sn',
+        '-dn',
+        '-vf',
+        `${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p`,
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'yuv420p',
+        outputName,
+      ],
+    };
+  }
+
+  // Hybrid region: crop full context-padded ROI, apply 12-bit YUV420p12le translucent unblend on
+  // the inner `matte.padW x matte.padH` sub-region, composite back onto the ROI, and dump raw yuv420p!
+  const { matte, matteSrcX, matteSrcY } = hybridUnblend;
+  const subX = clamp(matteSrcX - roi.roiX, 0, Math.max(0, roi.roiW - matte.padW));
+  const subY = clamp(matteSrcY - roi.roiY, 0, Math.max(0, roi.roiH - matte.padH));
+  const extraInputs: VideoWatermarkFilterAsset[] = [
+    { name: 'hyb_offY.png', pngBytes: encodeLosslessGray16Png(y12.offY16, matte.padW, matte.padH) },
+    { name: 'hyb_keepY.png', pngBytes: encodeLosslessGray16Png(y12.keepY16, matte.padW, matte.padH) },
+    { name: 'hyb_offU.png', pngBytes: encodeLosslessGray16Png(y12.offU16, y12.cw, y12.ch) },
+    { name: 'hyb_keepU.png', pngBytes: encodeLosslessGray16Png(y12.keepU16, y12.cw, y12.ch) },
+    { name: 'hyb_offV.png', pngBytes: encodeLosslessGray16Png(y12.offV16, y12.cw, y12.ch) },
+    { name: 'hyb_keepV.png', pngBytes: encodeLosslessGray16Png(y12.keepV16, y12.cw, y12.ch) },
+    { name: 'hyb_feath.png', pngBytes: encodeLosslessRgbaPng(matte.featherRgba, matte.padW, matte.padH) },
+  ];
+  const rangeFix = streamRangeTag ? `,setparams=range=${streamRangeTag}` : '';
+  const chains = [
+    `[0:v]${trimPrefix}fps=fps=${syncFps},crop=w=${roi.roiW}:h=${roi.roiH}:x=${roi.roiX}:y=${roi.roiY}:exact=1,format=yuv420p,setsar=1,split=2[rb][rs]`,
+    `[rs]crop=w=${matte.padW}:h=${matte.padH}:x=${subX}:y=${subY}:exact=1,setsar=1,format=yuv420p12le,extractplanes=y+u+v[cy][cu][cv]`,
+    '[1:v]setsar=1,format=gray12le[oy]',
+    '[2:v]setsar=1,format=gray12le[ky]',
+    '[3:v]setsar=1,format=gray12le[ou]',
+    '[4:v]setsar=1,format=gray12le[ku]',
+    '[5:v]setsar=1,format=gray12le[ov]',
+    '[6:v]setsar=1,format=gray12le[kv]',
+    '[cy][oy]blend=all_mode=subtract:eof_action=repeat[sy]',
+    '[sy][ky]blend=all_mode=divide:eof_action=repeat[uy]',
+    '[cu][ou]blend=all_mode=subtract:eof_action=repeat[su]',
+    '[su][ku]blend=all_mode=divide:eof_action=repeat[uu]',
+    '[cv][ov]blend=all_mode=subtract:eof_action=repeat[sv]',
+    '[sv][kv]blend=all_mode=divide:eof_action=repeat[uv]',
+    `[uy][uu][uv]mergeplanes=0x001020:yuv420p12le,format=yuv420p${rangeFix},format=yuva420p[py]`,
+    '[7:v]setsar=1,format=gray[fm]',
+    '[py][fm]alphamerge[ov]',
+    `[rb][ov]overlay=x=${subX}:y=${subY}:eof_action=pass,format=yuv420p[roi_out]`,
+  ];
+
+  const args: string[] = ['-i', inputName];
+  for (let k = 0; k < extraInputs.length; k++) {
+    args.push('-i', extraInputs[k].name);
+  }
+  args.push(
+    '-an',
+    '-sn',
+    '-dn',
+    '-filter_complex',
+    chains.join(';'),
+    '-map',
+    '[roi_out]',
+    '-f',
+    'rawvideo',
+    '-pix_fmt',
+    'yuv420p',
+    outputName
+  );
+  return { extraInputs, args, startOffsetSec };
 }
 
 export function buildVideoWatermarkFFmpegPlan(params: {
@@ -4466,6 +5369,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   isNativeDesktop: boolean;
   encoderChoice: 'cpu' | DesktopHardwareEncoder['id'];
   hwEncoder?: DesktopHardwareEncoder;
+  streamProbe?: DesktopVideoStreamProbe | null;
 }): VideoWatermarkFFmpegPlan {
   const {
     inputName,
@@ -4481,19 +5385,38 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     isNativeDesktop,
     encoderChoice,
     hwEncoder,
+    streamProbe,
   } = params;
 
   const extraInputs: VideoWatermarkFilterAsset[] = [];
+  const inputArgs: string[] = ['-i', inputName];
   const filterChains: string[] = [];
   let nextInputIdx = 1; // 0 is main video input
-  // Normalize pixel format (handles 10-bit HDR yuv420p10le, yuv444p, yuvj420p, etc.) before ROI ops
-  filterChains.push('[0:v]format=yuv420p[v_init]');
-  let currentVideoLabel = '[v_init]';
 
   const activeRegions = compiledRegions.filter((c) => c.region.enabled);
 
+  // Detect color range & common sync FPS (needed whenever any region uses an inpainted raw YUV ROI stream)
+  const firstInpaint = activeRegions.find((c) => Boolean(c.inpaintOverlay))?.inpaintOverlay;
+  const anyFullRange =
+    streamProbe?.colorRange === 'pc' ||
+    activeRegions.some((c) => Boolean(c.matte?.isFullRange || c.inpaintOverlay?.isFullRange));
+  const streamRangeTag: 'full' | 'limited' | null = anyFullRange
+    ? 'full'
+    : streamProbe?.colorRange === 'tv'
+      ? 'limited'
+      : null;
+  const mergeRangeSuffix = streamRangeTag ? `,setparams=range=${streamRangeTag}` : '';
+
+  // Frame-lock main stream when overlaying raw inpainted YUV ROI streams; keep native timestamps otherwise!
+  if (firstInpaint) {
+    filterChains.push(`[0:v]fps=fps=${firstInpaint.syncFps},format=yuv420p[v_init]`);
+  } else {
+    filterChains.push('[0:v]format=yuv420p[v_init]');
+  }
+  let currentVideoLabel = '[v_init]';
+
   for (let i = 0; i < activeRegions.length; i++) {
-    const { region, padding, matte } = activeRegions[i];
+    const { region, padding, matte, inpaintOverlay } = activeRegions[i];
     const startSec = clamp(region.startSec, 0, Math.max(0.05, duration));
     const endSec = clamp(
       region.endSec > region.startSec ? region.endSec : duration,
@@ -4504,6 +5427,50 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     const enableClause = isFullDuration
       ? ''
       : `:enable='between(t,${fmtNum(startSec)},${fmtNum(endSec)})'`;
+
+    const nextLabel = `[v${i}]`;
+
+    // Case 0: Pre-computed Spatio-Temporal ROI Inpainted raw `yuv420p` stream (crisp, zero-smudge!)
+    if (inpaintOverlay) {
+      const { roi, rawInputName, syncFps, startOffsetSec, featherPngBytes } = inpaintOverlay;
+      const rawRangeArgs =
+        streamRangeTag === 'full'
+          ? ['-color_range', 'pc']
+          : streamRangeTag === 'limited'
+            ? ['-color_range', 'tv']
+            : [];
+      inputArgs.push(
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'yuv420p',
+        '-s',
+        `${roi.roiW}x${roi.roiH}`,
+        '-framerate',
+        syncFps,
+        ...rawRangeArgs,
+        '-i',
+        rawInputName
+      );
+      const rawIdx = nextInputIdx++;
+
+      const featherName = `wm_inp_feath_${i}.png`;
+      extraInputs.push({ name: featherName, pngBytes: featherPngBytes });
+      inputArgs.push('-i', featherName);
+      const feathIdx = nextInputIdx++;
+
+      const ptsShift = startOffsetSec > 0.01 ? `,setpts=PTS+${fmtNum(startOffsetSec)}/TB` : '';
+      filterChains.push(
+        `[${rawIdx}:v]setsar=1${ptsShift}${mergeRangeSuffix},format=yuva420p[py${i}]`
+      );
+      filterChains.push(`[${feathIdx}:v]setsar=1,format=gray[fm${i}]`);
+      filterChains.push(`[py${i}][fm${i}]alphamerge[ov${i}]`);
+      filterChains.push(
+        `${currentVideoLabel}[ov${i}]overlay=x=${roi.roiX}:y=${roi.roiY}${enableClause}:eof_action=pass${nextLabel}`
+      );
+      currentVideoLabel = nextLabel;
+      continue;
+    }
 
     const kfs = getSortedKeyframes(region);
     const isDrifting = kfs.length >= 2;
@@ -4524,8 +5491,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
           maxPadY
         )
       : String(clamp(Math.round(region.y) - padding.padTop, 0, maxPadY));
-
-    const nextLabel = `[v${i}]`;
 
     // Case 1: Classic static `delogo` directly on full frame (only when not drifting!)
     if (
@@ -4552,7 +5517,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       const procLbl = `[p${i}]`;
       const bStr = clamp(Math.round(region.blurStrength || 14), 4, 32);
 
-      // Soft rounded-box feather mask inside inner box
       const maskRgba = new Uint8ClampedArray(padding.padW * padding.padH * 4);
       const maskF = new Float32Array(padding.padW * padding.padH);
       for (let y = padding.innerY; y < padding.innerY + padding.innerH; y++) {
@@ -4575,9 +5539,9 @@ export function buildVideoWatermarkFFmpegPlan(params: {
         name: featherName,
         pngBytes: encodeLosslessRgbaPng(maskRgba, padding.padW, padding.padH),
       });
+      inputArgs.push('-i', featherName);
       const feathIdx = nextInputIdx++;
 
-      // Cap boxblur radius strictly below chroma plane half-size (floor(min(w,h)/4) - 1) so thin boxes never EINVAL!
       const maxSafeBlurRad = Math.max(1, Math.floor(Math.min(padding.padW, padding.padH) / 4) - 1);
       const safeBlurRad = clamp(Math.round(bStr * 0.65), 1, Math.min(20, maxSafeBlurRad));
       const effectFilter =
@@ -4598,7 +5562,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       continue;
     }
 
-    // Case 3: Studio-Grade Matte Pipeline (`unblend`, `hybrid`, `silhouette`, or drifting `delogo`)
+    // Case 3: Studio-Grade Matte Pipeline (`unblend`, `hybrid`, `silhouette`, or fallback `inpaint` -> tight `removelogo`)
     if (!matte) continue;
 
     const baseLbl = `[b${i}]`;
@@ -4611,7 +5575,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     );
 
     if (matte.effectiveStrategy === 'delogo') {
-      // Drifting delogo inside moving cropped ROI
       const dx = clamp(padding.innerX, 1, Math.max(1, padding.padW - 3));
       const dy = clamp(padding.innerY, 1, Math.max(1, padding.padH - 3));
       const dw = clamp(padding.innerW, 1, Math.max(1, padding.padW - dx - 1));
@@ -4623,7 +5586,6 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       }
     } else {
       // Stage A: Exact Plane-Native 12-bit YUV420p12le Inverse Alpha Unblending
-      // (Zero 4:2:0 chroma mismatch, zero BT.601/BT.709 color shift, zero 16-bit int32 overflow!)
       if (matte.effectiveStrategy === 'unblend' || matte.effectiveStrategy === 'hybrid') {
         if (matte.yuv12) {
           const y12 = matte.yuv12;
@@ -4638,31 +5600,37 @@ export function buildVideoWatermarkFFmpegPlan(params: {
             name: offYName,
             pngBytes: encodeLosslessGray16Png(y12.offY16, matte.padW, matte.padH),
           });
+          inputArgs.push('-i', offYName);
           const offYIdx = nextInputIdx++;
           extraInputs.push({
             name: keepYName,
             pngBytes: encodeLosslessGray16Png(y12.keepY16, matte.padW, matte.padH),
           });
+          inputArgs.push('-i', keepYName);
           const keepYIdx = nextInputIdx++;
           extraInputs.push({
             name: offUName,
             pngBytes: encodeLosslessGray16Png(y12.offU16, y12.cw, y12.ch),
           });
+          inputArgs.push('-i', offUName);
           const offUIdx = nextInputIdx++;
           extraInputs.push({
             name: keepUName,
             pngBytes: encodeLosslessGray16Png(y12.keepU16, y12.cw, y12.ch),
           });
+          inputArgs.push('-i', keepUName);
           const keepUIdx = nextInputIdx++;
           extraInputs.push({
             name: offVName,
             pngBytes: encodeLosslessGray16Png(y12.offV16, y12.cw, y12.ch),
           });
+          inputArgs.push('-i', offVName);
           const offVIdx = nextInputIdx++;
           extraInputs.push({
             name: keepVName,
             pngBytes: encodeLosslessGray16Png(y12.keepV16, y12.cw, y12.ch),
           });
+          inputArgs.push('-i', keepVName);
           const keepVIdx = nextInputIdx++;
 
           filterChains.push(
@@ -4687,6 +5655,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               name: rimName,
               pngBytes: encodeLosslessRgbaPng(y12.rimMaskRgba, matte.padW, matte.padH),
             });
+            inputArgs.push('-i', rimName);
             const rimIdx = nextInputIdx++;
             const edgeMaskSrc = y12.rimEdgeMaskRgba || y12.rimMaskRgba;
             const edgeName = `wm_edge_${i}.png`;
@@ -4694,18 +5663,11 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               name: edgeName,
               pngBytes: encodeLosslessRgbaPng(edgeMaskSrc, matte.padW, matte.padH),
             });
+            inputArgs.push('-i', edgeName);
             const edgeIdx = nextInputIdx++;
-            // Balanced 3-stage contour & noise-parity polish (100% compatible with WASM @ffmpeg/core@0.12.10):
-            // Stage 1: Sobel-flatness-gated hollow-contour `removelogo` bridge on 4-connected rim (Sobel 6..14,
-            //   |A-B| <= 18 Y / 6 UV) — bridges smooth/semi-smooth walls & beams cleanly without warping sharp
-            //   moving textures, and with zero un-gated spatial smear.
-            // Stage 2: Luma-only (`planes=1`) 3x3 `median` + `bilateral` strictly on tight 3px alpha step (`wm_edge`,
-            //   |A-B| <= 14 Y) — eliminates 1px luma hairlines without 6x6 chroma smearing of fine foliage/colors.
-            // Stage 3: Luma-only spatial `bilateral` (`sigmaS=1.6, sigmaR=0.02, planes=1` — zero 9x9 chroma blur!)
-            //   + balanced Y & gentle-UV temporal `atadenoise` (`0a=0.02:0b=0.04:1a=0.015:1b=0.03:2a=0.015:2b=0.03`)
-            //   — eliminates amplified dark luma grain AND 2.7x dark chroma block flicker without moving trails!
+
             filterChains.push(
-              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p,split=3[ua1${i}][ua2${i}][ub${i}]`
+              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p${mergeRangeSuffix},split=3[ua1${i}][ua2${i}][ub${i}]`
             );
             filterChains.push(
               `[ub${i}]removelogo=filename=${rimName},split=2[ur${i}][ure${i}]`
@@ -4726,7 +5688,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               `[rmc0${i}]scale=${y12.cw}:${y12.ch}:flags=area,setsar=1,split=2[rmu${i}][rmv${i}]`
             );
             filterChains.push(
-              `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p[rm_yuv${i}]`
+              `[rmy${i}][rmu${i}][rmv${i}]mergeplanes=0x001020:yuv420p${mergeRangeSuffix}[rm_yuv${i}]`
             );
             filterChains.push(
               `[ua2${i}][uep${i}][rm_yuv${i}]maskedmerge=planes=7,split=3[m1${i}][m2${i}][m3${i}]`
@@ -4741,11 +5703,11 @@ export function buildVideoWatermarkFFmpegPlan(params: {
               `[${edgeIdx}:v]setsar=1,format=gray,gblur=sigma=0.35[tmy${i}]`
             );
             filterChains.push(
-              `[m2${i}][mep${i}][tmy${i}]maskedmerge=planes=1,bilateral=sigmaS=1.6:sigmaR=0.02:planes=1,atadenoise=0a=0.02:0b=0.04:1a=0.015:1b=0.03:2a=0.015:2b=0.03[unb${i}]`
+              `[m2${i}][mep${i}][tmy${i}]maskedmerge=planes=1,bilateral=sigmaS=1.6:sigmaR=0.02:planes=1,atadenoise=0a=0.02:0b=0.04:1a=0.015:1b=0.03:2a=0.015:2b=0.03${mergeRangeSuffix}[unb${i}]`
             );
           } else {
             filterChains.push(
-              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p[unb${i}]`
+              `[uy${i}][uu${i}][uv${i}]mergeplanes=0x001020:yuv420p12le,format=yuv420p${mergeRangeSuffix}[unb${i}]`
             );
           }
           pipeLbl = `[unb${i}]`;
@@ -4756,11 +5718,13 @@ export function buildVideoWatermarkFFmpegPlan(params: {
             name: offName,
             pngBytes: encodeLosslessRgbaPng(matte.offsetRgba, matte.padW, matte.padH),
           });
+          inputArgs.push('-i', offName);
           const offIdx = nextInputIdx++;
           extraInputs.push({
             name: keepName,
             pngBytes: encodeLosslessRgbaPng(matte.keepRgba, matte.padW, matte.padH),
           });
+          inputArgs.push('-i', keepName);
           const keepIdx = nextInputIdx++;
 
           filterChains.push(`${pipeLbl}format=gbrp[cg${i}]`);
@@ -4776,19 +5740,34 @@ export function buildVideoWatermarkFFmpegPlan(params: {
         }
       }
 
-      // Stage B: Exact Stroke Silhouette / Opaque Core `removelogo` (runs AFTER unblend!)
+      // Stage B: Improved Tight-Mask `removelogo` fallback (for drifting / ultra-long mobile clips):
+      // NEVER applies unconditional `gblur` (#97 #2), AND virtually pads video-border-touching ROIs
+      // with `pad+fillborders` instead of clipping 3px off edge watermarks (#96 P0 #5)!
       if (matte.hasCoreMask) {
         const coreName = `wm_core_${i}.png`;
-        extraInputs.push({
-          name: coreName,
-          pngBytes: encodeLosslessRgbaPng(matte.coreMaskRgba, matte.padW, matte.padH),
-        });
-        const silSigma = clamp(0.9 + Math.min(matte.padW, matte.padH) * 0.005, 0.95, 1.45);
-        const postSil =
-          matte.effectiveStrategy === 'silhouette' ? `,gblur=sigma=${silSigma.toFixed(2)}` : '';
-        filterChains.push(
-          `${pipeLbl}format=yuv420p,removelogo=filename=${coreName}${postSil}[rem${i}]`
-        );
+        const needsVirtualEdgePad =
+          padding.padLeft < 2 ||
+          padding.padTop < 2 ||
+          padding.padRight < 2 ||
+          padding.padBottom < 2;
+        if (needsVirtualEdgePad) {
+          const paddedCore = padCoreMaskBy2Px(matte.coreMaskRgba, matte.padW, matte.padH);
+          extraInputs.push({
+            name: coreName,
+            pngBytes: encodeLosslessRgbaPng(paddedCore, matte.padW + 4, matte.padH + 4),
+          });
+          filterChains.push(
+            `${pipeLbl}format=yuv420p,pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,removelogo=filename=${coreName},crop=${matte.padW}:${matte.padH}:2:2${mergeRangeSuffix}[rem${i}]`
+          );
+        } else {
+          extraInputs.push({
+            name: coreName,
+            pngBytes: encodeLosslessRgbaPng(matte.coreMaskRgba, matte.padW, matte.padH),
+          });
+          filterChains.push(
+            `${pipeLbl}format=yuv420p,removelogo=filename=${coreName}${mergeRangeSuffix}[rem${i}]`
+          );
+        }
         pipeLbl = `[rem${i}]`;
       }
     }
@@ -4799,6 +5778,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       name: featherName,
       pngBytes: encodeLosslessRgbaPng(matte.featherRgba, matte.padW, matte.padH),
     });
+    inputArgs.push('-i', featherName);
     const feathIdx = nextInputIdx++;
 
     filterChains.push(`${pipeLbl}format=yuva420p[py${i}]`);
@@ -4824,14 +5804,25 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   filterChains.push(`${currentVideoLabel}${postFilter}${finalVideoLabel}`);
   const filterComplex = filterChains.join(';');
 
-  // Build input args: `-i inputName` + `-i <png>` ONLY for inputs referenced as `[N:v]`!
-  // (`wm_core_i.png` is staged in VFS/tempDir for `removelogo=filename=...`, NOT passed as `-i`!)
-  const inputArgs: string[] = ['-i', inputName];
-  for (let k = 0; k < extraInputs.length; k++) {
-    const asset = extraInputs[k];
-    if (!asset.name.startsWith('wm_core_')) {
-      inputArgs.push('-i', asset.name);
-    }
+  // Preserve original color range / color space tags on output so players render exact contrast/hues
+  const colorMetaArgs: string[] = [];
+  if (streamRangeTag === 'full') {
+    colorMetaArgs.push('-color_range', 'pc');
+  } else if (streamRangeTag === 'limited') {
+    colorMetaArgs.push('-color_range', 'tv');
+  }
+  if (streamProbe?.colorSpace === 'bt709') {
+    colorMetaArgs.push('-colorspace', 'bt709');
+  } else if (streamProbe?.colorSpace === 'bt601') {
+    colorMetaArgs.push('-colorspace', 'smpte170m');
+  } else if (streamProbe?.colorSpace === 'bt2020') {
+    colorMetaArgs.push('-colorspace', 'bt2020nc');
+  }
+  if (streamProbe?.colorPrimaries) {
+    colorMetaArgs.push('-color_primaries', streamProbe.colorPrimaries);
+  }
+  if (streamProbe?.colorTrc) {
+    colorMetaArgs.push('-color_trc', streamProbe.colorTrc);
   }
 
   const crf = quality === 'high' ? 17 : 20;
@@ -4850,7 +5841,11 @@ export function buildVideoWatermarkFFmpegPlan(params: {
       : 'fast'
     : 'superfast';
 
-  const buildArgs = (videoCodecArgs: string[], audioArgs: string[]): string[] => [
+  const buildArgs = (
+    videoCodecArgs: string[],
+    audioArgs: string[],
+    pixFmt = 'yuv420p'
+  ): string[] => [
     ...inputArgs,
     '-filter_complex',
     filterComplex,
@@ -4859,7 +5854,8 @@ export function buildVideoWatermarkFFmpegPlan(params: {
     ...(stripAudio ? [] : ['-map', '0:a?']),
     ...videoCodecArgs,
     '-pix_fmt',
-    'yuv420p',
+    pixFmt,
+    ...colorMetaArgs,
     '-sn',
     '-dn',
     '-movflags',
@@ -4886,6 +5882,7 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   }
 
   let hwVideoArgs: string[];
+  let hwPixFmt = 'yuv420p';
   if (encoderChoice === 'h264_nvenc') {
     hwVideoArgs = [
       '-c:v',
@@ -4926,16 +5923,27 @@ export function buildVideoWatermarkFFmpegPlan(params: {
   } else if (encoderChoice === 'h264_videotoolbox') {
     hwVideoArgs = ['-c:v', 'h264_videotoolbox', '-q:v', quality === 'high' ? '72' : '64'];
   } else {
-    hwVideoArgs = ['-c:v', 'h264_mf', '-rate_control', 'quality', '-quality', '85'];
+    // Windows MediaFoundation hardware encoder strictly requires `-pix_fmt nv12` + `-hw_encoding 1`!
+    hwPixFmt = 'nv12';
+    hwVideoArgs = [
+      '-c:v',
+      'h264_mf',
+      '-hw_encoding',
+      '1',
+      '-rate_control',
+      'quality',
+      '-quality',
+      '85',
+    ];
   }
 
-  const primaryArgs = buildArgs(hwVideoArgs, audioPrimary);
+  const primaryArgs = buildArgs(hwVideoArgs, audioPrimary, hwPixFmt);
   const fallbackArgs: string[][] = [];
   const attemptLabelsZh: string[] = [hwEncoder.labelZh];
   const attemptLabelsEn: string[] = [hwEncoder.label];
 
   if (canTryAudioCopy) {
-    fallbackArgs.push(buildArgs(hwVideoArgs, audioSafe));
+    fallbackArgs.push(buildArgs(hwVideoArgs, audioSafe, hwPixFmt));
     attemptLabelsZh.push(hwEncoder.labelZh);
     attemptLabelsEn.push(hwEncoder.label);
   }

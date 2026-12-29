@@ -81,6 +81,25 @@ export interface DesktopFFmpegResult {
   attemptIndex?: number;
 }
 
+export interface DesktopVideoStreamProbe {
+  width: number;
+  height: number;
+  duration: number;
+  fps: number;
+  fpsExpr: string;
+  isVfr: boolean;
+  pixFmt: string;
+  colorRange: 'tv' | 'pc' | 'unknown';
+  colorSpace: 'bt709' | 'bt601' | 'bt2020' | 'unknown';
+  colorPrimaries: string;
+  colorTrc: string;
+}
+
+export interface DesktopTempRoiFile {
+  token: string;
+  filePath: string;
+}
+
 export interface ZeroDropDesktopBridge {
   isDesktop: boolean;
   platform: string;
@@ -141,6 +160,9 @@ export interface ZeroDropDesktopBridge {
     filename: string
   ) => Promise<{ canceled: boolean; savedPath?: string }>;
   releaseNativeFFmpegOutput?: (token: string) => Promise<void>;
+  probeNativeVideo?: (sourcePath: string) => Promise<DesktopVideoStreamProbe | null>;
+  createNativeTempRoiFile?: (filename: string) => Promise<DesktopTempRoiFile>;
+  releaseNativeTempRoiFile?: (token: string) => Promise<void>;
 }
 
 declare global {
