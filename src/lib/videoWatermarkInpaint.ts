@@ -307,6 +307,293 @@ function buildChromaMask(yMask: Uint8Array, w: number, h: number): Uint8Array {
   return cMask;
 }
 
+/**
+ * Promotes immediate outer 4:2:0 chroma ring blocks (`cExtDist === 1`) into `cMask` ONLY
+ * where temporal sampling detects persistent chroma bleed (`>= 1.25` UV shift vs clean `cExtDist === 2`),
+ * eliminating 4:2:0 saturated-logo chroma bleed without bloating luma `yMask` into clean valleys.
+ */
+function expandChromaMaskForPersistentBleed(
+  packed: Uint8Array,
+  frameCount: number,
+  frameStride: number,
+  ySize: number,
+  uvSize: number,
+  cw: number,
+  ch: number,
+  cMask: Uint8Array
+): void {
+  if (frameCount <= 0 || cw < 6 || ch < 6) return;
+  const base = cMask.slice();
+  const sampleStep = Math.max(1, Math.floor(frameCount / 28));
+  const sampleFrames: number[] = [];
+  for (let t = 0; t < frameCount && sampleFrames.length < 28; t += sampleStep) {
+    sampleFrames.push(t);
+  }
+  const nS = sampleFrames.length;
+  if (nS === 0) return;
+
+  // Pre-mark outer-1 ring so clean dist=2 neighbors are easy to identify
+  const isRing1 = new Uint8Array(uvSize);
+  for (let uy = 1; uy < ch - 1; uy++) {
+    const r = uy * cw;
+    for (let ux = 1; ux < cw - 1; ux++) {
+      const ci = r + ux;
+      if (base[ci]) continue;
+      if (base[ci - 1] || base[ci + 1] || base[ci - cw] || base[ci + cw]) {
+        isRing1[ci] = 1;
+      }
+    }
+  }
+
+  for (let uy = 2; uy < ch - 2; uy++) {
+    const r = uy * cw;
+    for (let ux = 2; ux < cw - 2; ux++) {
+      const ci = r + ux;
+      if (!isRing1[ci]) continue;
+
+      // Collect clean dist=2 neighbors around (ux, uy)
+      const cleanNbrs: number[] = [];
+      for (let dy = -2; dy <= 2; dy++) {
+        const nr = (uy + dy) * cw;
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const ni = nr + ux + dx;
+          if (!base[ni] && !isRing1[ni]) cleanNbrs.push(ni);
+        }
+      }
+      if (cleanNbrs.length < 3) continue;
+
+      let sumDu = 0;
+      let sumDv = 0;
+      for (let s = 0; s < nS; s++) {
+        const uo = sampleFrames[s] * frameStride + ySize;
+        const vo = uo + uvSize;
+        let su = 0;
+        let sv = 0;
+        for (let k = 0; k < cleanNbrs.length; k++) {
+          const ni = cleanNbrs[k];
+          su += packed[uo + ni];
+          sv += packed[vo + ni];
+        }
+        const inv = 1 / cleanNbrs.length;
+        sumDu += packed[uo + ci] - su * inv;
+        sumDv += packed[vo + ci] - sv * inv;
+      }
+      const meanDu = sumDu / nS;
+      const meanDv = sumDv / nS;
+      if (Math.hypot(meanDu, meanDv) >= 1.25) {
+        cMask[ci] = 1;
+      }
+    }
+  }
+}
+
+/**
+ * Per-frame Stage C guard that removes isolated 1px H.264 Gibbs-ringing luma notches on `extDist === 1`
+ * AND isolated 1-block 4:2:0 chroma overshoot spikes on `cExtDist === 1` ONLY when BOTH the repaired
+ * interior and clean `dist = 2..3` exterior agree smoothly (leaving all real sharp edges 100% untouched!).
+ */
+function suppressBoundaryRingingU8(
+  packed: Uint8Array,
+  frameOff: number,
+  yMask: Uint8Array,
+  cMask: Uint8Array,
+  w: number,
+  h: number,
+  ySize: number,
+  uvSize: number,
+  yBBox: { x0: number; y0: number; x1: number; y1: number },
+  cBBox: { x0: number; y0: number; x1: number; y1: number },
+  yMin: number,
+  yMax: number,
+  cMin: number,
+  cMax: number
+): void {
+  // 1. 1px Luma Gibbs-ringing notch filter strictly on extDist === 1 outer boundary
+  const yx0 = Math.max(2, yBBox.x0 - 1);
+  const yy0 = Math.max(2, yBBox.y0 - 1);
+  const yx1 = Math.min(w - 3, yBBox.x1 + 1);
+  const yy1 = Math.min(h - 3, yBBox.y1 + 1);
+
+  const lumaFixesIdx: number[] = [];
+  const lumaFixesVal: number[] = [];
+
+  for (let y = yy0; y <= yy1; y++) {
+    const row = y * w;
+    for (let x = yx0; x <= yx1; x++) {
+      const p = row + x;
+      if (yMask[p]) continue;
+      // Check each cardinal normal where p + dir is inside repaired mask and p - dir, p - 2*dir are clean outside
+      let sumTarget = 0;
+      let fixCnt = 0;
+      const vp = packed[frameOff + p];
+
+      const checkNormal = (dx: number, dy: number) => {
+        const q = p + dy * w + dx;
+        if (!yMask[q]) return;
+        const out1 = p - dy * w - dx;
+        const out2 = p - dy * 2 * w - dx * 2;
+        if (yMask[out1] || yMask[out2]) return;
+        const vIn = packed[frameOff + q];
+        const vOut1 = packed[frameOff + out1];
+        const vOut2 = packed[frameOff + out2];
+        // Both sides of p must be smooth matching background (never fire on real edges or stripes!)
+        if (Math.abs(vIn - vOut1) > 6.0 || Math.abs(vOut1 - vOut2) > 4.5) return;
+        const lo = Math.min(vIn, vOut1);
+        const hi = Math.max(vIn, vOut1);
+        const mid = 0.5 * (vIn + vOut1);
+        // Only suppress strict non-monotone 1px ringing spikes/dips (e.g. -9 Y dark notch on flat sky)
+        if ((vp < lo - 2.2 || vp > hi + 2.2) && Math.abs(vp - mid) >= 3.2) {
+          sumTarget += mid;
+          fixCnt++;
+        }
+      };
+
+      checkNormal(-1, 0);
+      checkNormal(1, 0);
+      checkNormal(0, -1);
+      checkNormal(0, 1);
+
+      // Also catch 1px Gibbs ringing trapped in narrow concave valleys (sandwiched between 2 opposite mask pixels)
+      if (fixCnt === 0) {
+        const checkSandwich = (dx: number, dy: number) => {
+          const qa = p + dy * w + dx;
+          const qb = p - dy * w - dx;
+          if (!yMask[qa] || !yMask[qb]) return;
+          const va = packed[frameOff + qa];
+          const vb = packed[frameOff + qb];
+          if (Math.abs(va - vb) > 5.5) return;
+          const lo = Math.min(va, vb);
+          const hi = Math.max(va, vb);
+          const mid = 0.5 * (va + vb);
+          if ((vp < lo - 2.2 || vp > hi + 2.2) && Math.abs(vp - mid) >= 3.2) {
+            sumTarget += mid;
+            fixCnt++;
+          }
+        };
+        checkSandwich(1, 0);
+        checkSandwich(0, 1);
+      }
+
+      if (fixCnt > 0) {
+        lumaFixesIdx.push(p);
+        lumaFixesVal.push(clampByte(sumTarget / fixCnt, yMin, yMax));
+      }
+    }
+  }
+  for (let i = 0; i < lumaFixesIdx.length; i++) {
+    packed[frameOff + lumaFixesIdx[i]] = lumaFixesVal[i];
+  }
+
+  // 2. 1-block 4:2:0 Chroma ringing guard strictly on cExtDist === 1 outer boundary
+  const cw = w >> 1;
+  const ch = h >> 1;
+  const uOff = frameOff + ySize;
+  const vOff = uOff + uvSize;
+  const cx0 = Math.max(2, cBBox.x0 - 1);
+  const cy0 = Math.max(2, cBBox.y0 - 1);
+  const cx1 = Math.min(cw - 3, cBBox.x1 + 1);
+  const cy1 = Math.min(ch - 3, cBBox.y1 + 1);
+
+  const cFixIdx: number[] = [];
+  const cFixU: number[] = [];
+  const cFixV: number[] = [];
+
+  for (let uy = cy0; uy <= cy1; uy++) {
+    const cRow = uy * cw;
+    for (let ux = cx0; ux <= cx1; ux++) {
+      const ci = cRow + ux;
+      if (cMask[ci]) continue;
+      const touch = cMask[ci - 1] || cMask[ci + 1] || cMask[ci - cw] || cMask[ci + cw];
+      if (!touch) continue;
+
+      let sInU = 0;
+      let sInV = 0;
+      let nIn = 0;
+      let minInU = 255;
+      let maxInU = 0;
+      let minInV = 255;
+      let maxInV = 0;
+      let sOutU = 0;
+      let sOutV = 0;
+      let nOut = 0;
+      let minOutU = 255;
+      let maxOutU = 0;
+      let minOutV = 255;
+      let maxOutV = 0;
+
+      const checkC = (dx: number, dy: number) => {
+        const qi = ci + dy * cw + dx;
+        if (!cMask[qi]) return;
+        const iu = packed[uOff + qi];
+        const iv = packed[vOff + qi];
+        sInU += iu;
+        sInV += iv;
+        nIn++;
+        if (iu < minInU) minInU = iu;
+        if (iu > maxInU) maxInU = iu;
+        if (iv < minInV) minInV = iv;
+        if (iv > maxInV) maxInV = iv;
+
+        const oi1 = ci - dy * cw - dx;
+        const oi2 = ci - dy * 2 * cw - dx * 2;
+        if (cMask[oi1] || cMask[oi2]) return;
+        const ou1 = packed[uOff + oi1];
+        const ov1 = packed[vOff + oi1];
+        const ou2 = packed[uOff + oi2];
+        const ov2 = packed[vOff + oi2];
+        if (Math.abs(ou1 - ou2) <= 2.5 && Math.abs(ov1 - ov2) <= 2.5) {
+          sOutU += ou1;
+          sOutV += ov1;
+          nOut++;
+          if (ou1 < minOutU) minOutU = ou1;
+          if (ou1 > maxOutU) maxOutU = ou1;
+          if (ov1 < minOutV) minOutV = ov1;
+          if (ov1 > maxOutV) maxOutV = ov1;
+        }
+      };
+
+      checkC(-1, 0);
+      checkC(1, 0);
+      checkC(0, -1);
+      checkC(0, 1);
+
+      if (nIn === 0) continue;
+      const inU = sInU / nIn;
+      const inV = sInV / nIn;
+      const curU = packed[uOff + ci];
+      const curV = packed[vOff + ci];
+
+      if (nOut > 0) {
+        if (maxOutU - minOutU > 2.5 || maxOutV - minOutV > 2.5) continue;
+        const outU = sOutU / nOut;
+        const outV = sOutV / nOut;
+        if (Math.abs(inU - outU) > 3.0 || Math.abs(inV - outV) > 3.0) continue;
+        const targetU = 0.5 * (inU + outU);
+        const targetV = 0.5 * (inV + outV);
+        if (Math.abs(curU - targetU) >= 1.8 || Math.abs(curV - targetV) >= 1.8) {
+          cFixIdx.push(ci);
+          cFixU.push(clampByte(targetU, cMin, cMax));
+          cFixV.push(clampByte(targetV, cMin, cMax));
+        }
+      } else if (nIn >= 2 && maxInU - minInU <= 2.5 && maxInV - minInV <= 2.5) {
+        // Concave valley / letter counter enclosed by >= 2 smooth repaired chroma blocks!
+        if (Math.abs(curU - inU) >= 1.8 || Math.abs(curV - inV) >= 1.8) {
+          cFixIdx.push(ci);
+          cFixU.push(clampByte(inU, cMin, cMax));
+          cFixV.push(clampByte(inV, cMin, cMax));
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < cFixIdx.length; i++) {
+    const ci = cFixIdx[i];
+    packed[uOff + ci] = cFixU[i];
+    packed[vOff + ci] = cFixV[i];
+  }
+}
+
 // ============================================================================
 // Sub-Pixel Sampling (Bilinear & Overshoot-Clamped Catmull-Rom)
 // ============================================================================
@@ -1882,7 +2169,7 @@ function discoverDominantOffsets(
         const dv = vCh[tp] - vCh[sp];
         const dgx = gx[tp] - gx[sp];
         const dgy = gy[tp] - gy[sp];
-        sum += dy * dy + 1.2 * (du * du + dv * dv) + 0.65 * (dgx * dgx + dgy * dgy);
+        sum += dy * dy + 1.2 * (du * du + dv * dv) + 1.65 * (dgx * dgx + dgy * dgy);
       }
       if (sum >= limit) return limit;
     }
@@ -2596,7 +2883,7 @@ function patchMatchInpaintYuvFloat(
             const dv = lv[tp] - lv[sp];
             const dgx = cGx[tp] - cGx[sp];
             const dgy = cGy[tp] - cGy[sp];
-            sum += bw * (dy * dy + 1.25 * (du * du + dv * dv) + 0.6 * (dgx * dgx + dgy * dgy));
+            sum += bw * (dy * dy + 1.25 * (du * du + dv * dv) + 1.65 * (dgx * dgx + dgy * dgy));
             wtSum += bw;
           }
         }
@@ -2854,7 +3141,7 @@ function patchMatchInpaintYuvFloat(
             const dv = lv[tp] - lv[sp];
             const dgx = gx[tp] - gx[sp];
             const dgy = gy[tp] - gy[sp];
-            sum += pixWt[tp] * (dy * dy + 1.25 * (du * du + dv * dv) + 0.65 * (dgx * dgx + dgy * dgy));
+            sum += pixWt[tp] * (dy * dy + 1.25 * (du * du + dv * dv) + 1.85 * (dgx * dgx + dgy * dgy));
           }
           if (sum >= scaledLim) return limit;
         }
@@ -2874,7 +3161,7 @@ function patchMatchInpaintYuvFloat(
           const dv = lv[tp] - lv[sp];
           const dgx = gx[tp] - gx[sp];
           const dgy = gy[tp] - gy[sp];
-          sum += pixWt[tp] * (dy * dy + 1.25 * (du * du + dv * dv) + 0.65 * (dgx * dgx + dgy * dgy));
+          sum += pixWt[tp] * (dy * dy + 1.25 * (du * du + dv * dv) + 1.85 * (dgx * dgx + dgy * dgy));
           cnt++;
         }
       }
@@ -3025,16 +3312,23 @@ function patchMatchInpaintYuvFloat(
         }
       }
 
+      // Contrast-preserving coherence-sharp patch aggregation:
+      // Scale-adaptive sigma prevents low-contrast directional ridges (slate roofs, fine stripes)
+      // from being flattened, and final pass votes strictly within 3x3 with dominant center weight!
       let distMean = 0;
       for (let t = 0; t < targetCount; t++) distMean += nnfD[targetIdx[t]];
       const isFinalFull = lvlIdx === 0 && em === emIters - 1;
-      const sigmaScale = isFinalFull ? 0.28 : 0.45;
-      const invSigma = 1 / Math.max(6, (distMean / Math.max(1, targetCount)) * sigmaScale);
+      const sigmaScale = isFinalFull ? 0.16 : 0.34;
+      const invSigma = 1 / Math.max(1.2, (distMean / Math.max(1, targetCount)) * sigmaScale);
 
       ySum.fill(0);
       uSum.fill(0);
       vSum.fill(0);
       wSum.fill(0);
+
+      // On final full-res pass, restrict voting radius to 1 (3x3) so shifted-phase outer patches
+      // NEVER blur gentle horizontal/vertical/diagonal ridges together!
+      const voteR = isFinalFull ? 1 : Math.min(2, patchR);
 
       for (let t = 0; t < targetCount; t++) {
         const tx = targetX[t];
@@ -3043,12 +3337,12 @@ function patchMatchInpaintYuvFloat(
         const sx = nnfX[tp];
         const sy = nnfY[tp];
         if (sx < patchR || sy < patchR) continue;
-        const simW = Math.exp(-Math.min(14, nnfD[tp] * invSigma)) + 0.002;
+        const simW = Math.exp(-Math.min(14, nnfD[tp] * invSigma)) + 0.001;
 
-        const py0 = ty >= patchR ? -patchR : -ty;
-        const py1 = ty + patchR < lh ? patchR : lh - 1 - ty;
-        const px0 = tx >= patchR ? -patchR : -tx;
-        const px1 = tx + patchR < lw ? patchR : lw - 1 - tx;
+        const py0 = ty >= voteR ? -voteR : -ty;
+        const py1 = ty + voteR < lh ? voteR : lh - 1 - ty;
+        const px0 = tx >= voteR ? -voteR : -tx;
+        const px1 = tx + voteR < lw ? voteR : lw - 1 - tx;
 
         for (let py = py0; py <= py1; py++) {
           const tRow = (ty + py) * lw + tx;
@@ -3060,17 +3354,15 @@ function patchMatchInpaintYuvFloat(
             const r2 = px * px + py * py;
             const spatialW = isFinalFull
               ? r2 === 0
-                ? 4.2
-                : r2 <= 1
-                  ? 1.1
-                  : r2 <= 2
-                    ? 0.4
-                    : 0.08
+                ? 8.0
+                : r2 === 1
+                  ? 1.0
+                  : 0.35
               : r2 === 0
-                ? 2.6
+                ? 4.0
                 : r2 <= 2
                   ? 1.35
-                  : 0.65;
+                  : 0.45;
             const wt = simW * spatialW;
             ySum[dstP] += ly[srcP] * wt;
             uSum[dstP] += lu[srcP] * wt;
@@ -3815,6 +4107,7 @@ export async function inpaintVideoRoiYuv420Chunk(
   }
 
   const cMask = buildChromaMask(yMask, roiW, roiH);
+  expandChromaMaskForPersistentBleed(packedYuv420, actualFrames, frameStride, ySize, uvSize, cw, ch, cMask);
   let cMaskCount = 0;
   for (let i = 0; i < uvSize; i++) if (cMask[i]) cMaskCount++;
 
@@ -4224,8 +4517,24 @@ export async function inpaintVideoRoiYuv420Chunk(
         }
 
         if (Math.abs(biasY) > 1.5 || hasMicroShift) {
-          poissonSeamAlignScalarU8(packedYuv420, frameOff, yMask, roiW, roiH, yMin, yMax, 10, 14, 3.5, 20, yMaskBBox);
+          poissonSeamAlignScalarU8(packedYuv420, frameOff, yMask, roiW, roiH, yMin, yMax, 10, 14, 2.5, 20, yMaskBBox);
         }
+        suppressBoundaryRingingU8(
+          packedYuv420,
+          frameOff,
+          yMask,
+          cMask,
+          roiW,
+          roiH,
+          ySize,
+          uvSize,
+          yMaskBBox,
+          cMaskBBox,
+          yMin,
+          yMax,
+          cMin,
+          cMax
+        );
 
         framesDone++;
         if ((k & 31) === 31) {
@@ -4469,9 +4778,10 @@ export async function inpaintVideoRoiYuv420Chunk(
         if (hasF && hasB) {
           const vf = bestFwdY[i];
           const vb = bestBwdY[i];
-          if (Math.abs(vf - vb) <= 8.0) {
-            const wf = Math.exp(-ef * 0.5);
-            const wb = Math.exp(-eb * 0.5);
+          // Blend forward & backward ONLY when both closely agree in value AND quality (prevents periodic stripe softening!)
+          if (Math.abs(vf - vb) <= 4.5 && Math.abs(ef - eb) <= 1.2) {
+            const wf = Math.exp(-ef * 0.95);
+            const wb = Math.exp(-eb * 0.95);
             outVal = (vf * wf + vb * wb) / (wf + wb);
           } else {
             outVal = ef <= eb ? vf : vb;
@@ -4697,14 +5007,28 @@ export async function inpaintVideoRoiYuv420Chunk(
         prevHoleNnfY = null;
       }
 
-      // Stage C: Halo-immune gentle Poisson seam reconciliation!
-      // When 100% temporally filled, keep delta tight so real camera pixels stay pure;
-      // when PatchMatch filled part of the hole, allow slightly wider lighting alignment.
+      // Stage C: Halo-immune gentle Poisson seam reconciliation + boundary ringing suppression!
       const maxDY = remYCount === 0 ? 5.5 : 14;
       const maxDC = remCCount === 0 ? 2.5 : 7;
-      poissonSeamAlignScalarU8(packedYuv420, frameOff, yMask, roiW, roiH, yMin, yMax, maxDY, 14, 3.5, 22, yMaskBBox);
-      poissonSeamAlignScalarU8(packedYuv420, uOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.8, 16, cMaskBBox);
-      poissonSeamAlignScalarU8(packedYuv420, vOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.8, 16, cMaskBBox);
+      poissonSeamAlignScalarU8(packedYuv420, frameOff, yMask, roiW, roiH, yMin, yMax, maxDY, 14, 2.5, 22, yMaskBBox);
+      poissonSeamAlignScalarU8(packedYuv420, uOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.4, 16, cMaskBBox);
+      poissonSeamAlignScalarU8(packedYuv420, vOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.4, 16, cMaskBBox);
+      suppressBoundaryRingingU8(
+        packedYuv420,
+        frameOff,
+        yMask,
+        cMask,
+        roiW,
+        roiH,
+        ySize,
+        uvSize,
+        yMaskBBox,
+        cMaskBBox,
+        yMin,
+        yMax,
+        cMin,
+        cMax
+      );
 
       if (hasFeather && featherMap) {
         for (let i = 0; i < maskCount; i++) {
