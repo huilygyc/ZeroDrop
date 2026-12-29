@@ -246,7 +246,7 @@ async function extractPdfToMarkdown(
           break;
         }
         usedOcr = true;
-        const { canvas } = await renderPdfPageToCanvas(doc, p, 1.6, 1500);
+        const { canvas } = await renderPdfPageToCanvas(doc, p, 1.8, 1800);
         try {
           if (options.signal?.aborted) {
             abortedDuringOcr = true;
@@ -259,7 +259,7 @@ async function extractPdfToMarkdown(
                 const overall = Math.round(((idx + pct / 100) / Math.max(1, targetCount)) * 96);
                 options.onProgress?.(overall, `OCR ${p}/${endPage}`);
               },
-              { signal: options.signal }
+              { preprocessMode: 'auto', signal: options.signal }
             );
             if (res.text.trim()) {
               pageText = res.text.trim();
@@ -1036,7 +1036,8 @@ async function extractImageToMarkdown(
         reject(new Error(isEn ? 'Unable to decode this image format.' : '无法解码该图片格式'));
       el.src = url;
     });
-    const maxSide = 1800;
+    const maxSide =
+      typeof window !== 'undefined' && window.innerWidth <= 768 ? 2400 : 3200;
     const scale = Math.max(img.naturalWidth, img.naturalHeight) > maxSide
       ? maxSide / Math.max(img.naturalWidth, img.naturalHeight)
       : 1;
@@ -1056,7 +1057,7 @@ async function extractImageToMarkdown(
         if (options.signal?.aborted) return;
         options.onProgress?.(pct, stage);
       },
-      { signal: options.signal }
+      { preprocessMode: 'auto', signal: options.signal }
     );
     return res.text.trim();
   } finally {

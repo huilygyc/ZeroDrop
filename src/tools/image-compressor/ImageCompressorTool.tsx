@@ -9,6 +9,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
@@ -915,6 +916,14 @@ export default function ImageCompressorTool({
                 });
               }}
             />
+            <p className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <span>
+                {locale === 'zh'
+                  ? '原图只读不覆盖：导出自动附加 -zerodrop 后缀，同名自动编号。'
+                  : 'Originals stay untouched: exports add -zerodrop and auto-number duplicates.'}
+              </span>
+            </p>
           </div>
         )}
       </div>

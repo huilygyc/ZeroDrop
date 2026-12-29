@@ -14,6 +14,8 @@ export interface TableRectifyResult {
 
 export interface TableReconstructionResult {
   rows: string[][];
+  cellConfidences?: Array<Array<number | undefined>>;
+  cellBoxes?: Array<Array<OcrBoxLine['box'] | undefined>>;
   colDividers: number[];
   rowDividers: number[];
   hasDetectedBorders: boolean;
@@ -1064,7 +1066,10 @@ export function reconstructTableFromOcr(
       const h = Math.max(1, y1 - y0);
       return {
         text: l.text.trim(),
-        confidence: l.confidence,
+        confidence:
+          typeof l.minCharConfidence === 'number'
+            ? Math.min(l.confidence, l.minCharConfidence)
+            : l.confidence,
         x0,
         y0,
         x1,
@@ -1328,8 +1333,28 @@ export function reconstructTableFromOcr(
   let rows: string[][] = grid.map((rowCells) =>
     rowCells.map((cellBoxes) => normalizeTableCellText(joinCellTokens(cellBoxes)))
   );
+  let cellConfidences: Array<Array<number | undefined>> = grid.map((rowCells) =>
+    rowCells.map((cellBoxes) =>
+      cellBoxes.length > 0 ? Math.min(...cellBoxes.map((b) => b.confidence)) : undefined
+    )
+  );
+  let cellBoxes: Array<Array<OcrBoxLine['box'] | undefined>> = grid.map((rowCells) =>
+    rowCells.map((boxesInCell) => {
+      if (boxesInCell.length === 0) return undefined;
+      const bx0 = Math.min(...boxesInCell.map((b) => b.x0));
+      const by0 = Math.min(...boxesInCell.map((b) => b.y0));
+      const bx1 = Math.max(...boxesInCell.map((b) => b.x1));
+      const by1 = Math.max(...boxesInCell.map((b) => b.y1));
+      return [
+        [bx0, by0],
+        [bx1, by0],
+        [bx1, by1],
+        [bx0, by1],
+      ] as OcrBoxLine['box'];
+    })
+  );
 
-  // Remove completely empty columns and keep colDividers aligned with the surviving columns
+  // Remove completely empty columns and keep colDividers, confidences & boxes aligned
   const nonEmptyColIndices: number[] = [];
   for (let c = 0; c < rawColCount; c++) {
     if (rows.some((r) => r[c] && r[c].trim().length > 0)) {
@@ -1339,6 +1364,8 @@ export function reconstructTableFromOcr(
   let finalColDividers = mergedCols;
   if (nonEmptyColIndices.length > 0 && nonEmptyColIndices.length < rawColCount) {
     rows = rows.map((r) => nonEmptyColIndices.map((c) => r[c]));
+    cellConfidences = cellConfidences.map((r) => nonEmptyColIndices.map((c) => r[c]));
+    cellBoxes = cellBoxes.map((r) => nonEmptyColIndices.map((c) => r[c]));
     finalColDividers = [];
     for (let k = 0; k < nonEmptyColIndices.length - 1; k++) {
       const leftC = nonEmptyColIndices[k];
@@ -1353,11 +1380,19 @@ export function reconstructTableFromOcr(
     }
   }
 
-  // Remove completely empty rows
-  rows = rows.filter((r) => r.some((cell) => cell.trim().length > 0));
+  // Remove completely empty rows while keeping confidences & boxes aligned
+  const keepRowIndices: number[] = [];
+  rows.forEach((r, idx) => {
+    if (r.some((cell) => cell.trim().length > 0)) keepRowIndices.push(idx);
+  });
+  rows = keepRowIndices.map((idx) => rows[idx]);
+  cellConfidences = keepRowIndices.map((idx) => cellConfidences[idx]);
+  cellBoxes = keepRowIndices.map((idx) => cellBoxes[idx]);
 
   return {
     rows,
+    cellConfidences,
+    cellBoxes,
     colDividers: finalColDividers,
     rowDividers,
     hasDetectedBorders: cleanInteriorH.length > 0 || cleanInteriorV.length > 0,

@@ -830,9 +830,13 @@ export default function DocScannerTool({
   const [exportingZip, setExportingZip] = useState(false);
   const [ocrRunning, setOcrRunning] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
+  const [ocrStatusText, setOcrStatusText] = useState('');
   const [ocrText, setOcrText] = useState<string | null>(null);
   const [copiedOcr, setCopiedOcr] = useState(false);
   const [savedNotes, setSavedNotes] = useState<Record<string, string>>({});
+  const [batchImportHint, setBatchImportHint] = useState<string | null>(null);
+  const ocrRunSeqRef = useRef(0);
+  const ocrAbortRef = useRef<AbortController | null>(null);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const albumInputRef = useRef<HTMLInputElement>(null);
@@ -1211,13 +1215,20 @@ export default function DocScannerTool({
           );
           if (i + 1 < valid.length) await nextFrame();
         }
+        if (mountedRef.current && valid.length > 1) {
+          setBatchImportHint(
+            locale === 'zh'
+              ? `已批量导入 ${valid.length} 张图片：若包含非纸张截图或边界不准，点任意页即可「重新裁切」或切回「原图」。`
+              : `Imported ${valid.length} images: tap any page to adjust crop corners or switch filter back to Original.`
+          );
+        }
       } catch (err) {
         console.error('[DocScanner] Failed to load image:', err);
       } finally {
         if (mountedRef.current) setProcessingPage(false);
       }
     },
-    [ingestCanvas]
+    [ingestCanvas, locale]
   );
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, (files) => {
@@ -1242,6 +1253,9 @@ export default function DocScannerTool({
 
   const clearCurrentSession = useCallback(() => {
     enhanceSeqRef.current++;
+    ocrRunSeqRef.current++;
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
     cancelBgStillUpgrade();
     releaseAllSessionCanvases();
     mergedPageIdRef.current = null;
@@ -1249,7 +1263,10 @@ export default function DocScannerTool({
     setPages([]);
     setSelectedId(null);
     setMode('view');
+    setOcrRunning(false);
+    setOcrStatusText('');
     setOcrText(null);
+    setBatchImportHint(null);
     setSavedNotes({});
     setEditingTitle(false);
   }, [cancelBgStillUpgrade, releaseAllSessionCanvases]);
@@ -1600,6 +1617,8 @@ export default function DocScannerTool({
   }, [selectedPage, savedNotes]);
 
   useUnmountCleanup(() => {
+    ocrRunSeqRef.current++;
+    ocrAbortRef.current?.abort();
     if (strengthDebounceRef.current !== null) {
       window.clearTimeout(strengthDebounceRef.current);
     }
@@ -2843,26 +2862,148 @@ export default function DocScannerTool({
     }
   };
 
+  const handleStopOcr = () => {
+    ocrRunSeqRef.current++;
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
+    setOcrRunning(false);
+    setOcrStatusText('');
+  };
+
   const handleExtractOcr = async () => {
-    if (!selectedPage) return;
+    if (!selectedPage || ocrRunning) return;
+    // If current single page is actually a multi-page stitched sheet, automatically OCR each un-stitched source page!
+    if (preMergePages && preMergePages.length > 1 && pages.length === 1) {
+      await handleExtractAllPagesOcr();
+      return;
+    }
+    const runSeq = ++ocrRunSeqRef.current;
+    ocrAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
+    const targetPageId = selectedPage.id;
+
     setOcrRunning(true);
     setOcrProgress(8);
+    setOcrStatusText(
+      locale === 'zh'
+        ? '正在调用本地 PaddleOCR v4 提取当前页文字...'
+        : 'Extracting text from current page with local PaddleOCR v4...'
+    );
     setOcrText(null);
     try {
       const res = await withProcessedPage(selectedPage, (targetPage) =>
-        runPaddleOcrOnCanvas(targetPage.enhancedCanvas, 0.45, (pct) => {
-          setOcrProgress(pct);
-        })
+        runPaddleOcrOnCanvas(
+          targetPage.enhancedCanvas,
+          0.4,
+          (pct) => {
+            if (runSeq === ocrRunSeqRef.current && mountedRef.current) {
+              setOcrProgress(pct);
+            }
+          },
+          { preprocessMode: 'auto', signal: controller.signal }
+        )
       );
+      if (runSeq !== ocrRunSeqRef.current || !mountedRef.current || controller.signal.aborted) {
+        return;
+      }
       const text =
         res.text ||
-        (locale === 'zh' ? '未检测到清晰文字，可尝试切换「超清黑白」后重试。' : 'No clear text detected.');
-      setOcrText(text);
-      setSavedNotes((prev) => ({ ...prev, [selectedPage.id]: text }));
+        (locale === 'zh' ? '未检测到清晰文字，可尝试切换「超清黑白」或「原图」后重试。' : 'No clear text detected.');
+      setSavedNotes((prev) => ({ ...prev, [targetPageId]: text }));
+      if (selectedPage.id === targetPageId) {
+        setOcrText(text);
+      }
     } catch (err) {
-      setOcrText(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      if (
+        runSeq === ocrRunSeqRef.current &&
+        mountedRef.current &&
+        !(err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        setOcrText(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setOcrRunning(false);
+      if (ocrAbortRef.current === controller) ocrAbortRef.current = null;
+      if (runSeq === ocrRunSeqRef.current && mountedRef.current) {
+        setOcrRunning(false);
+        setOcrStatusText('');
+      }
+    }
+  };
+
+  const handleExtractAllPagesOcr = async () => {
+    const sourcePages =
+      preMergePages && preMergePages.length > 1 ? preMergePages : pages;
+    if (sourcePages.length === 0 || ocrRunning) return;
+
+    const runSeq = ++ocrRunSeqRef.current;
+    ocrAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
+    const activeTargetId = selectedPage?.id ?? pages[0]?.id ?? '';
+
+    setOcrRunning(true);
+    setOcrProgress(5);
+    setOcrText(null);
+
+    const chunks: string[] = [];
+    try {
+      for (let i = 0; i < sourcePages.length; i++) {
+        if (runSeq !== ocrRunSeqRef.current || !mountedRef.current || controller.signal.aborted) {
+          break;
+        }
+        const pg = sourcePages[i];
+        setOcrStatusText(
+          locale === 'zh'
+            ? `正在逐页高精度识别第 ${i + 1} / ${sourcePages.length} 页...`
+            : `Extracting page ${i + 1} / ${sourcePages.length}...`
+        );
+        const res = await withProcessedPage(pg, (targetPage) =>
+          runPaddleOcrOnCanvas(
+            targetPage.enhancedCanvas,
+            0.4,
+            (pct) => {
+              if (runSeq === ocrRunSeqRef.current && mountedRef.current) {
+                const overall = Math.round(((i + pct / 100) / sourcePages.length) * 100);
+                setOcrProgress(Math.max(5, Math.min(99, overall)));
+              }
+            },
+            { preprocessMode: 'auto', signal: controller.signal }
+          )
+        );
+        if (runSeq !== ocrRunSeqRef.current || !mountedRef.current || controller.signal.aborted) {
+          break;
+        }
+        const pageText =
+          res.text ||
+          (locale === 'zh' ? '（本页未检测到清晰文字）' : '(No readable text detected)');
+        chunks.push(`--- ${locale === 'zh' ? `第 ${i + 1} 页` : `Page ${i + 1}`} ---\n${pageText}`);
+        setSavedNotes((prev) => ({ ...prev, [pg.id]: pageText }));
+        // Stream combined text progressively so stopping mid-batch still keeps finished pages
+        const partial = chunks.join('\n\n');
+        setOcrText(partial);
+        if (activeTargetId) {
+          setSavedNotes((prev) => ({ ...prev, [activeTargetId]: partial }));
+        }
+        await nextFrame();
+      }
+      if (runSeq === ocrRunSeqRef.current && mountedRef.current && !controller.signal.aborted) {
+        setOcrProgress(100);
+      }
+    } catch (err) {
+      if (
+        runSeq === ocrRunSeqRef.current &&
+        mountedRef.current &&
+        !(err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        setOcrText(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      if (ocrAbortRef.current === controller) ocrAbortRef.current = null;
+      if (runSeq === ocrRunSeqRef.current && mountedRef.current) {
+        setOcrRunning(false);
+        setOcrStatusText('');
+      }
     }
   };
 
@@ -4136,16 +4277,40 @@ export default function DocScannerTool({
                     )}
                   </div>
 
+                  {batchImportHint && mode === 'view' && (
+                    <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-blue-500/20 bg-blue-500/[0.07] px-3 py-1.5 text-[11px] text-blue-800 dark:text-blue-200">
+                      <span>{batchImportHint}</span>
+                      <button
+                        type="button"
+                        onClick={() => setBatchImportHint(null)}
+                        aria-label="Dismiss hint"
+                        className="shrink-0 rounded p-0.5 hover:bg-blue-500/15"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+
                   {ocrRunning && (
-                    <div className="mt-4 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] p-3.5">
+                    <div className="mt-4 space-y-2 rounded-xl border border-blue-500/20 bg-blue-500/[0.05] p-3.5">
                       <ProgressBar
                         percent={ocrProgress}
                         label={
-                          locale === 'zh'
+                          ocrStatusText ||
+                          (locale === 'zh'
                             ? '正在调用本地 PaddleOCR v4 提取扫描件文字...'
-                            : 'Extracting text locally with PaddleOCR v4...'
+                            : 'Extracting text locally with PaddleOCR v4...')
                         }
                       />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleStopOcr}
+                          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                        >
+                          {locale === 'zh' ? '停止识别' : 'Stop OCR'}
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -4553,9 +4718,33 @@ export default function DocScannerTool({
                         className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-500/30 bg-blue-500/[0.08] px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-500/15 disabled:opacity-50 dark:text-blue-300"
                       >
                         <ScanText className="h-3.5 w-3.5" />
-                        <span>{locale === 'zh' ? '提取文字' : 'OCR Text'}</span>
+                        <span>
+                          {preMergePages && preMergePages.length > 1 && pages.length === 1
+                            ? locale === 'zh'
+                              ? `逐页提字 (${preMergePages.length}页)`
+                              : `OCR ${preMergePages.length} Pages`
+                            : locale === 'zh'
+                              ? '提取文字'
+                              : 'OCR Text'}
+                        </span>
                       </button>
                     </div>
+
+                    {pages.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={ocrRunning}
+                        onClick={() => void handleExtractAllPagesOcr()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-blue-500/30 bg-blue-500/[0.06] px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-500/15 disabled:opacity-50 dark:text-blue-300"
+                      >
+                        <ScanText className="h-3.5 w-3.5" />
+                        <span>
+                          {locale === 'zh'
+                            ? `逐页批量提取全部文字（${pages.length} 页）`
+                            : `Batch OCR All ${pages.length} Pages`}
+                        </span>
+                      </button>
+                    )}
 
                     <div className="pt-2">
                       <NextToolHandoff

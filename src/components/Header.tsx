@@ -244,6 +244,11 @@ export function Header({
                     <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
                       {isOnline ? t.nav.localPopoverOnline : t.nav.localPopoverOffline}
                     </p>
+                    <p className="mt-1.5 rounded-lg bg-emerald-500/[0.08] px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                      {locale === 'zh'
+                        ? '非破坏性处理：原文件全程只读，导出绝不覆盖原文件，同名自动编号。'
+                        : 'Non-destructive: originals are read-only and never overwritten; duplicate names auto-number.'}
+                    </p>
                   </div>
                 </div>
 

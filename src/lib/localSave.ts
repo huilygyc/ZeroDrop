@@ -796,18 +796,45 @@ export async function saveOutputsToLocal(
         );
 
         let currentRelPath: string | null = null;
+        let createdCurrentFile = false;
+        const usedAndroidNames = new Set(
+          [...existing, ...alreadySavedNames].map((n) => n.normalize('NFC').toLowerCase())
+        );
         try {
           for (let j = 0; j < remainingItems.length; j++) {
-            const targetName = remainingNames[j];
+            let targetName = remainingNames[j];
+            let suffixNum = 1;
+            // Verify with stat() before writing so a failed readdir or concurrent write can NEVER overwrite an existing file
+            while (true) {
+              const probePath = `${targetFolder}/${targetName}`;
+              let existsOnDisk = false;
+              try {
+                await Filesystem.stat({
+                  path: probePath,
+                  directory: Directory.Documents,
+                });
+                existsOnDisk = true;
+              } catch {
+                existsOnDisk = false;
+              }
+              if (!existsOnDisk) break;
+              usedAndroidNames.add(targetName.normalize('NFC').toLowerCase());
+              do {
+                targetName = portableName(remainingItems[j].filename, ` (${suffixNum++})`);
+              } while (usedAndroidNames.has(targetName.normalize('NFC').toLowerCase()));
+            }
+            usedAndroidNames.add(targetName.normalize('NFC').toLowerCase());
             currentRelPath = `${targetFolder}/${targetName}`;
+            createdCurrentFile = true;
             await writeBlobToAndroidDocumentsChunked(remainingItems[j].blob, currentRelPath);
             currentRelPath = null;
+            createdCurrentFile = false;
             savedNames[remainingStart + j] = targetName;
             savedRelativeFolders.add(`Documents/${targetFolder}`);
             savedCount = remainingStart + j + 1;
           }
         } catch (writeErr) {
-          if (currentRelPath) {
+          if (currentRelPath && createdCurrentFile) {
             await Filesystem.deleteFile({
               path: currentRelPath,
               directory: Directory.Documents,
@@ -921,18 +948,35 @@ export async function saveOutputsToLocal(
     }
 
     const activeDirHandle = dirHandle;
+    let actualWebSubfolder = resolvedSubfolder;
     const saveBatch = async () => {
-      const targetDir = resolvedSubfolder
-        ? await activeDirHandle.getDirectoryHandle(resolvedSubfolder, { create: true })
-        : activeDirHandle;
+      let targetDir = activeDirHandle;
+      if (resolvedSubfolder) {
+        let folderCandidate = resolvedSubfolder;
+        let folderIdx = 1;
+        while (true) {
+          let folderExists = false;
+          try {
+            await activeDirHandle.getDirectoryHandle(folderCandidate, { create: false });
+            folderExists = true;
+          } catch {
+            folderExists = false;
+          }
+          if (!folderExists) break;
+          folderCandidate = `${resolvedSubfolder} (${folderIdx++})`;
+        }
+        actualWebSubfolder = folderCandidate;
+        targetDir = await activeDirHandle.getDirectoryHandle(folderCandidate, { create: true });
+      }
       const existing: string[] = [];
       for await (const name of targetDir.keys()) existing.push(name);
       const names = uniqueOutputNames(
         rawValidFiles.map((item) => item.filename),
         existing
       );
+      const takenKeys = new Set(existing.map((n) => n.normalize('NFC').toLowerCase()));
       for (const [i, item] of rawValidFiles.entries()) {
-        const targetName = names[i];
+        let targetName = names[i];
         let createdNew = false;
         let writable: {
           write: (data: Blob | Uint8Array) => Promise<void>;
@@ -940,15 +984,25 @@ export async function saveOutputsToLocal(
           abort: () => Promise<void>;
         } | null = null;
         try {
-          let existedBefore = false;
-          try {
-            await targetDir.getFileHandle(targetName, { create: false });
-            existedBefore = true;
-          } catch {
-            existedBefore = false;
+          // Loop until a genuinely non-existent filename is found — never silently overwrite even under concurrent writes or case-insensitive FS
+          let dupIdx = 1;
+          while (true) {
+            let existedBefore = false;
+            try {
+              await targetDir.getFileHandle(targetName, { create: false });
+              existedBefore = true;
+            } catch {
+              existedBefore = false;
+            }
+            if (!existedBefore) break;
+            takenKeys.add(targetName.normalize('NFC').toLowerCase());
+            do {
+              targetName = portableName(item.filename, ` (${dupIdx++})`);
+            } while (takenKeys.has(targetName.normalize('NFC').toLowerCase()));
           }
+          takenKeys.add(targetName.normalize('NFC').toLowerCase());
           const fileHandle = await targetDir.getFileHandle(targetName, { create: true });
-          createdNew = !existedBefore;
+          createdNew = true;
           writable = await fileHandle.createWritable();
           await writable.write(item.blob);
           await writable.close();
@@ -984,7 +1038,7 @@ export async function saveOutputsToLocal(
     return {
       count: rawValidFiles.length,
       mode: 'web-fs',
-      locationLabel: resolvedSubfolder ? `${dirHandle.name}/${resolvedSubfolder}` : dirHandle.name,
+      locationLabel: actualWebSubfolder ? `${dirHandle.name}/${actualWebSubfolder}` : dirHandle.name,
     };
   }
 

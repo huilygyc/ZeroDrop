@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   ChevronLeft,
@@ -24,6 +25,7 @@ import type { ToolComponentProps } from '../../types/tool';
 import { useLanguage } from '../../i18n/LanguageContext';
 import { openPdfForRender, renderPdfPageToCanvas } from '../../lib/pdf';
 import { runPaddleOcrOnCanvas, supportsWasmSimd, warmupPaddleOcr, type OcrBoxLine } from '../../lib/ocr';
+import { auditSpreadsheetCell, renderBoxZoomDataUrl } from '../../lib/ocrAudit';
 import {
   autoRectifyTableCanvas,
   buildCsvBlob,
@@ -171,6 +173,8 @@ export default function ImageToExcelTool({
   onConsumeInitialFiles,
 }: ToolComponentProps) {
   const { locale, t } = useLanguage();
+  const [fileQueue, setFileQueue] = useState<File[]>([]);
+  const [activeFileIdx, setActiveFileIdx] = useState(0);
   const [file, setFile] = useState<File | null>(null);
   const [isPdf, setIsPdf] = useState(false);
   const [pdfPage, setPdfPage] = useState(1);
@@ -199,6 +203,10 @@ export default function ImageToExcelTool({
   // Table Data & Export Options
   const [snapshot, setSnapshot] = useState<RecognitionSnapshot | null>(null);
   const [rows, setRows] = useState<string[][]>([]);
+  const [cellConfidences, setCellConfidences] = useState<Array<Array<number | undefined>>>([]);
+  const [cellBoxes, setCellBoxes] = useState<Array<Array<OcrBoxLine['box'] | undefined>>>([]);
+  const [focusedCell, setFocusedCell] = useState<{ r: number; c: number } | null>(null);
+  const [focusedCellZoomUrl, setFocusedCellZoomUrl] = useState<string | null>(null);
   const [colDividers, setColDividers] = useState<number[]>([]);
   const [rowDividers, setRowDividers] = useState<number[]>([]);
   const [hasDetectedBorders, setHasDetectedBorders] = useState(false);
@@ -360,6 +368,10 @@ export default function ImageToExcelTool({
         useBorders
       );
       setRows(result.rows);
+      setCellConfidences(result.cellConfidences ?? []);
+      setCellBoxes(result.cellBoxes ?? []);
+      setFocusedCell(null);
+      setFocusedCellZoomUrl(null);
       setColDividers(result.colDividers);
       setRowDividers(result.rowDividers);
       setHasDetectedBorders(result.hasDetectedBorders);
@@ -385,6 +397,10 @@ export default function ImageToExcelTool({
       setError(null);
       setSnapshot(null);
       setRows([]);
+      setCellConfidences([]);
+      setCellBoxes([]);
+      setFocusedCell(null);
+      setFocusedCellZoomUrl(null);
       setColDividers([]);
       setRowDividers([]);
       setHasDetectedBorders(false);
@@ -449,12 +465,21 @@ export default function ImageToExcelTool({
 
   const loadFiles = useCallback(
     (incoming: File[]) => {
-      const f = incoming[0];
-      if (!f) return;
-      void loadSourceCanvas(f, 1);
+      if (incoming.length === 0) return;
+      setFileQueue(incoming);
+      setActiveFileIdx(0);
+      void loadSourceCanvas(incoming[0], 1);
     },
     [loadSourceCanvas]
   );
+
+  const handleSelectQueueFile = (idx: number) => {
+    if (running || imageLoading || idx < 0 || idx >= fileQueue.length || idx === activeFileIdx) {
+      return;
+    }
+    setActiveFileIdx(idx);
+    void loadSourceCanvas(fileQueue[idx], 1);
+  };
 
   useInitialFiles(initialFiles, onConsumeInitialFiles, loadFiles);
 
@@ -649,6 +674,7 @@ export default function ImageToExcelTool({
             maxDetSide: isMobile ? 1280 : isDenseTable ? 1664 : 1408,
             targetMinDetSide: isDenseTable ? (isMobile ? 1152 : 1408) : undefined,
             splitGridLines: useDetectedBorders ? gridLines : undefined,
+            preprocessMode: 'auto',
             signal: controller.signal,
           }
         );
@@ -711,6 +737,59 @@ export default function ImageToExcelTool({
   // ── Spreadsheet Editing Operations ─────────────────────────────────────
   const colCount = rows.length > 0 ? Math.max(...rows.map((r) => r.length)) : 0;
 
+  const riskyCells = useMemo(() => {
+    const out: Array<{ r: number; c: number; risk: 'high' | 'medium'; hint: string }> = [];
+    rows.forEach((row, rIdx) => {
+      row.forEach((val, cIdx) => {
+        const conf = cellConfidences[rIdx]?.[cIdx];
+        const audited = auditSpreadsheetCell(val, conf);
+        if (audited.risk === 'high' || audited.risk === 'medium') {
+          out.push({
+            r: rIdx,
+            c: cIdx,
+            risk: audited.risk,
+            hint: locale === 'zh' ? audited.hintZh || '' : audited.hintEn || '',
+          });
+        }
+      });
+    });
+    return out;
+  }, [cellConfidences, locale, rows]);
+
+  const handleFocusCell = (rIdx: number, cIdx: number) => {
+    setFocusedCell({ r: rIdx, c: cIdx });
+    const box = cellBoxes[rIdx]?.[cIdx];
+    const srcCanvas = rectifiedCanvasRef.current ?? baseCanvasRef.current;
+    if (box && srcCanvas && snapshot) {
+      const shiftedBox: OcrBoxLine['box'] = [
+        [box[0][0] + snapshot.offsetX, box[0][1] + snapshot.offsetY],
+        [box[1][0] + snapshot.offsetX, box[1][1] + snapshot.offsetY],
+        [box[2][0] + snapshot.offsetX, box[2][1] + snapshot.offsetY],
+        [box[3][0] + snapshot.offsetX, box[3][1] + snapshot.offsetY],
+      ];
+      setFocusedCellZoomUrl(renderBoxZoomDataUrl(srcCanvas, shiftedBox, 320));
+    } else {
+      setFocusedCellZoomUrl(null);
+    }
+  };
+
+  const handleJumpNextRiskyCell = () => {
+    if (riskyCells.length === 0) return;
+    const curIdx = focusedCell
+      ? riskyCells.findIndex((x) => x.r === focusedCell.r && x.c === focusedCell.c)
+      : -1;
+    const next = riskyCells[(curIdx + 1) % riskyCells.length];
+    const el = document.querySelector<HTMLInputElement>(
+      `input[data-cell-r="${next.r}"][data-cell-c="${next.c}"]`
+    );
+    if (el) {
+      el.focus();
+      el.select();
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+    handleFocusCell(next.r, next.c);
+  };
+
   const updateCell = (rIdx: number, cIdx: number, value: string) => {
     setRows((prev) =>
       prev.map((row, r) => {
@@ -718,6 +797,15 @@ export default function ImageToExcelTool({
         const next = [...row];
         while (next.length <= cIdx) next.push('');
         next[cIdx] = value;
+        return next;
+      })
+    );
+    // Once user edits a flagged cell manually, mark its confidence verified
+    setCellConfidences((prev) =>
+      prev.map((row, r) => {
+        if (r !== rIdx) return row;
+        const next = [...row];
+        if (cIdx < next.length) next[cIdx] = 1;
         return next;
       })
     );
@@ -851,6 +939,8 @@ export default function ImageToExcelTool({
     abortCtrlRef.current?.abort();
     pdfBytesRef.current = null;
     releaseBaseCanvas();
+    setFileQueue([]);
+    setActiveFileIdx(0);
     setFile(null);
     setIsPdf(false);
     setPdfPage(1);
@@ -858,6 +948,10 @@ export default function ImageToExcelTool({
     setImageLoading(false);
     setSnapshot(null);
     setRows([]);
+    setCellConfidences([]);
+    setCellBoxes([]);
+    setFocusedCell(null);
+    setFocusedCellZoomUrl(null);
     setColDividers([]);
     setRowDividers([]);
     setHasDetectedBorders(false);
@@ -876,16 +970,17 @@ export default function ImageToExcelTool({
       <div className="mx-auto max-w-3xl">
         <FileDropArea
           accept="image/*,application/pdf,.pdf,.avif,.webp,.bmp"
+          multiple
           onFiles={loadFiles}
           title={
             locale === 'zh'
-              ? '拖入表格截图、拍照报表或 PDF，或直接按 Ctrl+V / ⌘V 粘贴'
-              : 'Drop any table screenshot, photo, or PDF — or press Ctrl+V / ⌘V'
+              ? '拖入单张或多张表格截图、拍照报表或 PDF，或直接按 Ctrl+V / ⌘V 粘贴'
+              : 'Drop one or more table screenshots, photos, or PDFs — or press Ctrl+V / ⌘V'
           }
           subtitle={
             locale === 'zh'
-              ? '100% 本地识表转 Excel（.xlsx）：自动识别有框表/无框表/三线表，支持在线校对单元格、冻结表头、智能数值转换与直贴 WPS/Excel'
-              : '100% local Image-to-Excel (.xlsx): detects bordered & borderless tables, edit cells live, export styled .xlsx / .csv or paste straight into Excel'
+              ? '100% 本地识表转 Excel（.xlsx）：自动识别有框表/无框表/三线表，自动标出低置信数字/金额单元格供点击放大原图核对'
+              : '100% local Image-to-Excel (.xlsx): detects bordered & borderless tables, flags risky numeric/amount cells with zoomed source crop preview'
           }
         />
       </div>
@@ -964,6 +1059,27 @@ export default function ImageToExcelTool({
               </button>
             </div>
           </div>
+
+          {/* Multi-Image Table Queue Switcher (no longer silently drops images 2..N!) */}
+          {fileQueue.length > 1 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto rounded-xl border border-slate-900/[0.08] bg-well-light/70 p-1.5 dark:border-white/[0.08] dark:bg-well-dark/70">
+              {fileQueue.map((qf, qIdx) => (
+                <button
+                  key={`${qf.name}-${qIdx}`}
+                  type="button"
+                  disabled={running || imageLoading}
+                  onClick={() => handleSelectQueueFile(qIdx)}
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    qIdx === activeFileIdx
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'bg-white text-slate-600 hover:bg-slate-100 dark:bg-[#171A22] dark:text-slate-300'
+                  }`}
+                >
+                  #{qIdx + 1} {qf.name.length > 14 ? `${qf.name.slice(0, 12)}…` : qf.name}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Multi-Page PDF Switcher */}
           {isPdf && pdfTotalPages > 1 && (
@@ -1339,6 +1455,48 @@ export default function ImageToExcelTool({
                 </div>
               </div>
 
+              {/* Risky Numeric/Amount Cell Quick Audit Bar + Zoomed Cell Crop Preview */}
+              {(riskyCells.length > 0 || focusedCellZoomUrl) && (
+                <div className="space-y-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs dark:border-amber-400/25">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {riskyCells.length > 0
+                          ? locale === 'zh'
+                            ? `检测到 ${riskyCells.length} 个低置信数字/金额单元格，建议核对`
+                            : `${riskyCells.length} numeric/amount cell(s) flagged for review`
+                          : locale === 'zh'
+                            ? '当前单元格原图放大对照'
+                            : 'Zoomed source crop for selected cell'}
+                      </span>
+                    </span>
+                    {riskyCells.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleJumpNextRiskyCell}
+                        className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                      >
+                        {locale === 'zh' ? '定位下一个待核对' : 'Next Flagged Cell'}
+                      </button>
+                    )}
+                  </div>
+                  {focusedCellZoomUrl && focusedCell && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-900/10 bg-white p-1.5 dark:border-white/10 dark:bg-[#13151A]">
+                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                        {colIndexToLetters(focusedCell.c)}
+                        {focusedCell.r + 1}
+                      </span>
+                      <img
+                        src={focusedCellZoomUrl}
+                        alt="Cell source crop"
+                        className="max-h-12 max-w-full rounded object-contain"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Interactive Excel-like Spreadsheet Grid */}
               <div className="max-h-[520px] flex-1 overflow-auto rounded-xl border border-slate-900/10 bg-white dark:border-white/10 dark:bg-[#12141A]">
                 <table className="w-full border-collapse text-left text-xs">
@@ -1407,35 +1565,55 @@ export default function ImageToExcelTool({
                               )}
                             </div>
                           </td>
-                          {Array.from({ length: colCount }, (_, cIdx) => (
-                            <td
-                              key={cIdx}
-                              className="border-b border-r border-slate-900/[0.08] p-0 last:border-r-0 dark:border-white/[0.08]"
-                            >
-                              <input
-                                type="text"
-                                value={row[cIdx] ?? ''}
-                                data-cell-r={rIdx}
-                                data-cell-c={cIdx}
-                                onChange={(e) => updateCell(rIdx, cIdx, e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    const next = document.querySelector<HTMLInputElement>(
-                                      `input[data-cell-r="${rIdx + 1}"][data-cell-c="${cIdx}"]`
-                                    );
-                                    next?.focus();
-                                    next?.select();
-                                  }
-                                }}
-                                className={`w-full bg-transparent px-2.5 py-2 text-xs focus:bg-emerald-500/10 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-emerald-500 ${
-                                  isHeaderRow
-                                    ? 'font-semibold text-slate-900 dark:text-white'
-                                    : 'text-slate-800 dark:text-slate-100'
-                                }`}
-                              />
-                            </td>
-                          ))}
+                          {Array.from({ length: colCount }, (_, cIdx) => {
+                            const cellAudit = auditSpreadsheetCell(
+                              row[cIdx] ?? '',
+                              cellConfidences[rIdx]?.[cIdx]
+                            );
+                            const riskCellClass =
+                              cellAudit.risk === 'high'
+                                ? 'bg-rose-500/12 ring-1 ring-inset ring-rose-500/40'
+                                : cellAudit.risk === 'medium'
+                                  ? 'bg-amber-500/12 ring-1 ring-inset ring-amber-500/35'
+                                  : '';
+                            return (
+                              <td
+                                key={cIdx}
+                                className={`border-b border-r border-slate-900/[0.08] p-0 last:border-r-0 dark:border-white/[0.08] ${riskCellClass}`}
+                                title={
+                                  cellAudit.risk
+                                    ? locale === 'zh'
+                                      ? cellAudit.hintZh
+                                      : cellAudit.hintEn
+                                    : undefined
+                                }
+                              >
+                                <input
+                                  type="text"
+                                  value={row[cIdx] ?? ''}
+                                  data-cell-r={rIdx}
+                                  data-cell-c={cIdx}
+                                  onFocus={() => handleFocusCell(rIdx, cIdx)}
+                                  onChange={(e) => updateCell(rIdx, cIdx, e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const next = document.querySelector<HTMLInputElement>(
+                                        `input[data-cell-r="${rIdx + 1}"][data-cell-c="${cIdx}"]`
+                                      );
+                                      next?.focus();
+                                      next?.select();
+                                    }
+                                  }}
+                                  className={`w-full bg-transparent px-2.5 py-2 text-xs focus:bg-emerald-500/10 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-emerald-500 ${
+                                    isHeaderRow
+                                      ? 'font-semibold text-slate-900 dark:text-white'
+                                      : 'text-slate-800 dark:text-slate-100'
+                                  }`}
+                                />
+                              </td>
+                            );
+                          })}
                         </tr>
                       );
                     })}

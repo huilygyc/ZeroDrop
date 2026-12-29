@@ -2121,8 +2121,14 @@ function registerIpcHandlers() {
         copyFileExclusive(entry.filePath, saveBaseDir, safeName, 'zerodrop-output.mp4')
       );
     } else {
+      let defaultSavePath = path.join(saveBaseDir, safeName);
+      try {
+        defaultSavePath = getUniqueDownloadPath(saveBaseDir, safeName, 'zerodrop-output.mp4');
+      } catch {
+        // fallback to path.join above
+      }
       const res = await dialog.showSaveDialog(mainWindow || undefined, {
-        defaultPath: path.join(saveBaseDir, safeName),
+        defaultPath: defaultSavePath,
       });
       if (res.canceled || !res.filePath) {
         return { canceled: true };
@@ -2385,8 +2391,14 @@ function registerWillDownloadHandler() {
       } catch {
         saveBaseDir = app.getPath('downloads');
       }
+      let defaultSavePath = path.join(saveBaseDir, filename);
+      try {
+        defaultSavePath = getUniqueDownloadPath(saveBaseDir, filename, 'zerodrop-download');
+      } catch {
+        // fallback to path.join above
+      }
       item.setSaveDialogOptions({
-        defaultPath: path.join(saveBaseDir, filename),
+        defaultPath: defaultSavePath,
       });
     }
 

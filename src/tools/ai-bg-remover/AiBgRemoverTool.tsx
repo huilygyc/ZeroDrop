@@ -10,6 +10,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   SplitSquareHorizontal,
   Trash2,
@@ -1018,6 +1019,15 @@ export default function AiBgRemoverTool({
                 return out;
               }}
             />
+
+            <p className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <span>
+                {locale === 'zh'
+                  ? '非破坏性抠图：原文件只读绝不覆盖，结果以独立副本导出。'
+                  : 'Non-destructive: originals are read-only and never overwritten.'}
+              </span>
+            </p>
 
             <div className="grid grid-cols-2 gap-2">
               <button

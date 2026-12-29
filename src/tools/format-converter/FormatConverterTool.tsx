@@ -141,6 +141,17 @@ function classifyFile(file: File): 'image' | 'audio' | 'ebook' | null {
   return null;
 }
 
+function safeConvertedBase(origName: string, outExt: string): string {
+  const base = getBaseName(origName);
+  const srcExt = getFileExtension(origName).toLowerCase();
+  const normOut = outExt.toLowerCase();
+  const sameExt =
+    srcExt === normOut ||
+    (srcExt === 'jpeg' && normOut === 'jpg') ||
+    (srcExt === 'jpg' && normOut === 'jpeg');
+  return sameExt ? `${base}-converted` : base;
+}
+
 function makeUniqueNames(items: Array<{ base: string; ext: string }>): string[] {
   const used = new Map<string, number>();
   return items.map(({ base, ext }) => {
@@ -599,7 +610,7 @@ export default function FormatConverterTool({
     if (doneImgItems.length === 1) {
       const only = doneImgItems[0];
       if (only.outBlob) {
-        downloadBlob(only.outBlob, `${getBaseName(only.file.name)}.${only.outExt}`);
+        downloadBlob(only.outBlob, `${safeConvertedBase(only.file.name, only.outExt)}.${only.outExt}`);
       }
       return;
     }
@@ -607,7 +618,7 @@ export default function FormatConverterTool({
     try {
       const zip = new JSZip();
       const names = makeUniqueNames(
-        doneImgItems.map((it) => ({ base: getBaseName(it.file.name), ext: it.outExt }))
+        doneImgItems.map((it) => ({ base: safeConvertedBase(it.file.name, it.outExt), ext: it.outExt }))
       );
       doneImgItems.forEach((it, idx) => {
         if (it.outBlob) zip.file(names[idx], it.outBlob);
@@ -800,7 +811,7 @@ export default function FormatConverterTool({
     if (doneAudItems.length === 1) {
       const only = doneAudItems[0];
       if (only.outBlob) {
-        downloadBlob(only.outBlob, `${getBaseName(only.file.name)}.${only.outExt}`);
+        downloadBlob(only.outBlob, `${safeConvertedBase(only.file.name, only.outExt)}.${only.outExt}`);
       }
       return;
     }
@@ -808,7 +819,7 @@ export default function FormatConverterTool({
     try {
       const zip = new JSZip();
       const names = makeUniqueNames(
-        doneAudItems.map((it) => ({ base: getBaseName(it.file.name), ext: it.outExt }))
+        doneAudItems.map((it) => ({ base: safeConvertedBase(it.file.name, it.outExt), ext: it.outExt }))
       );
       doneAudItems.forEach((it, idx) => {
         if (it.outBlob) zip.file(names[idx], it.outBlob);
@@ -915,7 +926,7 @@ export default function FormatConverterTool({
     if (doneEbookItems.length === 1) {
       const only = doneEbookItems[0];
       if (only.outBlob) {
-        downloadBlob(only.outBlob, `${getBaseName(only.file.name)}.${only.outExt}`);
+        downloadBlob(only.outBlob, `${safeConvertedBase(only.file.name, only.outExt)}.${only.outExt}`);
       }
       return;
     }
@@ -923,7 +934,7 @@ export default function FormatConverterTool({
     try {
       const zip = new JSZip();
       const names = makeUniqueNames(
-        doneEbookItems.map((it) => ({ base: getBaseName(it.file.name), ext: it.outExt }))
+        doneEbookItems.map((it) => ({ base: safeConvertedBase(it.file.name, it.outExt), ext: it.outExt }))
       );
       doneEbookItems.forEach((it, idx) => {
         if (it.outBlob) zip.file(names[idx], it.outBlob);
@@ -1198,7 +1209,7 @@ export default function FormatConverterTool({
                               onClick={() =>
                                 downloadBlob(
                                   item.outBlob!,
-                                  `${getBaseName(item.file.name)}.${item.outExt}`
+                                  `${safeConvertedBase(item.file.name, item.outExt)}.${item.outExt}`
                                 )
                               }
                               className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-blue-700"
@@ -1534,7 +1545,7 @@ export default function FormatConverterTool({
                       getFiles={async () => {
                         const names = makeUniqueNames(
                           doneImgItems.map((it) => ({
-                            base: getBaseName(it.file.name),
+                            base: safeConvertedBase(it.file.name, it.outExt),
                             ext: it.outExt,
                           }))
                         );
@@ -1715,7 +1726,7 @@ export default function FormatConverterTool({
                                 onClick={() =>
                                   downloadBlob(
                                     item.outBlob!,
-                                    `${getBaseName(item.file.name)}.${item.outExt}`
+                                    `${safeConvertedBase(item.file.name, item.outExt)}.${item.outExt}`
                                   )
                                 }
                                 className="inline-flex items-center gap-1 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-violet-700"
@@ -1967,7 +1978,7 @@ export default function FormatConverterTool({
                       getFiles={async () => {
                         const names = makeUniqueNames(
                           doneAudItems.map((it) => ({
-                            base: getBaseName(it.file.name),
+                            base: safeConvertedBase(it.file.name, it.outExt),
                             ext: it.outExt,
                           }))
                         );
@@ -2149,7 +2160,7 @@ export default function FormatConverterTool({
                               onClick={() =>
                                 downloadBlob(
                                   item.outBlob!,
-                                  `${getBaseName(item.file.name)}.${item.outExt}`
+                                  `${safeConvertedBase(item.file.name, item.outExt)}.${item.outExt}`
                                 )
                               }
                               className="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-amber-700"
@@ -2331,7 +2342,7 @@ export default function FormatConverterTool({
                       getFiles={async () => {
                         const names = makeUniqueNames(
                           doneEbookItems.map((it) => ({
-                            base: getBaseName(it.file.name),
+                            base: safeConvertedBase(it.file.name, it.outExt),
                             ext: it.outExt,
                           }))
                         );

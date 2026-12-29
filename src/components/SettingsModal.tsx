@@ -376,8 +376,8 @@ export function SettingsModal({
 
             <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               {locale === 'zh'
-                ? '每个工具在点击「保存本地」后，都会把文件存到此位置（不点击不会自动写入）。'
-                : 'Files are only saved when you click "Save Local" in any tool — never automatically.'}
+                ? '每个工具在点击「保存本地」后，都会把文件存到此位置（不点击不会自动写入）。原文件全程只读、绝不覆盖原图，同名文件自动编号保留。'
+                : 'Files are only saved when you click "Save Local" — never automatically. Originals are strictly read-only and never overwritten; duplicate names auto-increment.'}
             </p>
 
             {/* Current Path Box + Platform Controls */}

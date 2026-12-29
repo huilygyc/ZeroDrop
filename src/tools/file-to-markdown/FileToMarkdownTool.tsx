@@ -572,6 +572,21 @@ export default function FileToMarkdownTool({
     void extractList([...items]);
   };
 
+  const handleRetryItem = (item: ExtractQueueItem) => {
+    if (processing) return;
+    void extractList([item]);
+  };
+
+  const pendingOrFailedItems = useMemo(
+    () => items.filter((it) => it.status === 'idle' || it.status === 'error'),
+    [items]
+  );
+
+  const handleResumePending = () => {
+    if (processing || pendingOrFailedItems.length === 0) return;
+    void extractList(pendingOrFailedItems);
+  };
+
   const handleUpdateMarkdown = (id: string, nextMd: string) => {
     setItems((prev) =>
       prev.map((it) => (it.id === id ? { ...it, markdown: nextMd, charCount: nextMd.length } : it))
@@ -859,6 +874,20 @@ export default function FileToMarkdownTool({
               </span>
             </div>
             <div className="flex items-center gap-1.5">
+              {!processing && pendingOrFailedItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleResumePending}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>
+                    {locale === 'zh'
+                      ? `续跑/重试 (${pendingOrFailedItems.length})`
+                      : `Retry (${pendingOrFailedItems.length})`}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={processing}
@@ -926,18 +955,33 @@ export default function FileToMarkdownTool({
                         )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={processing}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveItem(item.id);
-                      }}
-                      aria-label="Remove file"
-                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 hover:text-rose-500 disabled:opacity-40 dark:hover:bg-white/10"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {!processing && (item.status === 'error' || item.status === 'idle') && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRetryItem(item);
+                          }}
+                          title={locale === 'zh' ? '重新提取此文件' : 'Retry this file'}
+                          className="rounded-lg p-1 text-amber-600 hover:bg-amber-500/15 dark:text-amber-400"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={processing}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveItem(item.id);
+                        }}
+                        aria-label="Remove file"
+                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 hover:text-rose-500 disabled:opacity-40 dark:hover:bg-white/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {item.status === 'extracting' && (

@@ -1883,9 +1883,22 @@ export default function BatchImageWorkflowTool({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                downloadBlob(item.output!.blob, item.output!.filename);
+                                const outName = item.output!.filename;
+                                const hasRenameStep = steps.some((s) => s.enabled && s.type === 'rename');
+                                let downloadName = outName;
+                                if (
+                                  !hasRenameStep &&
+                                  outName.trim().toLowerCase() === item.file.name.trim().toLowerCase()
+                                ) {
+                                  const dot = outName.lastIndexOf('.');
+                                  downloadName =
+                                    dot > 0
+                                      ? `${outName.slice(0, dot)}-zerodrop${outName.slice(dot)}`
+                                      : `${outName}-zerodrop`;
+                                }
+                                downloadBlob(item.output!.blob, downloadName);
                               }}
-                              title={zh ? '下载单张' : 'Download'}
+                              title={zh ? '下载单张（不覆盖原文件）' : 'Download (never overwrites original)'}
                               className="rounded-lg border border-slate-900/10 bg-white p-1.5 text-slate-600 hover:text-blue-600 dark:border-white/10 dark:bg-[#13151A] dark:text-slate-300"
                             >
                               <Download className="h-3.5 w-3.5" />

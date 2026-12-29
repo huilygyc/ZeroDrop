@@ -28,6 +28,7 @@ import {
   downloadBlob,
   formatBytes,
   getBaseName,
+  getFileExtension,
 } from '../../lib/format';
 import { FileDropArea } from '../../components/FileDropArea';
 import { NextToolHandoff } from '../../components/NextToolHandoff';
@@ -382,7 +383,12 @@ export default function ImageStudioTool({
 
       const ext = getExtFromMime(targetFmt);
       if (updated.length === 1 && updated[0].outBlob) {
-        downloadBlob(updated[0].outBlob, `${getBaseName(updated[0].file.name)}.${ext}`);
+        const srcExt = getFileExtension(updated[0].file.name).toLowerCase();
+        const outBase =
+          srcExt === ext.toLowerCase() || (srcExt === 'jpeg' && ext === 'jpg')
+            ? `${getBaseName(updated[0].file.name)}-edited`
+            : getBaseName(updated[0].file.name);
+        downloadBlob(updated[0].outBlob, `${outBase}.${ext}`);
       } else if (updated.length > 1) {
         const zip = new JSZip();
         updated.forEach((it, idx) => {
@@ -1231,7 +1237,12 @@ export default function ImageStudioTool({
                   for (let i = 0; i < items.length; i++) {
                     const blob = await convertOne(items[i]);
                     if (blob) {
-                      const base = getBaseName(items[i].file.name);
+                      const srcExt = getFileExtension(items[i].file.name).toLowerCase();
+                      const rawBase = getBaseName(items[i].file.name);
+                      const base =
+                        srcExt === ext.toLowerCase() || (srcExt === 'jpeg' && ext === 'jpg')
+                          ? `${rawBase}-edited`
+                          : rawBase;
                       const key = `${base}.${ext}`.toLowerCase();
                       const count = (seen.get(key) ?? 0) + 1;
                       seen.set(key, count);
