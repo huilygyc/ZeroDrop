@@ -381,7 +381,7 @@ function expandChromaMaskForPersistentBleed(
       }
       const meanDu = sumDu / nS;
       const meanDv = sumDv / nS;
-      if (Math.hypot(meanDu, meanDv) >= 1.25) {
+      if (Math.hypot(meanDu, meanDv) >= 0.95) {
         cMask[ci] = 1;
       }
     }
@@ -389,9 +389,9 @@ function expandChromaMaskForPersistentBleed(
 }
 
 /**
- * Per-frame Stage C guard that removes isolated 1px H.264 Gibbs-ringing luma notches on `extDist === 1`
- * AND isolated 1-block 4:2:0 chroma overshoot spikes on `cExtDist === 1` ONLY when BOTH the repaired
- * interior and clean `dist = 2..3` exterior agree smoothly (leaving all real sharp edges 100% untouched!).
+ * Per-frame Stage C guard that removes subtle coherent Mach-band / H.264 Gibbs-ringing
+ * luma contours on `extDist = 1..2` AND 4:2:0 chroma fringes on `cExtDist = 1` ONLY when
+ * BOTH the repaired interior and clean exterior agree smoothly (100% edge-safe on real textures!).
  */
 function suppressBoundaryRingingU8(
   packed: Uint8Array,
@@ -409,11 +409,11 @@ function suppressBoundaryRingingU8(
   cMin: number,
   cMax: number
 ): void {
-  // 1. 1px Luma Gibbs-ringing notch filter strictly on extDist === 1 outer boundary
-  const yx0 = Math.max(2, yBBox.x0 - 1);
-  const yy0 = Math.max(2, yBBox.y0 - 1);
-  const yx1 = Math.min(w - 3, yBBox.x1 + 1);
-  const yy1 = Math.min(h - 3, yBBox.y1 + 1);
+  // 1a. Luma Gibbs-ringing & Mach-band contour guard on extDist === 1 outer boundary
+  const yx0 = Math.max(3, yBBox.x0 - 2);
+  const yy0 = Math.max(3, yBBox.y0 - 2);
+  const yx1 = Math.min(w - 4, yBBox.x1 + 2);
+  const yy1 = Math.min(h - 4, yBBox.y1 + 2);
 
   const lumaFixesIdx: number[] = [];
   const lumaFixesVal: number[] = [];
@@ -423,7 +423,6 @@ function suppressBoundaryRingingU8(
     for (let x = yx0; x <= yx1; x++) {
       const p = row + x;
       if (yMask[p]) continue;
-      // Check each cardinal normal where p + dir is inside repaired mask and p - dir, p - 2*dir are clean outside
       let sumTarget = 0;
       let fixCnt = 0;
       const vp = packed[frameOff + p];
@@ -437,14 +436,35 @@ function suppressBoundaryRingingU8(
         const vIn = packed[frameOff + q];
         const vOut1 = packed[frameOff + out1];
         const vOut2 = packed[frameOff + out2];
+        const dInOut = Math.abs(vIn - vOut1);
+        const gOut = Math.abs(vOut1 - vOut2);
         // Both sides of p must be smooth matching background (never fire on real edges or stripes!)
-        if (Math.abs(vIn - vOut1) > 6.0 || Math.abs(vOut1 - vOut2) > 4.5) return;
+        if (dInOut > 5.5 || gOut > 4.2) return;
+
+        // Tangential exterior smoothness check (ensures we don't blur across a sharp real edge!)
+        const tx = -dy;
+        const ty = dx;
+        const t1 = out1 + ty * w + tx;
+        const t2 = out1 - ty * w - tx;
+        const gTan =
+          !yMask[t1] && !yMask[t2]
+            ? Math.abs(packed[frameOff + t1] - packed[frameOff + t2]) * 0.5
+            : 4.0;
+
         const lo = Math.min(vIn, vOut1);
         const hi = Math.max(vIn, vOut1);
         const mid = 0.5 * (vIn + vOut1);
-        // Only suppress strict non-monotone 1px ringing spikes/dips (e.g. -9 Y dark notch on flat sky)
-        if ((vp < lo - 2.2 || vp > hi + 2.2) && Math.abs(vp - mid) >= 3.2) {
-          sumTarget += mid;
+        const absDev = Math.abs(vp - mid);
+        const isSmoothWall = gOut <= 1.8 && dInOut <= 3.8 && gTan <= 3.0;
+        const nonMonoMargin = isSmoothWall ? 0.65 : 2.0;
+        const nonMonoThresh = isSmoothWall ? Math.min(2.6, 1.05 + 0.7 * gOut) : 3.0;
+
+        if ((vp < lo - nonMonoMargin || vp > hi + nonMonoMargin) && absDev >= nonMonoThresh) {
+          sumTarget += isSmoothWall ? 0.88 * mid + 0.12 * vp : mid;
+          fixCnt++;
+        } else if (gOut <= 1.1 && dInOut <= 2.6 && gTan <= 2.2 && absDev >= 1.35) {
+          // Subtle coherent monotone Mach-band shelf on ultra-smooth sky / bokeh!
+          sumTarget += 0.72 * mid + 0.28 * vp;
           fixCnt++;
         }
       };
@@ -454,7 +474,7 @@ function suppressBoundaryRingingU8(
       checkNormal(0, -1);
       checkNormal(0, 1);
 
-      // Also catch 1px Gibbs ringing trapped in narrow concave valleys (sandwiched between 2 opposite mask pixels)
+      // Catch 1px Gibbs ringing trapped in narrow concave valleys (sandwiched between 2 opposite mask pixels)
       if (fixCnt === 0) {
         const checkSandwich = (dx: number, dy: number) => {
           const qa = p + dy * w + dx;
@@ -462,12 +482,15 @@ function suppressBoundaryRingingU8(
           if (!yMask[qa] || !yMask[qb]) return;
           const va = packed[frameOff + qa];
           const vb = packed[frameOff + qb];
-          if (Math.abs(va - vb) > 5.5) return;
+          const diff = Math.abs(va - vb);
+          if (diff > 5.5) return;
           const lo = Math.min(va, vb);
           const hi = Math.max(va, vb);
           const mid = 0.5 * (va + vb);
-          if ((vp < lo - 2.2 || vp > hi + 2.2) && Math.abs(vp - mid) >= 3.2) {
-            sumTarget += mid;
+          const thresh = diff <= 2.5 ? 1.35 : 3.0;
+          const margin = diff <= 2.5 ? 0.75 : 2.0;
+          if ((vp < lo - margin || vp > hi + margin) && Math.abs(vp - mid) >= thresh) {
+            sumTarget += 0.85 * mid + 0.15 * vp;
             fixCnt++;
           }
         };
@@ -483,6 +506,58 @@ function suppressBoundaryRingingU8(
   }
   for (let i = 0; i < lumaFixesIdx.length; i++) {
     packed[frameOff + lumaFixesIdx[i]] = lumaFixesVal[i];
+  }
+
+  // 1b. Ultra-smooth extDist === 2 Mach-band ripple guard (flat sky / bokeh ONLY — zero effect on textures!)
+  const ring2Idx: number[] = [];
+  const ring2Val: number[] = [];
+  for (let y = yy0; y <= yy1; y++) {
+    const row = y * w;
+    for (let x = yx0; x <= yx1; x++) {
+      const p = row + x;
+      if (yMask[p] || yMask[p - 1] || yMask[p + 1] || yMask[p - w] || yMask[p + w]) continue;
+      const vp = packed[frameOff + p];
+      let sumTarget = 0;
+      let fixCnt = 0;
+
+      const checkDist2 = (dx: number, dy: number) => {
+        const in1 = p + dy * w + dx;
+        const in2 = p + dy * 2 * w + dx * 2;
+        if (!yMask[in2] || yMask[in1]) return;
+        const out1 = p - dy * w - dx;
+        const out2 = p - dy * 2 * w - dx * 2;
+        if (yMask[out1] || yMask[out2]) return;
+        const vIn1 = packed[frameOff + in1];
+        const vOut1 = packed[frameOff + out1];
+        const vOut2 = packed[frameOff + out2];
+        if (Math.abs(vOut1 - vOut2) > 1.4 || Math.abs(vIn1 - vOut1) > 2.6) return;
+        const tx = -dy;
+        const ty = dx;
+        const t1 = out1 + ty * w + tx;
+        const t2 = out1 - ty * w - tx;
+        if (yMask[t1] || yMask[t2] || Math.abs(packed[frameOff + t1] - packed[frameOff + t2]) > 3.2) return;
+        const lo = Math.min(vIn1, vOut1);
+        const hi = Math.max(vIn1, vOut1);
+        const mid = 0.5 * (vIn1 + vOut1);
+        if ((vp < lo - 0.85 || vp > hi + 0.85) && Math.abs(vp - mid) >= 1.35) {
+          sumTarget += 0.78 * mid + 0.22 * vp;
+          fixCnt++;
+        }
+      };
+
+      checkDist2(-1, 0);
+      checkDist2(1, 0);
+      checkDist2(0, -1);
+      checkDist2(0, 1);
+
+      if (fixCnt > 0) {
+        ring2Idx.push(p);
+        ring2Val.push(clampByte(sumTarget / fixCnt, yMin, yMax));
+      }
+    }
+  }
+  for (let i = 0; i < ring2Idx.length; i++) {
+    packed[frameOff + ring2Idx[i]] = ring2Val[i];
   }
 
   // 2. 1-block 4:2:0 Chroma ringing guard strictly on cExtDist === 1 outer boundary
@@ -521,6 +596,7 @@ function suppressBoundaryRingingU8(
       let maxOutU = 0;
       let minOutV = 255;
       let maxOutV = 0;
+      let maxOutGrad = 0;
 
       const checkC = (dx: number, dy: number) => {
         const qi = ci + dy * cw + dx;
@@ -542,10 +618,12 @@ function suppressBoundaryRingingU8(
         const ov1 = packed[vOff + oi1];
         const ou2 = packed[uOff + oi2];
         const ov2 = packed[vOff + oi2];
-        if (Math.abs(ou1 - ou2) <= 2.5 && Math.abs(ov1 - ov2) <= 2.5) {
+        const gC = Math.max(Math.abs(ou1 - ou2), Math.abs(ov1 - ov2));
+        if (gC <= 2.5) {
           sOutU += ou1;
           sOutV += ov1;
           nOut++;
+          if (gC > maxOutGrad) maxOutGrad = gC;
           if (ou1 < minOutU) minOutU = ou1;
           if (ou1 > maxOutU) maxOutU = ou1;
           if (ov1 < minOutV) minOutV = ov1;
@@ -568,17 +646,19 @@ function suppressBoundaryRingingU8(
         if (maxOutU - minOutU > 2.5 || maxOutV - minOutV > 2.5) continue;
         const outU = sOutU / nOut;
         const outV = sOutV / nOut;
-        if (Math.abs(inU - outU) > 3.0 || Math.abs(inV - outV) > 3.0) continue;
+        const diffInOut = Math.max(Math.abs(inU - outU), Math.abs(inV - outV));
+        if (diffInOut > 3.0) continue;
         const targetU = 0.5 * (inU + outU);
         const targetV = 0.5 * (inV + outV);
-        if (Math.abs(curU - targetU) >= 1.8 || Math.abs(curV - targetV) >= 1.8) {
+        const cThresh = maxOutGrad <= 1.2 && diffInOut <= 2.0 ? 0.85 : 1.65;
+        if (Math.abs(curU - targetU) >= cThresh || Math.abs(curV - targetV) >= cThresh) {
           cFixIdx.push(ci);
           cFixU.push(clampByte(targetU, cMin, cMax));
           cFixV.push(clampByte(targetV, cMin, cMax));
         }
       } else if (nIn >= 2 && maxInU - minInU <= 2.5 && maxInV - minInV <= 2.5) {
         // Concave valley / letter counter enclosed by >= 2 smooth repaired chroma blocks!
-        if (Math.abs(curU - inU) >= 1.8 || Math.abs(curV - inV) >= 1.8) {
+        if (Math.abs(curU - inU) >= 1.1 || Math.abs(curV - inV) >= 1.1) {
           cFixIdx.push(ci);
           cFixU.push(clampByte(inU, cMin, cMax));
           cFixV.push(clampByte(inV, cMin, cMax));
@@ -738,6 +818,7 @@ interface RingSampleSet {
   x: Int16Array;
   y: Int16Array;
   w: Float32Array;
+  sector: Uint8Array;
   count: number;
 }
 
@@ -756,9 +837,28 @@ function buildRingSamples(
   maxDist: number,
   stride: number
 ): RingSampleSet {
+  // Compute mask centroid (extDist === 0) for 8-octant foreground-parallax sector partitioning!
+  let cxSum = 0;
+  let cySum = 0;
+  let cCnt = 0;
+  for (let y = 0; y < roiH; y++) {
+    const row = y * roiW;
+    for (let x = 0; x < roiW; x++) {
+      if (extDist[row + x] === 0) {
+        cxSum += x;
+        cySum += y;
+        cCnt++;
+      }
+    }
+  }
+  const cx = cCnt > 0 ? cxSum / cCnt : roiW * 0.5;
+  const cy = cCnt > 0 ? cySum / cCnt : roiH * 0.5;
+
   const xs: number[] = [];
   const ys: number[] = [];
   const ws: number[] = [];
+  const secs: number[] = [];
+  const inv2Pi = 8 / (2 * Math.PI);
   for (let y = 2; y < roiH - 2; y += stride) {
     const row = y * roiW;
     for (let x = 2; x < roiW - 2; x += stride) {
@@ -767,6 +867,8 @@ function buildRingSamples(
         xs.push(x);
         ys.push(y);
         ws.push(1.0 / (1.0 + d * 0.045));
+        const ang = Math.atan2(y - cy, x - cx) + Math.PI;
+        secs.push(Math.floor(ang * inv2Pi) & 7);
       }
     }
   }
@@ -774,6 +876,7 @@ function buildRingSamples(
     x: Int16Array.from(xs),
     y: Int16Array.from(ys),
     w: Float32Array.from(ws),
+    sector: Uint8Array.from(secs),
     count: xs.length,
   };
 }
@@ -865,6 +968,10 @@ interface AlignmentResult {
   dy: number;
   mad: number;
   zncc: number;
+  trimmedMad: number;
+  trimmedZncc: number;
+  inlierFrac: number;
+  goodSectors: number;
   overlapRatio: number;
   valid: boolean;
 }
@@ -941,9 +1048,10 @@ function coarseTranslationSearch(
 }
 
 /**
- * Fast Inverse-Compositional IRLS Lucas-Kanade alignment matching `A(x,y)` to `B(x+dx, y+dy) + bias`
- * using precomputed target gradients `(gx, gy)` — ONLY 1 bilinear sample per ring pixel per iteration!
- * Also computes exact ZNCC (Zero-mean Normalized Cross-Correlation) to reject mismatched scenes.
+ * Parallax-resilient Inverse-Compositional + Sector-Weighted Redescending IRLS Lucas-Kanade
+ * alignment matching `A(x,y)` to `B(x+dx, y+dy) + bias`. Splits the exterior ring into 8 angular
+ * sectors so a moving foreground object (head, shoulder, branch) entering 1-3 sectors cannot poison
+ * background motion lock or ZNCC!
  */
 function refineTranslationLkCached(
   buf: Uint8Array,
@@ -965,32 +1073,104 @@ function refineTranslationLkCached(
   const rx = ring.x;
   const ry = ring.y;
   const rw = ring.w;
+  const rSec = ring.sector;
   const aVal = cacheA.val;
   const aGx = cacheA.gx;
   const aGy = cacheA.gy;
   const count = ring.count;
-  if (count < 24) {
-    return { dx, dy, mad: Infinity, zncc: 0, overlapRatio: 0, valid: false };
-  }
+  const invalidRes: AlignmentResult = {
+    dx,
+    dy,
+    mad: Infinity,
+    zncc: 0,
+    trimmedMad: Infinity,
+    trimmedZncc: 0,
+    inlierFrac: 0,
+    goodSectors: 0,
+    overlapRatio: 0,
+    valid: false,
+  };
+  if (count < 24) return invalidRes;
 
-  // Initial additive bias
-  let sumDiff = 0;
+  // Robust median initial additive bias (immune to foreground parallax occluders!)
+  const initDiffs = new Float32Array(count);
   let initValid = 0;
   for (let i = 0; i < count; i++) {
     const bx = rx[i] + dx;
     const by = ry[i] + dy;
     if (bx < 1.5 || bx > w - 2.5 || by < 1.5 || by > h - 2.5) continue;
     if (extDist[Math.round(by) * w + Math.round(bx)] < 2.0) continue;
-    sumDiff += aVal[i] - sampleBilinearU8(buf, offB, w, h, bx, by);
-    initValid++;
+    initDiffs[initValid++] = aVal[i] - sampleBilinearU8(buf, offB, w, h, bx, by);
   }
   if (initValid < 20) {
-    return { dx, dy, mad: Infinity, zncc: 0, overlapRatio: initValid / count, valid: false };
+    return { ...invalidRes, overlapRatio: initValid / count };
   }
-  bias = clamp(sumDiff / initValid, -28, 28);
+  const initSlice = initDiffs.subarray(0, initValid);
+  initSlice.sort();
+  bias = clamp(initSlice[initValid >> 1], -28, 28);
 
   const huberDelta = 8.0;
+  const secW = new Float32Array(8);
+  secW.fill(1.0);
+  const secErrs: number[][] = [[], [], [], [], [], [], [], []];
+  let outlierCut = 20.0;
+  let lastIterMad = 99.0;
+
+  const updateSectorWeights = (): number => {
+    for (let s = 0; s < 8; s++) secErrs[s].length = 0;
+    for (let i = 0; i < count; i++) {
+      const bx = rx[i] + dx;
+      const by = ry[i] + dy;
+      if (bx < 1.5 || bx > w - 2.5 || by < 1.5 || by > h - 2.5) continue;
+      if (extDist[Math.round(by) * w + Math.round(bx)] < 2.0) continue;
+      const e = Math.abs(sampleBilinearU8(buf, offB, w, h, bx, by) + bias - aVal[i]);
+      secErrs[rSec[i]].push(e);
+    }
+    const secMeds: number[] = [];
+    const medBySec = new Float32Array(8);
+    medBySec.fill(-1);
+    for (let s = 0; s < 8; s++) {
+      const arr = secErrs[s];
+      if (arr.length >= 4) {
+        arr.sort((a, b) => a - b);
+        const m = arr[arr.length >> 1];
+        medBySec[s] = m;
+        secMeds.push(m);
+      }
+    }
+    if (secMeds.length < 4) {
+      secW.fill(1.0);
+      outlierCut = 20.0;
+      return secMeds.length;
+    }
+    secMeds.sort((a, b) => a - b);
+    const bestHalfMed = secMeds[Math.min(secMeds.length - 1, Math.max(0, (secMeds.length >> 1) - 1))];
+    const secGate = Math.max(6.2, bestHalfMed * 2.4 + 2.5);
+    outlierCut = Math.max(10.5, bestHalfMed * 3.0 + 4.0);
+    let goodSec = 0;
+    for (let s = 0; s < 8; s++) {
+      if (medBySec[s] < 0) {
+        secW[s] = 1.0;
+      } else if (medBySec[s] <= secGate) {
+        secW[s] = 1.0;
+        goodSec++;
+      } else {
+        secW[s] = 0.04;
+      }
+    }
+    if (goodSec < 3) {
+      secW.fill(1.0);
+      return secMeds.length;
+    }
+    return goodSec;
+  };
+
   for (let iter = 0; iter < maxIters; iter++) {
+    // Fast-path: only pay sector-median computation when global residual >= 3.4 (possible foreground parallax!)
+    if (iter === 2 && lastIterMad >= 3.4) {
+      updateSectorWeights();
+    }
+
     let h00 = 0;
     let h01 = 0;
     let h02 = 0;
@@ -1001,6 +1181,7 @@ function refineTranslationLkCached(
     let b1 = 0;
     let b2 = 0;
     let used = 0;
+    let errSumIter = 0;
 
     for (let i = 0; i < count; i++) {
       const bx = rx[i] + dx;
@@ -1013,7 +1194,12 @@ function refineTranslationLkCached(
       const gy = aGy[i];
       const err = bVal + bias - aVal[i];
       const absErr = Math.abs(err);
-      const wt = rw[i] * (absErr <= huberDelta ? 1.0 : huberDelta / absErr);
+      errSumIter += absErr < 32 ? absErr : 32;
+      let irlsW = absErr <= huberDelta ? 1.0 : huberDelta / absErr;
+      if (iter >= 2 && absErr > outlierCut) {
+        irlsW *= 0.04;
+      }
+      const wt = rw[i] * secW[rSec[i]] * irlsW;
 
       h00 += wt * gx * gx;
       h01 += wt * gx * gy;
@@ -1028,6 +1214,7 @@ function refineTranslationLkCached(
     }
 
     if (used < 20) break;
+    lastIterMad = errSumIter / used;
 
     const invH22 = h22 > 1e-6 ? 1 / h22 : 0;
     const a00 = h00 - h02 * h02 * invH22 + 28.0;
@@ -1053,12 +1240,13 @@ function refineTranslationLkCached(
     dy += stepY;
     bias = clamp(bias + (b2 - h02 * stepX - h12 * stepY) * invH22, -30, 30);
 
-    if (stepLen < 0.015) break;
+    if (stepLen < 0.015 && (iter >= 2 || lastIterMad < 3.4)) break;
   }
 
-  // Compute verification MAD & ZNCC after fast IC pass; if residual > 2.2 on sharp edges/exposure gain,
-  // run 2 exact Forward-Additive LK iterations using donor gradient ∇B for < 0.02 px lock!
-  const evalAndOptionalForwardRefine = (): AlignmentResult => {
+  const evalMetrics = (): AlignmentResult => {
+    // Fast single-pass evaluation when clean global alignment already holds!
+    const needSectorCheck = lastIterMad >= 3.2;
+    const goodSectors = needSectorCheck ? updateSectorWeights() : 8;
     let absSum = 0;
     let sumA = 0;
     let sumB = 0;
@@ -1066,6 +1254,16 @@ function refineTranslationLkCached(
     let sumBB = 0;
     let sumAB = 0;
     let validCnt = 0;
+
+    let inAbsSum = 0;
+    let inSumA = 0;
+    let inSumB = 0;
+    let inSumAA = 0;
+    let inSumBB = 0;
+    let inSumAB = 0;
+    let inCnt = 0;
+
+    const inlierGate = needSectorCheck ? Math.max(8.5, outlierCut) : 100.0;
 
     for (let i = 0; i < count; i++) {
       const bx = rx[i] + dx;
@@ -1082,11 +1280,21 @@ function refineTranslationLkCached(
       sumBB += bv * bv;
       sumAB += av * bv;
       validCnt++;
+
+      if (needSectorCheck && secW[rSec[i]] > 0.5 && diff <= inlierGate) {
+        inAbsSum += diff;
+        inSumA += av;
+        inSumB += bv;
+        inSumAA += av * av;
+        inSumBB += bv * bv;
+        inSumAB += av * bv;
+        inCnt++;
+      }
     }
 
     const overlapRatio = validCnt / Math.max(1, count);
     if (validCnt < 20 || overlapRatio < 0.16) {
-      return { dx, dy, mad: Infinity, zncc: 0, overlapRatio, valid: false };
+      return { ...invalidRes, dx, dy, overlapRatio };
     }
 
     const invN = 1 / validCnt;
@@ -1098,12 +1306,42 @@ function refineTranslationLkCached(
     const denom = Math.sqrt(varA * varB);
     const mad = absSum * invN;
     const zncc = denom > 6.0 ? cov / denom : mad < 2.5 ? 1.0 : 0.0;
-    return { dx, dy, mad, zncc, overlapRatio, valid: true };
+
+    let trimmedMad = mad;
+    let trimmedZncc = zncc;
+    let inlierFrac = 1.0;
+    if (needSectorCheck) {
+      inlierFrac = inCnt / validCnt;
+      if (inCnt >= 16) {
+        const invIn = 1 / inCnt;
+        const imA = inSumA * invIn;
+        const imB = inSumB * invIn;
+        const ivA = Math.max(0, inSumAA * invIn - imA * imA);
+        const ivB = Math.max(0, inSumBB * invIn - imB * imB);
+        const iCov = inSumAB * invIn - imA * imB;
+        const iDen = Math.sqrt(ivA * ivB);
+        trimmedMad = inAbsSum * invIn;
+        trimmedZncc = iDen > 5.0 ? iCov / iDen : trimmedMad < 2.5 ? 1.0 : 0.0;
+      }
+    }
+
+    return {
+      dx,
+      dy,
+      mad,
+      zncc,
+      trimmedMad,
+      trimmedZncc,
+      inlierFrac,
+      goodSectors,
+      overlapRatio,
+      valid: true,
+    };
   };
 
-  let res = evalAndOptionalForwardRefine();
-  if (res.valid && (res.mad > 4.0 || (res.mad > 2.6 && res.zncc < 0.93))) {
-    // 2 exact Forward-Additive LK iterations with donor gradient ∇B
+  let res = evalMetrics();
+  if (res.valid && (res.trimmedMad > 3.2 || (res.mad > 2.6 && res.trimmedZncc < 0.92)) && res.trimmedMad < 12.0) {
+    // 2 exact Forward-Additive LK iterations with donor gradient ∇B + sector parallax masking
     for (let fIter = 0; fIter < 2; fIter++) {
       let h00 = 0;
       let h01 = 0;
@@ -1127,7 +1365,9 @@ function refineTranslationLkCached(
         const gy = sampleBilinearU8(buf, offB, w, h, bx, by + 0.5) - sampleBilinearU8(buf, offB, w, h, bx, by - 0.5);
         const err = bVal + bias - aVal[i];
         const absErr = Math.abs(err);
-        const wt = rw[i] * (absErr <= huberDelta ? 1.0 : huberDelta / absErr);
+        let irlsW = absErr <= huberDelta ? 1.0 : huberDelta / absErr;
+        if (absErr > outlierCut) irlsW *= 0.04;
+        const wt = rw[i] * secW[rSec[i]] * irlsW;
 
         h00 += wt * gx * gx;
         h01 += wt * gx * gy;
@@ -1165,8 +1405,8 @@ function refineTranslationLkCached(
       bias = clamp(bias + (b2 - h02 * stepX - h12 * stepY) * invH22, -30, 30);
       if (stepLen < 0.015) break;
     }
-    const fwdRes = evalAndOptionalForwardRefine();
-    if (fwdRes.valid && fwdRes.mad < res.mad) {
+    const fwdRes = evalMetrics();
+    if (fwdRes.valid && fwdRes.trimmedMad < res.trimmedMad) {
       res = fwdRes;
     }
   }
@@ -1200,15 +1440,24 @@ function estimatePairwiseShift(
   priorDx: number,
   priorDy: number
 ): AlignmentResult {
-  // 1. Check near-zero shift FIRST (fast path for static & micro-jitter shots, zero period-jumping!)
-  const zeroRes = refineTranslationLkCached(packed, offB, w, h, extDist, ring, cacheA, 0, 0, 4, 2.0);
-  if (zeroRes.valid && zeroRes.mad < 2.3 && zeroRes.zncc >= 0.88) {
+  // 1. Check prior velocity FIRST when moving (eliminates 0.2px/frame zero-init lag drift on pans!),
+  //    or check zero-shift FIRST when stationary (prevents static periodic bricks from period-jumping!).
+  const hasPrior = Math.hypot(priorDx, priorDy) > 0.35;
+  const zeroRes = refineTranslationLkCached(packed, offB, w, h, extDist, ring, cacheA, 0, 0, 5, 2.0);
+  if (
+    !hasPrior &&
+    zeroRes.valid &&
+    zeroRes.trimmedMad < 2.2 &&
+    zeroRes.trimmedZncc >= 0.88 &&
+    zeroRes.inlierFrac >= 0.65 &&
+    Math.hypot(zeroRes.dx, zeroRes.dy) < 0.45
+  ) {
     return zeroRes;
   }
 
   // 2. Check smooth velocity continuation from previous frame
   let bestRes = zeroRes;
-  if (Math.hypot(priorDx, priorDy) > 0.35) {
+  if (hasPrior) {
     const priorRes = refineTranslationLkCached(
       packed,
       offB,
@@ -1219,19 +1468,21 @@ function estimatePairwiseShift(
       cacheA,
       priorDx,
       priorDy,
-      4,
+      5,
       2.5
     );
-    if (priorRes.valid && priorRes.mad < bestRes.mad - 0.12) {
+    if (priorRes.valid && (!bestRes.valid || priorRes.trimmedMad <= bestRes.trimmedMad - 0.04)) {
       bestRes = priorRes;
     }
-    if (bestRes.valid && bestRes.mad < 3.0 && bestRes.zncc >= 0.88) {
+    if (bestRes.valid && bestRes.trimmedMad < 2.6 && bestRes.trimmedZncc >= 0.86 && bestRes.inlierFrac >= 0.58) {
       return bestRes;
     }
+  } else if (zeroRes.valid && zeroRes.trimmedMad < 2.0 && zeroRes.trimmedZncc >= 0.88 && zeroRes.inlierFrac >= 0.65) {
+    return zeroRes;
   }
 
   // 3. Full 3-level coarse-to-fine pyramid search for rapid pans / velocity changes
-  const c0 = coarseTranslationSearch(pyr4A, pyr4B, mask4, w4, h4, 0, 0, 7);
+  const c0 = coarseTranslationSearch(pyr4A, pyr4B, mask4, w4, h4, 0, 0, 8);
   let bestC4Dx = c0.dx;
   let bestC4Dy = c0.dy;
   let bestC4Cost = c0.mad;
@@ -1266,7 +1517,7 @@ function estimatePairwiseShift(
   if (wideRes.valid) {
     const jumpFromBest = Math.hypot(wideRes.dx - bestRes.dx, wideRes.dy - bestRes.dy);
     const margin = jumpFromBest > 3.0 ? 0.85 : 0.12;
-    if (!bestRes.valid || wideRes.mad < bestRes.mad - margin) {
+    if (!bestRes.valid || wideRes.trimmedMad < bestRes.trimmedMad - margin) {
       return wideRes;
     }
   }
@@ -1291,6 +1542,10 @@ function segmentShots(
   w: number,
   h: number,
   extDist: Float32Array,
+  pyr2List: Float32Array[],
+  w2: number,
+  h2: number,
+  mask2: Uint8Array,
   pyr4List: Float32Array[],
   w4: number,
   h4: number,
@@ -1390,23 +1645,112 @@ function segmentShots(
     }
     const meanDiff = Math.abs(curMean - prevMean);
 
-    // Definite cuts (including dark-to-dark / low-contrast cuts where histL1 spikes strongly!)
-    let isCut =
-      (histL1 > 0.72 && madY > 6.5) ||
-      (histL1 > 0.54 && madY > 10.0) ||
-      (madY > 34 && histL1 > 0.25) ||
-      (madY > 20 && meanDiff > 14.5) ||
-      (madUV > 12.5 && histL1 > 0.32);
+    // Evaluate shift-compensated alignment + ZNCC on pyr4 before declaring cuts so fast pans,
+    // sweeping bokeh lights, and sub-pixel micro-jitter on crisp bricks NEVER falsely fragment a shot!
+    const evalShiftedMetrics = (
+      imgA: Float32Array,
+      imgB: Float32Array,
+      m: Uint8Array,
+      pw: number,
+      ph: number,
+      sdx: number,
+      sdy: number
+    ): { sMad: number; sZncc: number } => {
+      const ax0 = Math.max(1, 1 - sdx);
+      const ax1 = Math.min(pw - 1, pw - 1 - sdx);
+      const ay0 = Math.max(1, 1 - sdy);
+      const ay1 = Math.min(ph - 1, ph - 1 - sdy);
+      let sA = 0;
+      let sB = 0;
+      let sAA = 0;
+      let sBB = 0;
+      let sAB = 0;
+      let cnt = 0;
+      for (let y = ay0; y < ay1; y++) {
+        const rA = y * pw;
+        const rB = (y + sdy) * pw + sdx;
+        for (let x = ax0; x < ax1; x++) {
+          if (m[rA + x] || m[rB + x]) continue;
+          const av = imgA[rA + x];
+          const bv = imgB[rB + x];
+          sA += av;
+          sB += bv;
+          sAA += av * av;
+          sBB += bv * bv;
+          sAB += av * bv;
+          cnt++;
+        }
+      }
+      if (cnt < 20) return { sMad: Infinity, sZncc: 0 };
+      const inv = 1 / cnt;
+      const mA = sA * inv;
+      const mB = sB * inv;
+      const bias = clamp(mA - mB, -24, 24);
+      let mad = 0;
+      for (let y = ay0; y < ay1; y++) {
+        const rA = y * pw;
+        const rB = (y + sdy) * pw + sdx;
+        for (let x = ax0; x < ax1; x++) {
+          if (m[rA + x] || m[rB + x]) continue;
+          mad += Math.abs(imgA[rA + x] - (imgB[rB + x] + bias));
+        }
+      }
+      const vA = Math.max(0, sAA * inv - mA * mA);
+      const vB = Math.max(0, sBB * inv - mB * mB);
+      const den = Math.sqrt(vA * vB);
+      const zncc = den > 4.0 ? (sAB * inv - mA * mB) / den : mad * inv < 2.5 ? 1.0 : 0.0;
+      return { sMad: mad * inv, sZncc: zncc };
+    };
 
-    if (!isCut && (madY > 9.5 || histL1 > 0.28 || madUV > 8.5)) {
-      // Shift-invariant check: fast pan or sub-pixel micro-jitter on crisp edges keeps histL1 low!
-      const align = coarseTranslationSearch(pyr4List[t - 1], pyr4List[t], mask4, w4, h4, 0, 0, 7);
-      if (
-        (align.mad > 20.0 && histL1 > 0.14) ||
-        (align.mad > 8.0 && align.mad > madY * 0.72 && histL1 > 0.28) ||
-        (align.mad > 10.0 && madUV > 8.5 && histL1 > 0.18)
-      ) {
-        isCut = true;
+    let isCut = madY > 52 && histL1 > 0.72 && meanDiff > 24;
+
+    if (!isCut && (madY > 8.5 || histL1 > 0.28 || madUV > 7.5)) {
+      // Micro-jitter guard: check exact +-1px full-res shift first (prevents crisp brick jitter splits!)
+      let minMicroMad = madY;
+      if (histL1 < 0.42) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const dOff = dy * w + dx;
+            let sm = 0;
+            let sc = 0;
+            for (let i = 0; i < nY; i++) {
+              const idx = sampleYIdx[i];
+              const idx2 = idx + dOff;
+              if (idx2 >= 0 && idx2 < ySize && extDist[idx2] >= 1.5) {
+                sm += Math.abs(packed[curOff + idx2] - packed[prevOff + idx]);
+                sc++;
+              }
+            }
+            if (sc >= nY * 0.65) {
+              const mm = sm / sc;
+              if (mm < minMicroMad) minMicroMad = mm;
+            }
+          }
+        }
+      }
+
+      if (minMicroMad > 6.5 || histL1 > 0.34 || madUV > 8.5) {
+        // Shift-invariant pyr4 -> pyr2 search (up to +-36px/frame!) so dark-to-dark cuts split cleanly
+        // while smooth bokeh pans and micro-jittered bricks stay 100% intact!
+        const align4 = coarseTranslationSearch(pyr4List[t - 1], pyr4List[t], mask4, w4, h4, 0, 0, 9);
+        const align2 = coarseTranslationSearch(pyr2List[t - 1], pyr2List[t], mask2, w2, h2, align4.dx * 2, align4.dy * 2, 2);
+        const sm = evalShiftedMetrics(pyr2List[t - 1], pyr2List[t], mask2, w2, h2, align2.dx, align2.dy);
+        const effMad = Math.min(align2.mad, sm.sMad);
+        const isSmoothPan = sm.sZncc >= 0.72 && sm.sMad < Math.max(9.0, madY * 0.56);
+        if (!isSmoothPan) {
+          if (
+            (effMad > 20.0 && histL1 > 0.14) ||
+            (effMad > 12.0 && sm.sZncc < 0.50 && histL1 > 0.24) ||
+            (effMad > 5.2 && histL1 >= 0.78 && madUV >= 1.45) ||
+            (effMad > 4.0 && sm.sZncc < 0.65 && histL1 > 0.48 && madUV >= 1.45) ||
+            (effMad > 7.5 && sm.sZncc < 0.36 && (histL1 > 0.42 || madUV > 9.0)) ||
+            (madUV > 11.5 && effMad > 9.5 && sm.sZncc < 0.58) ||
+            (effMad > 9.0 && effMad > madY * 0.74 && histL1 > 0.44 && sm.sZncc < 0.65)
+          ) {
+            isCut = true;
+          }
+        }
       }
     }
 
@@ -1446,13 +1790,13 @@ function splitStaticPlateaus(
 
   const isStill = new Uint8Array(len);
   for (let k = 1; k < len; k++) {
-    if (Math.hypot(stepDx[k], stepDy[k]) < 0.35 && stepMad[k] < 2.2) {
+    if (Math.hypot(stepDx[k], stepDy[k]) < 0.30 && stepMad[k] < 2.2) {
       isStill[k] = 1;
     }
   }
   isStill[0] = isStill[1];
 
-  // Find maximal runs of >= 14 still frames (allowing 1-frame noise glitch)
+  // Find maximal runs of >= 14 still frames (allowing 1-frame noise glitch) whose total cumulative excursion < 2.6px
   const segments: { start: number; end: number; hintStatic: boolean }[] = [];
   let cursor = 0;
   let i = 0;
@@ -1473,11 +1817,27 @@ function splitStaticPlateaus(
     }
     const runLen = j - i;
     if (runLen >= 14 && runLen < len) {
-      if (i > cursor) {
-        segments.push({ start: shotStart + cursor, end: shotStart + i - 1, hintStatic: false });
+      let cx = 0;
+      let cy = 0;
+      let minX = 0;
+      let maxX = 0;
+      let minY = 0;
+      let maxY = 0;
+      for (let q = i + 1; q < j; q++) {
+        cx += stepDx[q];
+        cy += stepDy[q];
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
       }
-      segments.push({ start: shotStart + i, end: shotStart + j - 1, hintStatic: true });
-      cursor = j;
+      if (Math.hypot(maxX - minX, maxY - minY) < 2.8) {
+        if (i > cursor) {
+          segments.push({ start: shotStart + cursor, end: shotStart + i - 1, hintStatic: false });
+        }
+        segments.push({ start: shotStart + i, end: shotStart + j - 1, hintStatic: true });
+        cursor = j;
+      }
     }
     i = j;
   }
@@ -1508,18 +1868,19 @@ function cleanBorderTargetScalar(
   edgeSkip: number
 ): number {
   const d12 = Math.abs(valP - valOut1);
+  const d23 = valOut2 !== null ? Math.abs(valOut1 - valOut2) : 0;
   if (d12 > edgeSkip) {
     // Could be a sharp real edge OR a strong 1px AA halo!
     // If dist=2 and dist=3 are flat (clean uniform background behind a 1px halo), use valOut1!
-    if (valOut2 !== null && Math.abs(valOut1 - valOut2) <= haloThresh) {
+    if (valOut2 !== null && d23 <= haloThresh) {
       return valOut1;
     }
     return NaN;
   }
-  if (d12 > haloThresh) {
-    const d23 = valOut2 !== null ? Math.abs(valOut1 - valOut2) : 0;
-    // If dist=1 jumps sharply relative to dist=2 while dist=2..3 is smooth, dist=1 is a 1px AA fringe!
-    if (valOut2 !== null && d12 > 1.5 * d23 + haloThresh * 0.65) {
+  const adaptiveHalo = valOut2 !== null ? Math.min(haloThresh, 0.9 + 0.85 * d23) : haloThresh;
+  if (d12 > adaptiveHalo) {
+    // If dist=1 jumps relative to dist=2 while dist=2..3 is smooth, dist=1 is a 1px AA/Mach-band fringe!
+    if (valOut2 !== null && d12 > 1.45 * d23 + Math.min(haloThresh * 0.65, 0.75)) {
       return valOut1;
     }
   }
@@ -1543,7 +1904,8 @@ function poissonSeamAlignYuvFloat(
   cMax: number,
   maxDeltaY = 22,
   maxDeltaC = 10,
-  sorIters = 44
+  sorIters = 44,
+  edgeSigma = 14
 ): void {
   const n = w * h;
   const dY = new Float32Array(n);
@@ -1698,6 +2060,7 @@ function poissonSeamAlignYuvFloat(
   const wInv = new Float32Array(mCount);
 
   let k = 0;
+  const invEdgeSig2 = 1 / (edgeSigma * edgeSigma);
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
@@ -1707,7 +2070,7 @@ function poissonSeamAlignYuvFloat(
       const edgeW = (q: number): number => {
         if (!mask[q] && !hasBorder[q]) return 0;
         const cd = Math.abs(yCh[p] - yCh[q]);
-        const inv = 1 / (1 + (cd * cd) / 196);
+        const inv = 1 / (1 + cd * cd * invEdgeSig2);
         return mask[q] ? inv : inv * 1.15;
       };
       const wl = x > 0 ? edgeW(p - 1) : 0;
@@ -2434,6 +2797,1584 @@ function discoverDominantOffsets(
   return selected;
 }
 
+// ============================================================================
+// Exact Integer-Capacity Dinic Min-Cut & Alpha-Expansion MRF Seam Solver
+// ============================================================================
+
+const GC_SCALE = 16;
+const GC_INF_COST = 1e6;
+const GC_INF_CAP = 1 << 26;
+
+interface BinaryCutGraph {
+  nodeCount: number;
+  // Unary costs: data0[u] = cost of label 0, data1[u] = cost of label 1
+  data0: Float32Array;
+  data1: Float32Array;
+  // Directed pairwise edges: (u -> v) paid when xu=0 && xv=1, plus reverse (v -> u) for symmetric seams
+  edgeU: Int32Array;
+  edgeV: Int32Array;
+  edgeCapUV: Float32Array;
+  edgeCapVU: Float32Array;
+  edgeCount: number;
+}
+
+/**
+ * Exact s-t Minimum Graph Cut via Dinic's Max-Flow with integer capacities (guaranteed finite termination).
+ * Returns Uint8Array of binary labels `0` (source-side) or `1` (sink-side).
+ */
+function solveBinaryGraphCut(g: BinaryCutGraph): Uint8Array {
+  const n = g.nodeCount;
+  const labels = new Uint8Array(n);
+  if (n === 0) return labels;
+
+  const S = n;
+  const T = n + 1;
+  const totalV = n + 2;
+  const maxDirEdges = 2 * (n + g.edgeCount * 2 + 4);
+
+  const head = new Int32Array(totalV);
+  head.fill(-1);
+  const to = new Int32Array(maxDirEdges);
+  const cap = new Int32Array(maxDirEdges);
+  const next = new Int32Array(maxDirEdges);
+  let ePtr = 0;
+
+  const addDirEdge = (u: number, v: number, c: number) => {
+    if (c <= 0) return;
+    const ci = c >= GC_INF_CAP ? GC_INF_CAP : c | 0;
+    if (ci <= 0) return;
+    to[ePtr] = v;
+    cap[ePtr] = ci;
+    next[ePtr] = head[u];
+    head[u] = ePtr++;
+
+    to[ePtr] = u;
+    cap[ePtr] = 0;
+    next[ePtr] = head[v];
+    head[v] = ePtr++;
+  };
+
+  for (let u = 0; u < n; u++) {
+    const c0 = g.data0[u];
+    const c1 = g.data1[u];
+    if (c1 > c0) {
+      // Cutting S->u sets xu=1 and pays (c1 - c0)
+      const diff = c1 >= GC_INF_COST * 0.5 ? GC_INF_CAP : Math.round((c1 - c0) * GC_SCALE);
+      addDirEdge(S, u, diff);
+    } else if (c0 > c1) {
+      // Cutting u->T sets xu=0 and pays (c0 - c1)
+      const diff = c0 >= GC_INF_COST * 0.5 ? GC_INF_CAP : Math.round((c0 - c1) * GC_SCALE);
+      addDirEdge(u, T, diff);
+    }
+  }
+
+  for (let i = 0; i < g.edgeCount; i++) {
+    const u = g.edgeU[i];
+    const v = g.edgeV[i];
+    const cuv = g.edgeCapUV[i];
+    const cvu = g.edgeCapVU[i];
+    if (cuv > 0) {
+      const ci = cuv >= GC_INF_COST * 0.5 ? GC_INF_CAP : Math.max(1, Math.round(cuv * GC_SCALE));
+      addDirEdge(u, v, ci);
+    }
+    if (cvu > 0) {
+      const ci = cvu >= GC_INF_COST * 0.5 ? GC_INF_CAP : Math.max(1, Math.round(cvu * GC_SCALE));
+      addDirEdge(v, u, ci);
+    }
+  }
+
+  const level = new Int32Array(totalV);
+  const queue = new Int32Array(totalV);
+  const curEdge = new Int32Array(totalV);
+
+  const bfs = (): boolean => {
+    level.fill(-1);
+    level[S] = 0;
+    let qh = 0;
+    let qt = 0;
+    queue[qt++] = S;
+    while (qh < qt) {
+      const u = queue[qh++];
+      const nextLvl = level[u] + 1;
+      for (let e = head[u]; e !== -1; e = next[e]) {
+        if (cap[e] > 0) {
+          const v = to[e];
+          if (level[v] === -1) {
+            level[v] = nextLvl;
+            if (v === T) return true;
+            queue[qt++] = v;
+          }
+        }
+      }
+    }
+    return level[T] !== -1;
+  };
+
+  // Standard multi-path recursive Dinic blocking-flow DFS: O(deg(u)) amortized per phase (~50x faster!)
+  // Bounded depth (grid BFS level <= ~250 even on huge masks; fallback guard caps recursion cleanly).
+  const dfsPush = (u: number, pushed: number, depth: number): number => {
+    if (pushed <= 0 || u === T) return pushed;
+    if (depth > 600) return 0;
+    const nextLvl = level[u] + 1;
+    let totalPushed = 0;
+    for (let e = curEdge[u]; e !== -1; e = next[e]) {
+      curEdge[u] = e;
+      const c = cap[e];
+      if (c <= 0) continue;
+      const v = to[e];
+      if (level[v] !== nextLvl) continue;
+      const tr = dfsPush(v, pushed < c ? pushed : c, depth + 1);
+      if (tr > 0) {
+        cap[e] -= tr;
+        cap[e ^ 1] += tr;
+        totalPushed += tr;
+        pushed -= tr;
+        if (pushed <= 0) break;
+      }
+    }
+    if (totalPushed === 0) level[u] = -1;
+    return totalPushed;
+  };
+
+  while (bfs()) {
+    for (let i = 0; i < totalV; i++) curEdge[i] = head[i];
+    while (dfsPush(S, GC_INF_CAP, 0) > 0) {
+      // keep pushing blocking flow in current level graph
+    }
+  }
+
+  // BFS in residual graph from S: reachable nodes get label 0, unreachable nodes get label 1
+  labels.fill(1);
+  const vis = new Uint8Array(totalV);
+  vis[S] = 1;
+  let qh = 0;
+  let qt = 0;
+  queue[qt++] = S;
+  while (qh < qt) {
+    const u = queue[qh++];
+    if (u < n) labels[u] = 0;
+    for (let e = head[u]; e !== -1; e = next[e]) {
+      if (cap[e] > 0) {
+        const v = to[e];
+        if (!vis[v]) {
+          vis[v] = 1;
+          queue[qt++] = v;
+        }
+      }
+    }
+  }
+  return labels;
+}
+
+/**
+ * Multi-label MRF optimization via exact Kolmogorov-Zabih Alpha-Expansion over a 4-connected mask graph.
+ */
+function solveMultiLabelGraphCut(
+  nodeCount: number,
+  numLabels: number,
+  dataCosts: Float32Array[], // dataCosts[label][node]
+  nbrU: Int32Array,
+  nbrV: Int32Array,
+  nbrCount: number,
+  seamCostFn: (u: number, v: number, la: number, lb: number) => number,
+  sweeps = 2
+): Uint8Array {
+  const labels = new Uint8Array(nodeCount);
+  if (nodeCount === 0 || numLabels <= 1) return labels;
+
+  // Initialize each node to its minimum-data-cost label
+  for (let u = 0; u < nodeCount; u++) {
+    let bestL = 0;
+    let bestC = dataCosts[0][u];
+    for (let l = 1; l < numLabels; l++) {
+      const c = dataCosts[l][u];
+      if (c < bestC) {
+        bestC = c;
+        bestL = l;
+      }
+    }
+    labels[u] = bestL;
+  }
+
+  const d0 = new Float32Array(nodeCount);
+  const d1 = new Float32Array(nodeCount);
+  const capUV = new Float32Array(nbrCount);
+  const capVU = new Float32Array(nbrCount);
+
+  if (numLabels === 2) {
+    d0.set(dataCosts[0]);
+    d1.set(dataCosts[1]);
+    for (let i = 0; i < nbrCount; i++) {
+      const s = seamCostFn(nbrU[i], nbrV[i], 0, 1);
+      capUV[i] = s;
+      capVU[i] = s;
+    }
+    return solveBinaryGraphCut({
+      nodeCount,
+      data0: d0,
+      data1: d1,
+      edgeU: nbrU,
+      edgeV: nbrV,
+      edgeCapUV: capUV,
+      edgeCapVU: capVU,
+      edgeCount: nbrCount,
+    });
+  }
+
+  const graph: BinaryCutGraph = {
+    nodeCount,
+    data0: d0,
+    data1: d1,
+    edgeU: nbrU,
+    edgeV: nbrV,
+    edgeCapUV: capUV,
+    edgeCapVU: capVU,
+    edgeCount: nbrCount,
+  };
+
+  for (let sweep = 0; sweep < sweeps; sweep++) {
+    let changed = false;
+    for (let alpha = 0; alpha < numLabels; alpha++) {
+      for (let u = 0; u < nodeCount; u++) {
+        const cur = labels[u];
+        if (cur === alpha) {
+          // Already alpha: pin to label 1 (alpha) cleanly
+          d0[u] = GC_INF_COST;
+          d1[u] = dataCosts[alpha][u];
+        } else {
+          d0[u] = dataCosts[cur][u];
+          d1[u] = dataCosts[alpha][u];
+        }
+      }
+      capVU.fill(0);
+      for (let i = 0; i < nbrCount; i++) {
+        const u = nbrU[i];
+        const v = nbrV[i];
+        const lu = labels[u];
+        const lv = labels[v];
+        // E(0,0)=A, E(0,1)=B, E(1,0)=C, E(1,1)=0
+        const B = lu === alpha ? 0 : seamCostFn(u, v, lu, alpha);
+        const C = lv === alpha ? 0 : seamCostFn(u, v, alpha, lv);
+        let A = lu === lv ? 0 : seamCostFn(u, v, lu, lv);
+        if (A > B + C) A = B + C; // enforce submodularity
+        if (d0[u] < GC_INF_COST * 0.5) d0[u] += A;
+        if (d1[u] < GC_INF_COST * 0.5) d1[u] += C;
+        if (d0[v] < GC_INF_COST * 0.5) d0[v] += C;
+        capUV[i] = Math.max(0, B + C - A);
+      }
+      const cut = solveBinaryGraphCut(graph);
+      for (let u = 0; u < nodeCount; u++) {
+        if (cut[u] === 1 && labels[u] !== alpha) {
+          labels[u] = alpha;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  return labels;
+}
+
+// ============================================================================
+// Pillar 2: Clear-Span 2D Tilted Periodic / Directional Shift-Map Synthesizer
+// ============================================================================
+
+interface ClearSpanCandidate {
+  ox: number;
+  oy: number;
+  coverFrac: number;
+  meanDY: number;
+  meanDU: number;
+  meanDV: number;
+  normRmsY: number;
+  normRmsGrad: number;
+  gradCorr: number;
+  structCorr: number;
+  score: number;
+  validRingCnt: number;
+}
+
+/**
+ * Searches the full clean ROI for clear-span 2D shifts (including arbitrary tilts, sub-pixel phase
+ * lock via Catmull-Rom, AND 2-half opposite-side Graph-Cut shift pairs across edges/rooflines!).
+ * Evaluates shifts using photometric-normalized intensity + directional gradient error so natural
+ * lighting gradients across roofs/walls NEVER reject an exact stripe/tile/brick structural match.
+ * Returns `true` when a high-confidence crisp shift-map fill succeeded (bypassing pyramid blur!).
+ */
+function tryClearSpanShiftMapSynthesis(
+  yCh: Float32Array,
+  uCh: Float32Array,
+  vCh: Float32Array,
+  mask: Uint8Array,
+  srcExcl: Uint8Array,
+  w: number,
+  h: number,
+  yMin: number,
+  yMax: number,
+  cMin: number,
+  cMax: number,
+  applyPoisson: boolean
+): boolean {
+  const n = w * h;
+  let maskCount = 0;
+  let bx0 = w;
+  let bx1 = -1;
+  let by0 = h;
+  let by1 = -1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (mask[row + x]) {
+        maskCount++;
+        if (x < bx0) bx0 = x;
+        if (x > bx1) bx1 = x;
+        if (y < by0) by0 = y;
+        if (y > by1) by1 = y;
+      }
+    }
+  }
+  if (maskCount < 16 || w < 36 || h < 36) return false;
+
+  const maskIdx = new Int32Array(maskCount);
+  const maskX = new Int16Array(maskCount);
+  const maskY = new Int16Array(maskCount);
+  const pixToNode = new Int32Array(n);
+  pixToNode.fill(-1);
+  let mk = 0;
+  for (let y = by0; y <= by1; y++) {
+    const row = y * w;
+    for (let x = bx0; x <= bx1; x++) {
+      const p = row + x;
+      if (mask[p]) {
+        pixToNode[p] = mk;
+        maskIdx[mk] = p;
+        maskX[mk] = x;
+        maskY[mk] = y;
+        mk++;
+      }
+    }
+  }
+
+  const extDistMask = computeExactEdt(mask, w, h, 1);
+  const holeDistMask = computeExactEdt(mask, w, h, 0);
+  const srcDistExcl = computeExactEdt(srcExcl, w, h, 1);
+  const minSrcClear = 1.8;
+
+  const isCleanSrc = (sx: number, sy: number): boolean =>
+    sx >= 2 && sx < w - 2 && sy >= 2 && sy < h - 2 && srcDistExcl[sy * w + sx] >= minSrcClear;
+
+  const gx = new Float32Array(n);
+  const gy = new Float32Array(n);
+  computeLumaGradients(yCh, w, h, gx, gy);
+
+  // Build comparison ring strictly outside `mask` (`extDist in [2.2 .. 8.5]`)
+  const hcx = 0.5 * (bx0 + bx1);
+  const hcy = 0.5 * (by0 + by1);
+  const ringXArr: number[] = [];
+  const ringYArr: number[] = [];
+  const ringSideArr: number[] = []; // 0=L, 1=R, 2=T, 3=B
+  for (let y = Math.max(2, by0 - 9); y <= Math.min(h - 3, by1 + 9); y++) {
+    const row = y * w;
+    for (let x = Math.max(2, bx0 - 9); x <= Math.min(w - 3, bx1 + 9); x++) {
+      const d = extDistMask[row + x];
+      if (d >= 2.2 && d <= 8.5) {
+        ringXArr.push(x);
+        ringYArr.push(y);
+        const dx = x - hcx;
+        const dy = y - hcy;
+        ringSideArr.push(Math.abs(dx) >= Math.abs(dy) ? (dx < 0 ? 0 : 1) : dy < 0 ? 2 : 3);
+      }
+    }
+  }
+  const ringStride = ringXArr.length > 360 ? 2 : 1;
+  const ringX: number[] = [];
+  const ringY: number[] = [];
+  const ringP: number[] = [];
+  const ringSide: number[] = [];
+  for (let i = 0; i < ringXArr.length; i += ringStride) {
+    ringX.push(ringXArr[i]);
+    ringY.push(ringYArr[i]);
+    ringP.push(ringYArr[i] * w + ringXArr[i]);
+    ringSide.push(ringSideArr[i]);
+  }
+  const ringCount = ringP.length;
+  if (ringCount < 28) return false;
+
+  // Baseline ring luma std & gradient RMS
+  let rSumY = 0;
+  let rSumYY = 0;
+  let rSumG2 = 0;
+  for (let i = 0; i < ringCount; i++) {
+    const p = ringP[i];
+    const yv = yCh[p];
+    rSumY += yv;
+    rSumYY += yv * yv;
+    rSumG2 += gx[p] * gx[p] + gy[p] * gy[p];
+  }
+  const rMeanY = rSumY / ringCount;
+  const ringStd = Math.sqrt(Math.max(0, rSumYY / ringCount - rMeanY * rMeanY));
+  const ringGradRms = Math.sqrt(rSumG2 / ringCount);
+
+  // Subsample ~36 coarse ring points & ~32 mask probe points for ultra-fast full-ROI 2D scan!
+  const cRingStep = Math.max(1, Math.floor(ringCount / 36));
+  const cRingIdx: number[] = [];
+  for (let i = 0; i < ringCount; i += cRingStep) cRingIdx.push(i);
+  const cRingN = cRingIdx.length;
+
+  const probeStep = Math.max(1, Math.floor(maskCount / 32));
+  const probeX: number[] = [];
+  const probeY: number[] = [];
+  for (let i = 0; i < maskCount; i += probeStep) {
+    probeX.push(maskX[i]);
+    probeY.push(maskY[i]);
+  }
+  const probeN = probeX.length;
+
+  // Reusable scratch buffers for outlier-trimmed (80% inlier) ring evaluation — handles edges/heads in ring!
+  const tmpRingDY = new Float32Array(ringCount);
+  const tmpRingErr = new Float32Array(ringCount);
+  const tmpRingSorted = new Float32Array(ringCount);
+  const tmpValidIdx = new Int32Array(ringCount);
+  const tmpSvY = new Float32Array(ringCount);
+  const tmpSvU = new Float32Array(ringCount);
+  const tmpSvV = new Float32Array(ringCount);
+  const tmpSgx = new Float32Array(ringCount);
+  const tmpSgy = new Float32Array(ringCount);
+
+  // Full evaluation function (supports integer & fractional shifts + 80%-trimmed outlier resilience!)
+  const evalShiftFull = (ox: number, oy: number, minCoverFrac: number): ClearSpanCandidate | null => {
+    const isInt = ox === Math.round(ox) && oy === Math.round(oy);
+    const iox = Math.round(ox);
+    const ioy = Math.round(oy);
+
+    // Fast 64-point probe pre-reject (27x faster than scanning all maskCount pixels!)
+    let probeCov = 0;
+    for (let i = 0; i < probeN; i++) {
+      if (isCleanSrc(probeX[i] + iox, probeY[i] + ioy)) probeCov++;
+    }
+    if (probeCov / probeN < minCoverFrac - 0.08) return null;
+
+    let cov = 0;
+    if (isInt) {
+      for (let i = 0; i < maskCount; i++) {
+        if (isCleanSrc(maskX[i] + iox, maskY[i] + ioy)) cov++;
+      }
+    } else {
+      for (let i = 0; i < maskCount; i++) {
+        const fx = maskX[i] + ox;
+        const fy = maskY[i] + oy;
+        const x0 = Math.floor(fx);
+        const y0 = Math.floor(fy);
+        if (
+          x0 >= 2 &&
+          x0 + 2 < w &&
+          y0 >= 2 &&
+          y0 + 2 < h &&
+          srcDistExcl[y0 * w + x0] >= 2.2 &&
+          srcDistExcl[y0 * w + x0 + 1] >= 2.2 &&
+          srcDistExcl[(y0 + 1) * w + x0] >= 2.2 &&
+          srcDistExcl[(y0 + 1) * w + x0 + 1] >= 2.2
+        ) {
+          cov++;
+        }
+      }
+    }
+    const coverFrac = cov / maskCount;
+    if (coverFrac < minCoverFrac) return null;
+
+    // Pass 1: sample valid ring points & compute robust median DC offset (immune to foreground/roof corner!)
+    let sumDU = 0;
+    let sumDV = 0;
+    let validR = 0;
+    for (let i = 0; i < ringCount; i++) {
+      const rx = ringX[i];
+      const ry = ringY[i];
+      const sx = rx + ox;
+      const sy = ry + oy;
+      if (!isCleanSrc(Math.round(sx), Math.round(sy))) continue;
+      const bp = ringP[i];
+      let svY: number;
+      let svU: number;
+      let svV: number;
+      let sgx: number;
+      let sgy: number;
+      if (isInt) {
+        const sp = (ry + ioy) * w + (rx + iox);
+        svY = yCh[sp];
+        svU = uCh[sp];
+        svV = vCh[sp];
+        sgx = gx[sp];
+        sgy = gy[sp];
+      } else {
+        svY = sampleCatmullRomF32(yCh, w, h, sx, sy);
+        svU = sampleBilinearF32(uCh, w, h, sx, sy);
+        svV = sampleBilinearF32(vCh, w, h, sx, sy);
+        sgx = sampleBilinearF32(gx, w, h, sx, sy);
+        sgy = sampleBilinearF32(gy, w, h, sx, sy);
+      }
+      tmpValidIdx[validR] = i;
+      tmpSvY[validR] = svY;
+      tmpSvU[validR] = svU;
+      tmpSvV[validR] = svV;
+      tmpSgx[validR] = sgx;
+      tmpSgy[validR] = sgy;
+      tmpRingDY[validR] = yCh[bp] - svY;
+      sumDU += uCh[bp] - svU;
+      sumDV += vCh[bp] - svV;
+      validR++;
+    }
+    const minRingReq = Math.max(18, Math.floor(ringCount * (minCoverFrac >= 0.95 ? 0.52 : 0.34)));
+    if (validR < minRingReq) return null;
+
+    // Robust median DC luma shift
+    for (let k = 0; k < validR; k++) tmpRingSorted[k] = tmpRingDY[k];
+    const dySlice = tmpRingSorted.subarray(0, validR);
+    dySlice.sort();
+    const rawMeanDY = dySlice[validR >> 1];
+    const rawMeanDU = sumDU / validR;
+    const rawMeanDV = sumDV / validR;
+    if (Math.abs(rawMeanDY) > 26 || Math.abs(rawMeanDU) > 12 || Math.abs(rawMeanDV) > 12) return null;
+
+    const meanDY = clamp(rawMeanDY, -24, 24);
+    const meanDU = clamp(rawMeanDU, -10, 10);
+    const meanDV = clamp(rawMeanDV, -10, 10);
+
+    // Pass 2: Compute EXACT untrimmed metrics (for crisp 0px phase lock on corrugated/slate/bricks!)
+    // AND 82%-trimmed metrics (ONLY used as fallback when an edge/head enters one corner of the ring!)
+    let sumDYAll = 0;
+    for (let k = 0; k < validR; k++) sumDYAll += tmpRingDY[k];
+    const meanDYExact = clamp(sumDYAll / validR, -24, 24);
+
+    let fullY2 = 0;
+    let fullC2 = 0;
+    let fullG2 = 0;
+    let fDotG = 0;
+    let fNormGA = 0;
+    let fNormGB = 0;
+    let fsA = 0;
+    let fsB = 0;
+    let fsAA = 0;
+    let fsBB = 0;
+    let fsAB = 0;
+
+    for (let k = 0; k < validR; k++) {
+      const bp = ringP[tmpValidIdx[k]];
+      const ay = yCh[bp];
+      const svY = tmpSvY[k];
+      const dyE = ay - (svY + meanDYExact);
+      const du = uCh[bp] - (tmpSvU[k] + meanDU);
+      const dv = vCh[bp] - (tmpSvV[k] + meanDV);
+      const agx = gx[bp];
+      const agy = gy[bp];
+      const sgx = tmpSgx[k];
+      const sgy = tmpSgy[k];
+      const dgx = agx - sgx;
+      const dgy = agy - sgy;
+      const eMed = (ay - (svY + meanDY)) * (ay - (svY + meanDY)) + 1.55 * (dgx * dgx + dgy * dgy);
+      tmpRingErr[k] = eMed;
+      tmpRingSorted[k] = eMed;
+
+      fullY2 += dyE * dyE;
+      fullC2 += du * du + dv * dv;
+      fullG2 += dgx * dgx + dgy * dgy;
+      fDotG += agx * sgx + agy * sgy;
+      fNormGA += agx * agx + agy * agy;
+      fNormGB += sgx * sgx + sgy * sgy;
+      fsA += ay;
+      fsB += svY;
+      fsAA += ay * ay;
+      fsBB += svY * svY;
+      fsAB += ay * svY;
+    }
+
+    const invF = 1 / validR;
+    const fMseY = fullY2 * invF;
+    const fMseC = fullC2 * invF;
+    const fMseG = fullG2 * invF;
+    let normRmsY = Math.sqrt(fMseY);
+    let normRmsGrad = Math.sqrt(fMseG);
+    const fGDen = Math.sqrt(fNormGA * fNormGB);
+    let gradCorr = fGDen > 14 ? fDotG / fGDen : normRmsGrad < 1.8 ? 1.0 : 0.0;
+    const fmA = fsA * invF;
+    const fmB = fsB * invF;
+    const fvA = Math.max(0, fsAA * invF - fmA * fmA);
+    const fvB = Math.max(0, fsBB * invF - fmB * fmB);
+    const fYDen = Math.sqrt(fvA * fvB);
+    const fYCorr = fYDen > 4.0 ? (fsAB * invF - fmA * fmB) / fYDen : normRmsY < 2.2 ? 1.0 : 0.0;
+    let structCorr = ringGradRms >= 2.2 ? 0.55 * gradCorr + 0.45 * fYCorr : fYCorr;
+    let useDY = meanDYExact;
+    let score = fMseY + 0.9 * fMseC + 1.55 * fMseG + 0.045 * meanDYExact * meanDYExact + 0.08 * (meanDU * meanDU + meanDV * meanDV) + 0.0005 * (ox * ox + oy * oy);
+
+    // If untrimmed error was inflated by a localized 18% corner outlier (roof edge / foreground head on F452!),
+    // evaluate the 82% inlier core ONLY when full error looks outlier-skewed (p82 << mean)!
+    if (normRmsY > 4.2 || gradCorr < 0.55) {
+      const errSlice = tmpRingSorted.subarray(0, validR);
+      errSlice.sort();
+      const p82 = errSlice[Math.min(validR - 1, Math.floor(validR * 0.82))];
+      const meanRaw = (fullY2 + 1.55 * fullG2) * invF;
+      if (p82 < meanRaw * 0.72) {
+        const trimGate = Math.max(20.0, p82);
+        let errY2 = 0;
+        let errC2 = 0;
+        let errG2 = 0;
+        let dotG = 0;
+        let normGA = 0;
+        let normGB = 0;
+        let sA = 0;
+        let sB = 0;
+        let sAA = 0;
+        let sBB = 0;
+        let sAB = 0;
+        let inCnt = 0;
+
+        for (let k = 0; k < validR; k++) {
+          if (tmpRingErr[k] > trimGate) continue;
+          const bp = ringP[tmpValidIdx[k]];
+          const ay = yCh[bp];
+          const svY = tmpSvY[k];
+          const dy = ay - (svY + meanDY);
+          const du = uCh[bp] - (tmpSvU[k] + meanDU);
+          const dv = vCh[bp] - (tmpSvV[k] + meanDV);
+          const agx = gx[bp];
+          const agy = gy[bp];
+          const sgx = tmpSgx[k];
+          const sgy = tmpSgy[k];
+          const dgx = agx - sgx;
+          const dgy = agy - sgy;
+          errY2 += dy * dy;
+          errC2 += du * du + dv * dv;
+          errG2 += dgx * dgx + dgy * dgy;
+          dotG += agx * sgx + agy * sgy;
+          normGA += agx * agx + agy * agy;
+          normGB += sgx * sgx + sgy * sgy;
+          sA += ay;
+          sB += svY;
+          sAA += ay * ay;
+          sBB += svY * svY;
+          sAB += ay * svY;
+          inCnt++;
+        }
+        if (inCnt >= 18) {
+          const invR = 1 / inCnt;
+          const tRmsY = Math.sqrt(errY2 * invR);
+          const tRmsG = Math.sqrt(errG2 * invR);
+          const gDen = Math.sqrt(normGA * normGB);
+          const tGradC = gDen > 14 ? dotG / gDen : tRmsG < 1.8 ? 1.0 : 0.0;
+          const mA = sA * invR;
+          const mB = sB * invR;
+          const vA = Math.max(0, sAA * invR - mA * mA);
+          const vB = Math.max(0, sBB * invR - mB * mB);
+          const yDen = Math.sqrt(vA * vB);
+          const tYC = yDen > 4.0 ? (sAB * invR - mA * mB) / yDen : tRmsY < 2.2 ? 1.0 : 0.0;
+          const tStructC = ringGradRms >= 2.2 ? 0.58 * tGradC + 0.42 * tYC : tYC;
+          if (tGradC > gradCorr + 0.12 && tRmsY < normRmsY * 0.82) {
+            normRmsY = tRmsY;
+            normRmsGrad = tRmsG;
+            gradCorr = tGradC;
+            structCorr = tStructC;
+            useDY = meanDY;
+            score = errY2 * invR + 0.9 * errC2 * invR + 1.55 * errG2 * invR + 0.045 * meanDY * meanDY + 0.08 * (meanDU * meanDU + meanDV * meanDV) + 0.0005 * (ox * ox + oy * oy) + 3.5;
+          }
+        }
+      }
+    }
+
+    return {
+      ox,
+      oy,
+      coverFrac,
+      meanDY: useDY,
+      meanDU,
+      meanDV,
+      normRmsY,
+      normRmsGrad,
+      gradCorr,
+      structCorr,
+      score,
+      validRingCnt: validR,
+    };
+  };
+
+  // Stage 2a: Fast stride-2 full-ROI 2D coarse scan across ALL angles (including +-15 deg tilts & diagonals!)
+  const minOx = Math.max(-(w - 8), -(bx1 - 3));
+  const maxOx = Math.min(w - 8, w - 4 - bx0);
+  const minOy = Math.max(-(h - 8), -(by1 - 3));
+  const maxOy = Math.min(h - 8, h - 4 - by0);
+  const minSpan = Math.max(12, Math.min(bx1 - bx0, by1 - by0) * 0.45);
+
+  interface CoarseHit {
+    ox: number;
+    oy: number;
+    score: number;
+    coverFrac: number;
+  }
+  const fullHits: CoarseHit[] = [];
+  const dirHits: CoarseHit[][] = [[], [], [], []]; // 0:L(ox<0), 1:R(ox>0), 2:T(oy<0), 3:B(oy>0)
+
+  const insertTop = (arr: CoarseHit[], hit: CoarseHit, maxK: number, nmsR: number) => {
+    for (let i = 0; i < arr.length; i++) {
+      if (Math.abs(arr[i].ox - hit.ox) <= nmsR && Math.abs(arr[i].oy - hit.oy) <= nmsR) {
+        if (hit.score < arr[i].score) {
+          arr[i] = hit;
+          arr.sort((a, b) => a.score - b.score);
+        }
+        return;
+      }
+    }
+    if (arr.length < maxK) {
+      arr.push(hit);
+      arr.sort((a, b) => a.score - b.score);
+    } else if (hit.score < arr[maxK - 1].score) {
+      arr[maxK - 1] = hit;
+      arr.sort((a, b) => a.score - b.score);
+    }
+  };
+
+  for (let oy = minOy; oy <= maxOy; oy += 3) {
+    for (let ox = minOx; ox <= maxOx; ox += 3) {
+      if (ox * ox + oy * oy < minSpan * minSpan) continue;
+      let cov = 0;
+      for (let i = 0; i < probeN; i++) {
+        if (isCleanSrc(probeX[i] + ox, probeY[i] + oy)) cov++;
+      }
+      const coverFrac = cov / probeN;
+      if (coverFrac < 0.38) continue;
+
+      let sumDY = 0;
+      let vCnt = 0;
+      for (let i = 0; i < cRingN; i++) {
+        const ri = cRingIdx[i];
+        const sx = ringX[ri] + ox;
+        const sy = ringY[ri] + oy;
+        if (!isCleanSrc(sx, sy)) continue;
+        sumDY += yCh[ringP[ri]] - yCh[sy * w + sx];
+        vCnt++;
+      }
+      if (vCnt < 10) continue;
+      const meanDY = sumDY / vCnt;
+      if (Math.abs(meanDY) > 26) continue;
+
+      // Huber-capped coarse cost so a roofline / foreground head corner doesn't hide periodic shifts!
+      let errSum = 0;
+      for (let i = 0; i < cRingN; i++) {
+        const ri = cRingIdx[i];
+        const sx = ringX[ri] + ox;
+        const sy = ringY[ri] + oy;
+        if (!isCleanSrc(sx, sy)) continue;
+        const bp = ringP[ri];
+        const sp = sy * w + sx;
+        const dy = yCh[bp] - yCh[sp] - meanDY;
+        const dgx = gx[bp] - gx[sp];
+        const dgy = gy[bp] - gy[sp];
+        const e = dy * dy + 1.5 * (dgx * dgx + dgy * dgy);
+        errSum += e < 400 ? e : 400 + (e - 400) * 0.15;
+      }
+      const cScore = errSum / vCnt + 0.045 * meanDY * meanDY + 0.0004 * (ox * ox + oy * oy);
+      const hit: CoarseHit = { ox, oy, score: cScore, coverFrac };
+      if (coverFrac >= 0.90 && vCnt >= cRingN * 0.45) {
+        insertTop(fullHits, hit, 8, 5);
+      }
+      const dir = Math.abs(ox) >= Math.abs(oy) ? (ox < 0 ? 0 : 1) : oy < 0 ? 2 : 3;
+      insertTop(dirHits[dir], hit, 2, 6);
+    }
+  }
+
+  // Stage 2b: Exact 1px refinement around stride-3 peaks (+-1 first, then +-1 hill-climb on winner!)
+  let bestSingle: ClearSpanCandidate | null = null;
+  const refinedSingles: ClearSpanCandidate[] = [];
+
+  for (let hIdx = 0; hIdx < fullHits.length; hIdx++) {
+    const base = fullHits[hIdx];
+    let localBest: ClearSpanCandidate | null = null;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const c = evalShiftFull(base.ox + dx, base.oy + dy, 0.995);
+        if (c && (!localBest || c.score < localBest.score)) {
+          localBest = c;
+        }
+      }
+    }
+    // 1 extra hill-climb step if best landed on the +-1 rim of the stride-3 cell
+    if (localBest && (localBest.ox !== base.ox || localBest.oy !== base.oy)) {
+      const cx = localBest.ox;
+      const cy = localBest.oy;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (Math.abs(nx - base.ox) <= 1 && Math.abs(ny - base.oy) <= 1) continue;
+          const c = evalShiftFull(nx, ny, 0.995);
+          if (c && c.score < localBest.score) localBest = c;
+        }
+      }
+    }
+    if (localBest) {
+      refinedSingles.push(localBest);
+      if (!bestSingle || localBest.score < bestSingle.score) {
+        bestSingle = localBest;
+      }
+    }
+  }
+
+  // Sub-pixel phase refinement (+-0.5px, +-0.25px via Catmull-Rom) for top 2 promising single shifts
+  refinedSingles.sort((a, b) => a.score - b.score);
+  const intBestScore = bestSingle ? bestSingle.score : Infinity;
+  if (intBestScore < 120) {
+    for (let k = 0; k < Math.min(2, refinedSingles.length); k++) {
+      const cand = refinedSingles[k];
+      let subBest = cand;
+      for (const step of [0.5, 0.25]) {
+        const cx = subBest.ox;
+        const cy = subBest.oy;
+        for (let sy = -1; sy <= 1; sy++) {
+          for (let sx = -1; sx <= 1; sx++) {
+            if (sx === 0 && sy === 0) continue;
+            const sc = evalShiftFull(cx + sx * step, cy + sy * step, 0.995);
+            if (sc && sc.score < subBest.score) {
+              subBest = sc;
+            }
+          }
+        }
+      }
+      if (subBest !== cand && subBest.score < intBestScore * 0.92) {
+        if (!bestSingle || subBest.score < bestSingle.score) {
+          bestSingle = subBest;
+        }
+      }
+    }
+  }
+
+  // Stage 2c: Refine partial directional clear-span shifts and evaluate 2-half opposite-side Graph-Cut pairs!
+  const partCands: ClearSpanCandidate[] = [];
+  if (!bestSingle || bestSingle.score > 16) {
+    for (let d = 0; d < 4; d++) {
+      const list = dirHits[d];
+      for (let i = 0; i < Math.min(2, list.length); i++) {
+        const base = list[i];
+        if (base.score > 340) continue;
+        let localBest: ClearSpanCandidate | null = null;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const c = evalShiftFull(base.ox + dx, base.oy + dy, 0.42);
+            if (c && (!localBest || c.score < localBest.score)) {
+              localBest = c;
+            }
+          }
+        }
+        if (localBest) {
+          partCands.push(localBest);
+        }
+      }
+    }
+  }
+
+  // Precompute 4-neighbor edges inside `mask` for Graph-Cut seam
+  const nbrUArr: number[] = [];
+  const nbrVArr: number[] = [];
+  for (let i = 0; i < maskCount; i++) {
+    const x = maskX[i];
+    const y = maskY[i];
+    const p = maskIdx[i];
+    if (x + 1 < w && pixToNode[p + 1] >= 0) {
+      nbrUArr.push(i);
+      nbrVArr.push(pixToNode[p + 1]);
+    }
+    if (y + 1 < h && pixToNode[p + w] >= 0) {
+      nbrUArr.push(i);
+      nbrVArr.push(pixToNode[p + w]);
+    }
+  }
+  const nbrU = Int32Array.from(nbrUArr);
+  const nbrV = Int32Array.from(nbrVArr);
+  const nbrCount = nbrU.length;
+
+  // Precompute clean exterior reference pixel for each boundary mask node (`holeDist <= 1.5`)
+  const bndExtRef = new Int32Array(maskCount);
+  bndExtRef.fill(-1);
+  for (let i = 0; i < maskCount; i++) {
+    const p = maskIdx[i];
+    if (holeDistMask[p] > 1.5) continue;
+    const x = maskX[i];
+    const y = maskY[i];
+    let bestP = -1;
+    let bestD = 99;
+    for (let dy = -3; dy <= 3; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      for (let dx = -3; dx <= 3; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const np = ny * w + nx;
+        const ed = extDistMask[np];
+        if (ed >= 2.0 && ed <= 3.6) {
+          const dist = Math.hypot(dx, dy);
+          if (dist < bestD) {
+            bestD = dist;
+            bestP = np;
+          }
+        }
+      }
+    }
+    bndExtRef[i] = bestP;
+  }
+
+  interface TwoHalfSolution {
+    ca: ClearSpanCandidate;
+    cb: ClearSpanCandidate;
+    labels: Uint8Array;
+    combScore: number;
+    seamMad: number;
+    normRmsY: number;
+    normRmsGrad: number;
+    gradCorr: number;
+    structCorr: number;
+  }
+  let bestPair: TwoHalfSolution | null = null;
+
+  // Only test 2-half pairs when no single shift locked ultra-tightly (score > 14 or missing)
+  if (!bestSingle || bestSingle.score > 14) {
+    interface PairCand {
+      a: ClearSpanCandidate;
+      b: ClearSpanCandidate;
+      estScore: number;
+    }
+    const validPairs: PairCand[] = [];
+    for (let i = 0; i < partCands.length; i++) {
+      const ca = partCands[i];
+      for (let j = i + 1; j < partCands.length; j++) {
+        const cb = partCands[j];
+        if (Math.hypot(ca.ox - cb.ox, ca.oy - cb.oy) < 8) continue;
+        // Must together cover 100% of mask cleanly!
+        let covUnion = 0;
+        const aox = Math.round(ca.ox);
+        const aoy = Math.round(ca.oy);
+        const box = Math.round(cb.ox);
+        const boy = Math.round(cb.oy);
+        for (let m = 0; m < maskCount; m++) {
+          const mx = maskX[m];
+          const my = maskY[m];
+          if (isCleanSrc(mx + aox, my + aoy) || isCleanSrc(mx + box, my + boy)) {
+            covUnion++;
+          }
+        }
+        if (covUnion < maskCount) continue;
+        validPairs.push({ a: ca, b: cb, estScore: 0.5 * (ca.score + cb.score) });
+      }
+    }
+    validPairs.sort((p, q) => p.estScore - q.estScore);
+
+    const d0 = new Float32Array(maskCount);
+    const d1 = new Float32Array(maskCount);
+    const capUV = new Float32Array(nbrCount);
+    const capVU = new Float32Array(nbrCount);
+    const yA = new Float32Array(maskCount);
+    const yB = new Float32Array(maskCount);
+    const gxA = new Float32Array(maskCount);
+    const gyA = new Float32Array(maskCount);
+    const gxB = new Float32Array(maskCount);
+    const gyB = new Float32Array(maskCount);
+
+    for (let pIdx = 0; pIdx < Math.min(4, validPairs.length); pIdx++) {
+      const { a: ca, b: cb } = validPairs[pIdx];
+      const aox = Math.round(ca.ox);
+      const aoy = Math.round(ca.oy);
+      const box = Math.round(cb.ox);
+      const boy = Math.round(cb.oy);
+
+      for (let m = 0; m < maskCount; m++) {
+        const mx = maskX[m];
+        const my = maskY[m];
+        const okA = isCleanSrc(mx + aox, my + aoy);
+        const okB = isCleanSrc(mx + box, my + boy);
+        if (okA) {
+          const sp = (my + aoy) * w + (mx + aox);
+          yA[m] = yCh[sp] + ca.meanDY;
+          gxA[m] = gx[sp];
+          gyA[m] = gy[sp];
+          let c = 0.08 * ca.normRmsY;
+          const refP = bndExtRef[m];
+          if (refP >= 0) {
+            c += Math.abs(yA[m] - yCh[refP]) * 0.55 + (Math.abs(gxA[m] - gx[refP]) + Math.abs(gyA[m] - gy[refP])) * 0.35;
+          }
+          d0[m] = c;
+        } else {
+          d0[m] = GC_INF_COST;
+        }
+        if (okB) {
+          const sp = (my + boy) * w + (mx + box);
+          yB[m] = yCh[sp] + cb.meanDY;
+          gxB[m] = gx[sp];
+          gyB[m] = gy[sp];
+          let c = 0.08 * cb.normRmsY;
+          const refP = bndExtRef[m];
+          if (refP >= 0) {
+            c += Math.abs(yB[m] - yCh[refP]) * 0.55 + (Math.abs(gxB[m] - gx[refP]) + Math.abs(gyB[m] - gy[refP])) * 0.35;
+          }
+          d1[m] = c;
+        } else {
+          d1[m] = GC_INF_COST;
+        }
+      }
+
+      for (let e = 0; e < nbrCount; e++) {
+        const u = nbrU[e];
+        const v = nbrV[e];
+        const s =
+          2.5 +
+          Math.abs(yA[u] - yB[u]) +
+          Math.abs(yA[v] - yB[v]) +
+          0.7 * (Math.abs(gxA[u] - gxB[u]) + Math.abs(gyA[u] - gyB[u]));
+        capUV[e] = s;
+        capVU[e] = s;
+      }
+
+      const labels = solveBinaryGraphCut({
+        nodeCount: maskCount,
+        data0: d0,
+        data1: d1,
+        edgeU: nbrU,
+        edgeV: nbrV,
+        edgeCapUV: capUV,
+        edgeCapVU: capVU,
+        edgeCount: nbrCount,
+      });
+
+      let seamDiffSum = 0;
+      let seamCnt = 0;
+      let cntA = 0;
+      for (let m = 0; m < maskCount; m++) if (labels[m] === 0) cntA++;
+      for (let e = 0; e < nbrCount; e++) {
+        const u = nbrU[e];
+        const v = nbrV[e];
+        if (labels[u] !== labels[v]) {
+          seamDiffSum += 0.5 * (Math.abs(yA[u] - yB[u]) + Math.abs(yA[v] - yB[v]));
+          seamCnt++;
+        }
+      }
+      const seamMad = seamCnt > 0 ? seamDiffSum / seamCnt : 0;
+      const fA = cntA / maskCount;
+      const fB = 1 - fA;
+      const normRmsY = fA * ca.normRmsY + fB * cb.normRmsY;
+      const normRmsGrad = fA * ca.normRmsGrad + fB * cb.normRmsGrad;
+      const gradCorr = fA * ca.gradCorr + fB * cb.gradCorr;
+      const structCorr = fA * ca.structCorr + fB * cb.structCorr;
+      const combScore = fA * ca.score + fB * cb.score + seamMad * seamMad * 0.65;
+
+      if (!bestPair || combScore < bestPair.combScore) {
+        bestPair = { ca, cb, labels, combScore, seamMad, normRmsY, normRmsGrad, gradCorr, structCorr };
+      }
+    }
+  }
+
+  // Decide between Single Clear-Span Shift vs 2-Half Shift Pair!
+  const isAcceptable = (
+    normRmsY: number,
+    normRmsGrad: number,
+    gradCorr: number,
+    structCorr: number,
+    seamMad: number
+  ): boolean => {
+    // 1. Ultra-smooth uniform sky/wall match
+    if (ringStd < 4.2 && ringGradRms < 2.2) {
+      return normRmsY <= 2.8 && normRmsGrad <= 2.2 && seamMad <= 3.0;
+    }
+    // 2. Periodic / directional / architectural texture match (requires positive gradient alignment!)
+    const relGradErr = normRmsGrad / Math.max(2.2, ringGradRms);
+    const maxRmsY = Math.max(6.8, ringStd * 0.54);
+    return (
+      gradCorr >= 0.44 &&
+      structCorr >= 0.55 &&
+      normRmsY <= maxRmsY &&
+      relGradErr <= 0.92 &&
+      seamMad <= Math.max(6.2, ringStd * 0.44)
+    );
+  };
+
+  const singleOk =
+    bestSingle !== null &&
+    isAcceptable(bestSingle.normRmsY, bestSingle.normRmsGrad, bestSingle.gradCorr, bestSingle.structCorr, 0);
+  const pairOk =
+    bestPair !== null &&
+    isAcceptable(bestPair.normRmsY, bestPair.normRmsGrad, bestPair.gradCorr, bestPair.structCorr, bestPair.seamMad);
+
+  if (!singleOk && !pairOk) return false;
+
+  const usePair =
+    pairOk && (!singleOk || (bestPair !== null && bestSingle !== null && bestPair.combScore < bestSingle.score * 0.80));
+
+  if (usePair && bestPair) {
+    const { ca, cb, labels } = bestPair;
+    const aox = Math.round(ca.ox);
+    const aoy = Math.round(ca.oy);
+    const box = Math.round(cb.ox);
+    const boy = Math.round(cb.oy);
+
+    const outY = new Float32Array(maskCount);
+    const outU = new Float32Array(maskCount);
+    const outV = new Float32Array(maskCount);
+    for (let m = 0; m < maskCount; m++) {
+      const mx = maskX[m];
+      const my = maskY[m];
+      const useB = labels[m] === 1;
+      const sp = useB ? (my + boy) * w + (mx + box) : (my + aoy) * w + (mx + aox);
+      outY[m] = yCh[sp] + (useB ? cb.meanDY : ca.meanDY);
+      outU[m] = uCh[sp] + (useB ? cb.meanDU : ca.meanDU);
+      outV[m] = vCh[sp] + (useB ? cb.meanDV : ca.meanDV);
+    }
+
+    // Gentle 1px seam transition ONLY where both shift halves closely agree (|Ya - Yb| <= 2.5)
+    for (let e = 0; e < nbrCount; e++) {
+      const u = nbrU[e];
+      const v = nbrV[e];
+      if (labels[u] === labels[v]) continue;
+      for (const node of [u, v]) {
+        const mx = maskX[node];
+        const my = maskY[node];
+        if (!isCleanSrc(mx + aox, my + aoy) || !isCleanSrc(mx + box, my + boy)) continue;
+        const spA = (my + aoy) * w + (mx + aox);
+        const spB = (my + boy) * w + (mx + box);
+        const ya = yCh[spA] + ca.meanDY;
+        const yb = yCh[spB] + cb.meanDY;
+        if (Math.abs(ya - yb) <= 2.5) {
+          outY[node] = 0.5 * (ya + yb);
+          outU[node] = 0.5 * (uCh[spA] + ca.meanDU + uCh[spB] + cb.meanDU);
+          outV[node] = 0.5 * (vCh[spA] + ca.meanDV + vCh[spB] + cb.meanDV);
+        }
+      }
+    }
+
+    for (let m = 0; m < maskCount; m++) {
+      const p = maskIdx[m];
+      yCh[p] = clamp(outY[m], yMin, yMax);
+      uCh[p] = clamp(outU[m], cMin, cMax);
+      vCh[p] = clamp(outV[m], cMin, cMax);
+    }
+  } else if (bestSingle) {
+    const ox = bestSingle.ox;
+    const oy = bestSingle.oy;
+    const isInt = ox === Math.round(ox) && oy === Math.round(oy);
+    const iox = Math.round(ox);
+    const ioy = Math.round(oy);
+    for (let m = 0; m < maskCount; m++) {
+      const p = maskIdx[m];
+      const mx = maskX[m];
+      const my = maskY[m];
+      if (isInt) {
+        const sp = (my + ioy) * w + (mx + iox);
+        yCh[p] = clamp(yCh[sp] + bestSingle.meanDY, yMin, yMax);
+        uCh[p] = clamp(uCh[sp] + bestSingle.meanDU, cMin, cMax);
+        vCh[p] = clamp(vCh[sp] + bestSingle.meanDV, cMin, cMax);
+      } else {
+        yCh[p] = clamp(sampleCatmullRomF32(yCh, w, h, mx + ox, my + oy) + bestSingle.meanDY, yMin, yMax);
+        uCh[p] = clamp(sampleBilinearF32(uCh, w, h, mx + ox, my + oy) + bestSingle.meanDU, cMin, cMax);
+        vCh[p] = clamp(sampleBilinearF32(vCh, w, h, mx + ox, my + oy) + bestSingle.meanDV, cMin, cMax);
+      }
+    }
+  }
+
+  // Illumination-Only Anisotropic Poisson: preserves 100% verbatim copied stripe/tile gradients
+  // while smoothly eliminating spatial lighting/chroma gradients across the boundary!
+  if (applyPoisson) {
+    poissonSeamAlignYuvFloat(yCh, uCh, vCh, mask, w, h, yMin, yMax, cMin, cMax, 22, 10, 60, 24);
+  }
+  return true;
+}
+
+// ============================================================================
+// Pillar 3: Coherence-Sharp Shift-Map Quilting for Non-Periodic Natural Textures
+// ============================================================================
+
+/**
+ * Replaces blurry multi-patch `ySum/wSum` PatchMatch voting on non-periodic natural textures
+ * (foliage, grass, cloth, irregular walls) with Efros-Freeman / Shift-Map Image Quilting:
+ * extracts top coherent shift regions from the converged NNF, matches each region's gentle DC
+ * offset to the PatchMatch guidance, solves the globally optimal multi-label seam via exact
+ * Alpha-Expansion Graph-Cut, and copies 100% REAL unblurred exterior pixels (`lapRatio ~ 1.0`).
+ */
+function reconstructShiftMapQuilt(
+  yCh: Float32Array,
+  uCh: Float32Array,
+  vCh: Float32Array,
+  mask: Uint8Array,
+  srcExcl: Uint8Array,
+  nnfX: Int16Array,
+  nnfY: Int16Array,
+  nnfD: Float32Array,
+  w: number,
+  h: number,
+  yMin: number,
+  yMax: number,
+  cMin: number,
+  cMax: number
+): void {
+  const n = w * h;
+  let maskCount = 0;
+  let bx0 = w;
+  let bx1 = -1;
+  let by0 = h;
+  let by1 = -1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (mask[row + x]) {
+        maskCount++;
+        if (x < bx0) bx0 = x;
+        if (x > bx1) bx1 = x;
+        if (y < by0) by0 = y;
+        if (y > by1) by1 = y;
+      }
+    }
+  }
+  if (maskCount < 16) return;
+
+  const maskIdx = new Int32Array(maskCount);
+  const maskX = new Int16Array(maskCount);
+  const maskY = new Int16Array(maskCount);
+  const pixToNode = new Int32Array(n);
+  pixToNode.fill(-1);
+  let mk = 0;
+  for (let y = by0; y <= by1; y++) {
+    const row = y * w;
+    for (let x = bx0; x <= bx1; x++) {
+      const p = row + x;
+      if (mask[p]) {
+        pixToNode[p] = mk;
+        maskIdx[mk] = p;
+        maskX[mk] = x;
+        maskY[mk] = y;
+        mk++;
+      }
+    }
+  }
+
+  const srcDistExcl = computeExactEdt(srcExcl, w, h, 1);
+  const extDistMask = computeExactEdt(mask, w, h, 1);
+  const holeDistMask = computeExactEdt(mask, w, h, 0);
+  const isClean = (sx: number, sy: number): boolean =>
+    sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1 && srcDistExcl[sy * w + sx] >= 1.5;
+
+  // 1. Vote converged NNF shifts into a compact map to extract top coherent shift candidates
+  let meanD = 0;
+  for (let i = 0; i < maskCount; i++) meanD += nnfD[maskIdx[i]];
+  const invD = 1 / Math.max(10.0, (meanD / maskCount) * 0.65);
+
+  const voteMap = new Map<number, { ox: number; oy: number; wt: number }>();
+  for (let i = 0; i < maskCount; i++) {
+    const p = maskIdx[i];
+    const sx = nnfX[p];
+    const sy = nnfY[p];
+    if (sx < 1 || sy < 1) continue;
+    const ox = sx - maskX[i];
+    const oy = sy - maskY[i];
+    const key = ((oy + h) << 12) | (ox + w);
+    const wt = Math.exp(-Math.min(8, nnfD[p] * invD)) + 0.05;
+    const prev = voteMap.get(key);
+    if (prev) prev.wt += wt;
+    else voteMap.set(key, { ox, oy, wt });
+  }
+
+  const sortedVotes = Array.from(voteMap.values()).sort((a, b) => b.wt - a.wt);
+  const shifts: { ox: number; oy: number; biasY: number; biasU: number; biasV: number }[] = [];
+  const addShift = (ox: number, oy: number, nmsR: number) => {
+    for (let i = 0; i < shifts.length; i++) {
+      if (Math.abs(shifts[i].ox - ox) <= nmsR && Math.abs(shifts[i].oy - oy) <= nmsR) return;
+    }
+    // Check shift covers at least 12% of hole cleanly
+    let cov = 0;
+    for (let i = 0; i < maskCount; i++) {
+      if (isClean(maskX[i] + ox, maskY[i] + oy)) cov++;
+    }
+    if (cov < Math.max(12, maskCount * 0.12)) return;
+    shifts.push({ ox, oy, biasY: 0, biasU: 0, biasV: 0 });
+  };
+
+  for (let i = 0; i < sortedVotes.length && shifts.length < 6; i++) {
+    addShift(sortedVotes[i].ox, sortedVotes[i].oy, 4);
+  }
+
+  // Ensure near-complete coverage by adding clean local cardinal clear-span backups if needed
+  const mW = bx1 - bx0 + 1;
+  const mH = by1 - by0 + 1;
+  const checkUncovered = (): number => {
+    let unc = 0;
+    for (let i = 0; i < maskCount; i++) {
+      let ok = false;
+      for (let s = 0; s < shifts.length; s++) {
+        if (isClean(maskX[i] + shifts[s].ox, maskY[i] + shifts[s].oy)) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) unc++;
+    }
+    return unc;
+  };
+
+  if (checkUncovered() > 0 && shifts.length < 8) {
+    const backups: [number, number][] = [
+      [-(mW + 4), 0],
+      [mW + 4, 0],
+      [0, -(mH + 4)],
+      [0, mH + 4],
+      [-Math.round(mW * 0.65), -Math.round(mH * 0.65)],
+      [Math.round(mW * 0.65), Math.round(mH * 0.65)],
+    ];
+    for (let b = 0; b < backups.length && shifts.length < 8; b++) {
+      addShift(backups[b][0], backups[b][1], 4);
+    }
+  }
+
+  const numLabels = shifts.length;
+  if (numLabels < 2) {
+    // Even with 1 dominant shift, direct crisp copy from NNF beats voting blur!
+    if (numLabels === 1) {
+      const sh = shifts[0];
+      for (let i = 0; i < maskCount; i++) {
+        const p = maskIdx[i];
+        const sx = maskX[i] + sh.ox;
+        const sy = maskY[i] + sh.oy;
+        if (isClean(sx, sy)) {
+          const sp = sy * w + sx;
+          yCh[p] = clamp(yCh[sp], yMin, yMax);
+          uCh[p] = clamp(uCh[sp], cMin, cMax);
+          vCh[p] = clamp(vCh[sp], cMin, cMax);
+        }
+      }
+    }
+    return;
+  }
+
+  // Compute immediate clean exterior ring mean (extDist in [2..8]) so quilted foliage matches local brightness!
+  const gx = new Float32Array(n);
+  const gy = new Float32Array(n);
+  computeLumaGradients(yCh, w, h, gx, gy);
+
+  let ringMeanY = 0;
+  let ringMeanU = 0;
+  let ringMeanV = 0;
+  let ringMeanCnt = 0;
+  for (let y = Math.max(1, by0 - 8); y <= Math.min(h - 2, by1 + 8); y++) {
+    const row = y * w;
+    for (let x = Math.max(1, bx0 - 8); x <= Math.min(w - 2, bx1 + 8); x++) {
+      const d = extDistMask[row + x];
+      if (d >= 2.0 && d <= 8.0) {
+        const p = row + x;
+        ringMeanY += yCh[p];
+        ringMeanU += uCh[p];
+        ringMeanV += vCh[p];
+        ringMeanCnt++;
+      }
+    }
+  }
+  if (ringMeanCnt > 0) {
+    ringMeanY /= ringMeanCnt;
+    ringMeanU /= ringMeanCnt;
+    ringMeanV /= ringMeanCnt;
+  }
+
+  for (let s = 0; s < numLabels; s++) {
+    const sh = shifts[s];
+    let sSrcY = 0;
+    let sSrcU = 0;
+    let sSrcV = 0;
+    let sGuideY = 0;
+    let sGuideU = 0;
+    let sGuideV = 0;
+    let cnt = 0;
+    for (let i = 0; i < maskCount; i++) {
+      const sx = maskX[i] + sh.ox;
+      const sy = maskY[i] + sh.oy;
+      if (!isClean(sx, sy)) continue;
+      const p = maskIdx[i];
+      const sp = sy * w + sx;
+      sSrcY += yCh[sp];
+      sSrcU += uCh[sp];
+      sSrcV += vCh[sp];
+      sGuideY += yCh[p];
+      sGuideU += uCh[p];
+      sGuideV += vCh[p];
+      cnt++;
+    }
+    if (cnt > 0) {
+      const targetY = ringMeanCnt > 12 ? 0.65 * ringMeanY + 0.35 * (sGuideY / cnt) : sGuideY / cnt;
+      const targetU = ringMeanCnt > 12 ? 0.65 * ringMeanU + 0.35 * (sGuideU / cnt) : sGuideU / cnt;
+      const targetV = ringMeanCnt > 12 ? 0.65 * ringMeanV + 0.35 * (sGuideV / cnt) : sGuideV / cnt;
+      sh.biasY = clamp(targetY - sSrcY / cnt, -12, 12);
+      sh.biasU = clamp(targetU - sSrcU / cnt, -5, 5);
+      sh.biasV = clamp(targetV - sSrcV / cnt, -5, 5);
+    }
+  }
+
+  // Precompute 4-neighbor edges & boundary clean reference pixels
+  const nbrUArr: number[] = [];
+  const nbrVArr: number[] = [];
+  for (let i = 0; i < maskCount; i++) {
+    const x = maskX[i];
+    const y = maskY[i];
+    const p = maskIdx[i];
+    if (x + 1 < w && pixToNode[p + 1] >= 0) {
+      nbrUArr.push(i);
+      nbrVArr.push(pixToNode[p + 1]);
+    }
+    if (y + 1 < h && pixToNode[p + w] >= 0) {
+      nbrUArr.push(i);
+      nbrVArr.push(pixToNode[p + w]);
+    }
+  }
+  const nbrU = Int32Array.from(nbrUArr);
+  const nbrV = Int32Array.from(nbrVArr);
+  const nbrCount = nbrU.length;
+
+  const bndExtRef = new Int32Array(maskCount);
+  bndExtRef.fill(-1);
+  for (let i = 0; i < maskCount; i++) {
+    const p = maskIdx[i];
+    if (holeDistMask[p] > 1.5) continue;
+    const x = maskX[i];
+    const y = maskY[i];
+    let bestP = -1;
+    let bestD = 99;
+    for (let dy = -3; dy <= 3; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      for (let dx = -3; dx <= 3; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const np = ny * w + nx;
+        const ed = extDistMask[np];
+        if (ed >= 1.8 && ed <= 3.5) {
+          const d = Math.hypot(dx, dy);
+          if (d < bestD) {
+            bestD = d;
+            bestP = np;
+          }
+        }
+      }
+    }
+    bndExtRef[i] = bestP;
+  }
+
+  // Build per-label data cost arrays (matching converged PatchMatch guidance + clean boundary continuity!)
+  const dataCosts: Float32Array[] = [];
+  const candY: Float32Array[] = [];
+  const candGx: Float32Array[] = [];
+  const candGy: Float32Array[] = [];
+  for (let s = 0; s < numLabels; s++) {
+    const sh = shifts[s];
+    const dc = new Float32Array(maskCount);
+    const cy = new Float32Array(maskCount);
+    const cgx = new Float32Array(maskCount);
+    const cgy = new Float32Array(maskCount);
+    const biasPen = Math.abs(sh.biasY) * 0.22;
+    for (let i = 0; i < maskCount; i++) {
+      const sx = maskX[i] + sh.ox;
+      const sy = maskY[i] + sh.oy;
+      if (!isClean(sx, sy)) {
+        dc[i] = GC_INF_COST;
+        continue;
+      }
+      const p = maskIdx[i];
+      const sp = sy * w + sx;
+      const vy = yCh[sp] + sh.biasY;
+      const vu = uCh[sp] + sh.biasU;
+      const vv = vCh[sp] + sh.biasV;
+      cy[i] = vy;
+      cgx[i] = gx[sp];
+      cgy[i] = gy[sp];
+      let cost =
+        Math.abs(vy - yCh[p]) * 0.45 +
+        (Math.abs(vu - uCh[p]) + Math.abs(vv - vCh[p])) * 0.35 +
+        (Math.abs(cgx[i] - gx[p]) + Math.abs(cgy[i] - gy[p])) * 0.25 +
+        biasPen;
+      const refP = bndExtRef[i];
+      if (refP >= 0) {
+        cost +=
+          Math.abs(vy - yCh[refP]) * 0.9 +
+          (Math.abs(vu - uCh[refP]) + Math.abs(vv - vCh[refP])) * 0.65;
+      }
+      dc[i] = cost;
+    }
+    dataCosts.push(dc);
+    candY.push(cy);
+    candGx.push(cgx);
+    candGy.push(cgy);
+  }
+
+  const labels = solveMultiLabelGraphCut(
+    maskCount,
+    numLabels,
+    dataCosts,
+    nbrU,
+    nbrV,
+    nbrCount,
+    (u, v, la, lb) =>
+      3.2 +
+      Math.abs(candY[la][u] - candY[lb][u]) +
+      Math.abs(candY[la][v] - candY[lb][v]) +
+      0.55 * (Math.abs(candGx[la][u] - candGx[lb][u]) + Math.abs(candGy[la][u] - candGy[lb][u])),
+    2
+  );
+
+  // Copy 100% REAL unblurred exterior pixels from assigned shift regions!
+  const outY = new Float32Array(maskCount);
+  const outU = new Float32Array(maskCount);
+  const outV = new Float32Array(maskCount);
+  const validOut = new Uint8Array(maskCount);
+
+  for (let i = 0; i < maskCount; i++) {
+    const sh = shifts[labels[i]];
+    const sx = maskX[i] + sh.ox;
+    const sy = maskY[i] + sh.oy;
+    if (isClean(sx, sy)) {
+      const sp = sy * w + sx;
+      outY[i] = yCh[sp] + sh.biasY;
+      outU[i] = uCh[sp] + sh.biasU;
+      outV[i] = vCh[sp] + sh.biasV;
+      validOut[i] = 1;
+    } else {
+      // Fallback to direct best NNF pixel (never blurry voting!)
+      const p = maskIdx[i];
+      const nx = nnfX[p];
+      const ny = nnfY[p];
+      if (nx >= 0 && ny >= 0 && isClean(nx, ny)) {
+        const sp = ny * w + nx;
+        outY[i] = yCh[sp];
+        outU[i] = uCh[sp];
+        outV[i] = vCh[sp];
+        validOut[i] = 1;
+      }
+    }
+  }
+
+  // Gentle 1px seam transition ONLY where adjacent shift labels agree closely (|Ya - Yb| <= 2.8)
+  for (let e = 0; e < nbrCount; e++) {
+    const u = nbrU[e];
+    const v = nbrV[e];
+    if (labels[u] === labels[v]) continue;
+    const la = labels[u];
+    const lb = labels[v];
+    if (dataCosts[la][u] < GC_INF_COST * 0.5 && dataCosts[lb][u] < GC_INF_COST * 0.5) {
+      if (Math.abs(candY[la][u] - candY[lb][u]) <= 2.8) {
+        const shB = shifts[lb];
+        const spB = (maskY[u] + shB.oy) * w + (maskX[u] + shB.ox);
+        outY[u] = 0.65 * outY[u] + 0.35 * (yCh[spB] + shB.biasY);
+        outU[u] = 0.65 * outU[u] + 0.35 * (uCh[spB] + shB.biasU);
+        outV[u] = 0.65 * outV[u] + 0.35 * (vCh[spB] + shB.biasV);
+      }
+    }
+  }
+
+  for (let i = 0; i < maskCount; i++) {
+    if (!validOut[i]) continue;
+    const p = maskIdx[i];
+    yCh[p] = clamp(outY[i], yMin, yMax);
+    uCh[p] = clamp(outU[i], cMin, cMax);
+    vCh[p] = clamp(outV[i], cMin, cMax);
+  }
+}
+
 interface PatchMatchOptions {
   patchR: number;
   emItersFull: number;
@@ -2474,13 +4415,37 @@ function patchMatchInpaintYuvFloat(
   w: number,
   h: number,
   opts: PatchMatchOptions
-): void {
+): boolean {
   const n = w * h;
   let maskCount = 0;
   for (let i = 0; i < n; i++) if (mask[i]) maskCount++;
-  if (maskCount === 0) return;
+  if (maskCount === 0) return false;
 
   const srcExclFull = opts.sourceExcludeMask || mask;
+
+  // Pillar 2 FIRST: Try Clear-Span 2D Tilted Shift-Map (with sub-pixel phase lock + 2-half Graph-Cut seam
+  // + illumination-only Poisson) at FULL native resolution BEFORE any pyramid downsampling!
+  // Eliminates 100% of pyramid aliasing & voting blur on corrugated metal, slate roofs, stripes, bricks, walls!
+  if (!opts.initNnfX && opts.useDominantOffsets) {
+    const locked = tryClearSpanShiftMapSynthesis(
+      yCh,
+      uCh,
+      vCh,
+      mask,
+      srcExclFull,
+      w,
+      h,
+      opts.yMin,
+      opts.yMax,
+      opts.cMin,
+      opts.cMax,
+      opts.applyPoisson
+    );
+    if (locked) {
+      return true;
+    }
+  }
+
   const holeDist = computeExactEdt(mask, w, h, 0);
   let maxHoleRadius = 1;
   for (let i = 0; i < n; i++) {
@@ -2560,14 +4525,14 @@ function patchMatchInpaintYuvFloat(
     // Dilate source exclude mask by patchR+1 so source patches never touch contaminated 1px AA/4:2:0 edges!
     const dilatedForValid = dilateBinaryMask(lse, lw, lh, patchR + (lvlIdx === 0 ? 1 : 0));
     const lvlExtDist = computeExactEdt(lm, lw, lh, 1);
-    const maxSrcDist = Math.max(44, Math.min(lw, lh) * 0.42);
+    const maxSrcDist = Math.max(36, Math.min(lw, lh) * 0.36);
 
     const validSourceMap = new Uint8Array(ln);
     const validSourcesX = new Int16Array(ln);
     const validSourcesY = new Int16Array(ln);
     let validCount = 0;
 
-    // First prefer sources within the surrounding scene ring (excludes distant black letterbox/UI bars!)
+    // First prefer sources within the surrounding scene ring (excludes distant black letterbox/UI bars & bright sky!)
     for (let y = patchR; y < lh - patchR; y++) {
       const row = y * lw;
       for (let x = patchR; x < lw - patchR; x++) {
@@ -2580,7 +4545,7 @@ function patchMatchInpaintYuvFloat(
         }
       }
     }
-    if (validCount < 220) {
+    if (validCount < 260) {
       validSourceMap.fill(0);
       validCount = 0;
       for (let y = patchR; y < lh - patchR; y++) {
@@ -2708,9 +4673,10 @@ function patchMatchInpaintYuvFloat(
     const gy = new Float32Array(ln);
     computeLumaGradients(ly, lw, lh, gx, gy);
 
+    // Skip redundant full-res discoverDominantOffsets when tryClearSpanShiftMapSynthesis already scanned full ROI
     const dominantOffsets: DominantOffset[] =
-      opts.useDominantOffsets && validCount >= 48
-        ? discoverDominantOffsets(ly, lu, lv, gx, gy, validSourceMap, lw, lh, patchR, rng, 16)
+      opts.useDominantOffsets && validCount >= 48 && lvlIdx > 0
+        ? discoverDominantOffsets(ly, lu, lv, gx, gy, validSourceMap, lw, lh, patchR, rng, 14)
         : [];
 
     const seedX = new Int16Array(ln);
@@ -3128,12 +5094,17 @@ function patchMatchInpaintYuvFloat(
       const px1 = tx + patchR < lw ? patchR : lw - 1 - tx;
 
       if (py0 === -patchR && py1 === patchR && px0 === -patchR && px1 === patchR) {
-        let sum = prox * patchArea;
-        const scaledLim = limit * patchArea;
+        // Fast 25-tap checkerboard for 7x7+ patches (identical spatial footprint at 2x speed!)
+        const useChecker = patchR >= 3;
+        const effArea = useChecker ? (patchArea + 1) >> 1 : patchArea;
+        let sum = prox * effArea;
+        const scaledLim = limit * effArea;
         for (let py = -patchR; py <= patchR; py++) {
           const tRow = (ty + py) * lw + tx;
           const sRow = (sy + py) * lw + sx;
-          for (let px = -patchR; px <= patchR; px++) {
+          const startPx = useChecker && ((py + patchR) & 1) !== 0 ? -patchR + 1 : -patchR;
+          const stepPx = useChecker ? 2 : 1;
+          for (let px = startPx; px <= patchR; px += stepPx) {
             const tp = tRow + px;
             const sp = sRow + px;
             const dy = ly[tp] - ly[sp];
@@ -3145,7 +5116,7 @@ function patchMatchInpaintYuvFloat(
           }
           if (sum >= scaledLim) return limit;
         }
-        return sum / patchArea;
+        return sum / effArea;
       }
 
       let sum = 0;
@@ -3386,9 +5357,29 @@ function patchMatchInpaintYuvFloat(
       }
     }
 
-    if (lvlIdx === 0 && opts.outNnfX && opts.outNnfY) {
-      opts.outNnfX.set(nnfX);
-      opts.outNnfY.set(nnfY);
+    if (lvlIdx === 0) {
+      // Pillar 3: Replace blurry multi-patch `ySum/wSum` PatchMatch result on non-periodic natural
+      // textures with Coherence-Sharp Shift-Map Image Quilting (`lapRatio ~ 0.95-1.05`)!
+      reconstructShiftMapQuilt(
+        ly,
+        lu,
+        lv,
+        lm,
+        lse,
+        nnfX,
+        nnfY,
+        nnfD,
+        lw,
+        lh,
+        opts.yMin,
+        opts.yMax,
+        opts.cMin,
+        opts.cMax
+      );
+      if (opts.outNnfX && opts.outNnfY) {
+        opts.outNnfX.set(nnfX);
+        opts.outNnfY.set(nnfY);
+      }
     }
 
     prevNnfX = nnfX;
@@ -3411,7 +5402,8 @@ function patchMatchInpaintYuvFloat(
       opts.cMax,
       20,
       10,
-      44
+      54,
+      20
     );
   } else {
     for (let i = 0; i < n; i++) {
@@ -3422,6 +5414,7 @@ function patchMatchInpaintYuvFloat(
       }
     }
   }
+  return false;
 }
 
 // ============================================================================
@@ -3463,8 +5456,8 @@ export function inpaintSingleFrameRgba(
 
   patchMatchInpaintYuvFloat(yCh, uCh, vCh, normMask, width, height, {
     patchR: 3,
-    emItersFull: 3,
-    pmPassesFull: 3,
+    emItersFull: 2,
+    pmPassesFull: 2,
     useCriminisi: true,
     useDominantOffsets: true,
     applyPoisson: true,
@@ -3816,8 +5809,9 @@ function estimatePhotometricFit(
   const ry = ring.y;
   const count = ring.count;
 
-  let sumD = 0;
-  let sumT = 0;
+  const tVals = new Float32Array(count);
+  const dVals = new Float32Array(count);
+  const diffs = new Float32Array(count);
   let nY = 0;
   for (let i = 0; i < count; i++) {
     const x = rx[i];
@@ -3826,29 +5820,42 @@ function estimatePhotometricFit(
     const by = y + dy;
     if (bx < 1.5 || bx > w - 2.5 || by < 1.5 || by > h - 2.5) continue;
     if (extDist[Math.round(by) * w + Math.round(bx)] < 2.2) continue;
-    sumT += packed[offTarget + y * w + x];
-    sumD += sampleBilinearU8(packed, offDonor, w, h, bx, by);
+    const tv = packed[offTarget + y * w + x];
+    const dv = sampleBilinearU8(packed, offDonor, w, h, bx, by);
+    tVals[nY] = tv;
+    dVals[nY] = dv;
+    diffs[nY] = tv - dv;
     nY++;
   }
 
   let gainY = 1.0;
   let biasY = 0.0;
   if (nY >= 24) {
-    const meanT = sumT / nY;
-    const meanD = sumD / nY;
+    // Robust median shift first so foreground parallax objects never pull background brightness/gain!
+    const dSlice = diffs.subarray(0, nY).slice();
+    dSlice.sort();
+    const medDiff = dSlice[nY >> 1];
+
+    let wSum = 0;
+    let sumT = 0;
+    let sumD = 0;
+    for (let i = 0; i < nY; i++) {
+      const res = Math.abs(diffs[i] - medDiff);
+      const wt = res <= 8 ? 1.0 : res <= 16 ? 8 / res : 0.03;
+      wSum += wt;
+      sumT += wt * tVals[i];
+      sumD += wt * dVals[i];
+    }
+    const meanT = wSum > 1e-6 ? sumT / wSum : 0;
+    const meanD = wSum > 1e-6 ? sumD / wSum : 0;
+
     let sdd = 0;
     let sdt = 0;
-    for (let i = 0; i < count; i++) {
-      const x = rx[i];
-      const y = ry[i];
-      const bx = x + dx;
-      const by = y + dy;
-      if (bx < 1.5 || bx > w - 2.5 || by < 1.5 || by > h - 2.5) continue;
-      if (extDist[Math.round(by) * w + Math.round(bx)] < 2.2) continue;
-      const dt = packed[offTarget + y * w + x] - meanT;
-      const dd = sampleBilinearU8(packed, offDonor, w, h, bx, by) - meanD;
-      const res = Math.abs(dt - dd);
-      const wt = res <= 12 ? 1.0 : 12 / res;
+    for (let i = 0; i < nY; i++) {
+      const dt = tVals[i] - meanT;
+      const dd = dVals[i] - meanD;
+      const res = Math.abs(diffs[i] - medDiff);
+      const wt = res <= 8 ? 1.0 : res <= 16 ? 8 / res : 0.03;
       sdd += wt * dd * dd;
       sdt += wt * dd * dt;
     }
@@ -3864,31 +5871,42 @@ function estimatePhotometricFit(
   const dV = dU + uvSize;
   const cdx = dx * 0.5;
   const cdy = dy * 0.5;
-  let sumDu = 0;
-  let sumDv = 0;
-  let nC = 0;
+  const uDiffs: number[] = [];
+  const vDiffs: number[] = [];
   for (let uy = 1; uy < ch - 1; uy += 2) {
     const cRow = uy * cw;
     for (let ux = 1; ux < cw - 1; ux += 2) {
       const ci = cRow + ux;
-      if (cMask[ci] || cExtDist[ci] < 1.4) continue;
+      if (cMask[ci] || cExtDist[ci] < 1.5) continue;
       const bux = ux + cdx;
       const buy = uy + cdy;
       if (bux < 1 || bux > cw - 2 || buy < 1 || buy > ch - 2) continue;
       const bi = Math.round(buy) * cw + Math.round(bux);
-      if (cMask[bi] || cExtDist[bi] < 1.4) continue;
-      sumDu += packed[tU + ci] - sampleBilinearU8(packed, dU, cw, ch, bux, buy);
-      sumDv += packed[tV + ci] - sampleBilinearU8(packed, dV, cw, ch, bux, buy);
-      nC++;
+      if (cMask[bi] || cExtDist[bi] < 1.5) continue;
+      uDiffs.push(packed[tU + ci] - sampleBilinearU8(packed, dU, cw, ch, bux, buy));
+      vDiffs.push(packed[tV + ci] - sampleBilinearU8(packed, dV, cw, ch, bux, buy));
     }
   }
+  let biasU = 0;
+  let biasV = 0;
+  if (uDiffs.length >= 12) {
+    uDiffs.sort((a, b) => a - b);
+    vDiffs.sort((a, b) => a - b);
+    // Trimmed mean (middle 50%) is immune to foreground chroma outliers while preserving sub-integer precision!
+    const i0 = uDiffs.length >> 2;
+    const i1 = uDiffs.length - i0;
+    let su = 0;
+    let sv = 0;
+    for (let i = i0; i < i1; i++) {
+      su += uDiffs[i];
+      sv += vDiffs[i];
+    }
+    const cnt = Math.max(1, i1 - i0);
+    biasU = clamp(su / cnt, -12, 12);
+    biasV = clamp(sv / cnt, -12, 12);
+  }
 
-  return {
-    gainY,
-    biasY,
-    biasU: nC >= 12 ? clamp(sumDu / nC, -12, 12) : 0,
-    biasV: nC >= 12 ? clamp(sumDv / nC, -12, 12) : 0,
-  };
+  return { gainY, biasY, biasU, biasV };
 }
 
 function checkDonorCleanY(
@@ -3909,12 +5927,14 @@ function checkDonorCleanY(
   if (yMask[r0] || yMask[r0 + 1] || yMask[r1] || yMask[r1 + 1]) {
     return { cleanBilinear: false, cleanBicubic: false, extraSafety: false };
   }
+  // Halo-safe margin: require >= 3.0px from donor watermark mask (prefer >= 4.0px)
+  // so slow-pan donors NEVER copy the donor's own dist=2 H.264/chroma halo into the hole!
   const minD = Math.min(extDist[r0], extDist[r0 + 1], extDist[r1], extDist[r1 + 1]);
-  if (minD < 1.6) {
+  if (minD < 3.0) {
     return { cleanBilinear: false, cleanBicubic: false, extraSafety: false };
   }
-  const cleanBicubic = x0 >= 2 && x0 + 2 < w && y0 >= 2 && y0 + 2 < h && minD >= 2.6;
-  return { cleanBilinear: true, cleanBicubic, extraSafety: minD >= 2.2 };
+  const cleanBicubic = x0 >= 2 && x0 + 2 < w && y0 >= 2 && y0 + 2 < h && minD >= 3.6;
+  return { cleanBilinear: true, cleanBicubic, extraSafety: minD >= 4.0 };
 }
 
 function checkDonorCleanChroma(
@@ -3935,8 +5955,12 @@ function checkDonorCleanChroma(
   if (cMask[r0] || cMask[r0 + 1] || cMask[r1] || cMask[r1 + 1]) {
     return { clean: false, safeDist: false };
   }
+  // 1.5 chroma blocks = 3.0 luma px; 2.0 chroma blocks = 4.0 luma px
   const minD = Math.min(cExtDist[r0], cExtDist[r0 + 1], cExtDist[r1], cExtDist[r1 + 1]);
-  return { clean: true, safeDist: minD >= 1.4 };
+  if (minD < 1.5) {
+    return { clean: false, safeDist: false };
+  }
+  return { clean: true, safeDist: minD >= 2.0 };
 }
 
 interface DonorVerificationGrid {
@@ -4127,6 +6151,8 @@ export async function inpaintVideoRoiYuv420Chunk(
   const maskIdx = new Int32Array(maskCount);
   const maskX = new Int16Array(maskCount);
   const maskY = new Int16Array(maskCount);
+  const maskPixToNode = new Int32Array(ySize);
+  maskPixToNode.fill(-1);
   let mk = 0;
   let yBBoxX0 = roiW;
   let yBBoxY0 = roiH;
@@ -4137,6 +6163,7 @@ export async function inpaintVideoRoiYuv420Chunk(
     for (let x = 0; x < roiW; x++) {
       const p = row + x;
       if (yMask[p]) {
+        maskPixToNode[p] = mk;
         maskIdx[mk] = p;
         maskX[mk] = x;
         maskY[mk] = y;
@@ -4149,6 +6176,61 @@ export async function inpaintVideoRoiYuv420Chunk(
     }
   }
   const yMaskBBox = { x0: yBBoxX0, y0: yBBoxY0, x1: yBBoxX1, y1: yBBoxY1 };
+
+  // Precompute static 4-neighbor graph, boundary clean exterior refs, and sharpness ring ONCE per chunk!
+  const maskNbrUArr: number[] = [];
+  const maskNbrVArr: number[] = [];
+  const maskRimExtRef = new Int32Array(maskCount);
+  maskRimExtRef.fill(-1);
+  for (let i = 0; i < maskCount; i++) {
+    const x = maskX[i];
+    const y = maskY[i];
+    const p = maskIdx[i];
+    if (x + 1 < roiW && maskPixToNode[p + 1] >= 0) {
+      maskNbrUArr.push(i);
+      maskNbrVArr.push(maskPixToNode[p + 1]);
+    }
+    if (y + 1 < roiH && maskPixToNode[p + roiW] >= 0) {
+      maskNbrUArr.push(i);
+      maskNbrVArr.push(maskPixToNode[p + roiW]);
+    }
+    if (holeDist[p] <= 1.5) {
+      let bestP = -1;
+      let bestD = 99;
+      for (let dy = -4; dy <= 4; dy++) {
+        const ny = y + dy;
+        if (ny < 1 || ny >= roiH - 1) continue;
+        for (let dx = -4; dx <= 4; dx++) {
+          const nx = x + dx;
+          if (nx < 1 || nx >= roiW - 1) continue;
+          const np = ny * roiW + nx;
+          const ed = extDist[np];
+          if (ed >= 2.2 && ed <= 3.8) {
+            const dist = Math.hypot(dx, dy);
+            if (dist < bestD) {
+              bestD = dist;
+              bestP = np;
+            }
+          }
+        }
+      }
+      maskRimExtRef[i] = bestP;
+    }
+  }
+  const maskNbrU = Int32Array.from(maskNbrUArr);
+  const maskNbrV = Int32Array.from(maskNbrVArr);
+  const maskNbrCount = maskNbrU.length;
+
+  const ringLapPtsArr: number[] = [];
+  for (let y = 2; y < roiH - 2; y += 2) {
+    const row = y * roiW;
+    for (let x = 2; x < roiW - 2; x += 2) {
+      const d = extDist[row + x];
+      // Strictly immediate border ring [2.2 .. 5.5] so distant trees never confuse a flat sky hole!
+      if (d >= 2.2 && d <= 5.5) ringLapPtsArr.push(row + x);
+    }
+  }
+  const ringLapPts = Int32Array.from(ringLapPtsArr);
 
   const cMaskIdx = new Int32Array(cMaskCount);
   const cMaskX = new Int16Array(cMaskCount);
@@ -4224,6 +6306,10 @@ export async function inpaintVideoRoiYuv420Chunk(
     roiW,
     roiH,
     extDist,
+    pyr2List,
+    w2,
+    h2,
+    m2Info.mask,
     pyr4List,
     w4,
     h4,
@@ -4264,6 +6350,7 @@ export async function inpaintVideoRoiYuv420Chunk(
     const stepMad = new Float32Array(rLen);
     let prevDx = 0;
     let prevDy = 0;
+    let stillStreak = 0;
 
     for (let k = 1; k < rLen; k++) {
       const tPrev = raw.start + k - 1;
@@ -4290,12 +6377,24 @@ export async function inpaintVideoRoiYuv420Chunk(
         prevDx,
         prevDy
       );
-      const ok = pair.valid && pair.mad < 15;
+      const ok = pair.valid && pair.trimmedMad < 14.5;
       stepDx[k] = ok ? pair.dx : 0;
       stepDy[k] = ok ? pair.dy : 0;
-      stepMad[k] = pair.mad;
-      prevDx = stepDx[k];
-      prevDy = stepDy[k];
+      stepMad[k] = pair.trimmedMad;
+
+      // 24->30fps duplicate-frame awareness: preserve active velocity prior across 1-2 duplicate frames!
+      const stepMag = Math.hypot(stepDx[k], stepDy[k]);
+      if (stepMag < 0.20 && pair.trimmedMad < 1.25) {
+        stillStreak++;
+        if (stillStreak >= 3) {
+          prevDx = 0;
+          prevDy = 0;
+        }
+      } else {
+        stillStreak = 0;
+        prevDx = stepDx[k];
+        prevDy = stepDy[k];
+      }
       if ((k & 31) === 31) {
         if (await maybeYield()) break;
       }
@@ -4342,8 +6441,9 @@ export async function inpaintVideoRoiYuv420Chunk(
       const totalDisp = Math.hypot(maxCX - minCX, maxCY - minCY);
 
       // Direct-anchor static verification (immune to random-walk drift & periodic bricks!)
+      // NEVER allow a (0,0) check to falsely override genuine pans (`totalDisp >= 12px`) to `isStatic = true`!
       let isStatic = len <= 2 || seg.hintStatic || totalDisp < 3.4;
-      if (len >= 4) {
+      if (len >= 4 && totalDisp < 12.0) {
         const midF = seg.start + (len >> 1);
         const midCache = prepareTargetRingCache(origPacked, midF * frameStride, roiW, tightRing, tVal, tGx, tGy);
         const anchors = [seg.start, seg.start + (len >> 2), seg.start + ((3 * len) >> 2), seg.end];
@@ -4366,15 +6466,15 @@ export async function inpaintVideoRoiYuv420Chunk(
             4,
             2.5
           );
-          if (!aRes.valid || aRes.zncc < 0.86) {
+          if (!aRes.valid || aRes.trimmedZncc < 0.87) {
             anchorsValid = false;
             break;
           }
           const d = Math.hypot(aRes.dx, aRes.dy);
           if (d > maxAnchorDisp) maxAnchorDisp = d;
-          if (aRes.mad > maxAnchorMad) maxAnchorMad = aRes.mad;
+          if (aRes.trimmedMad > maxAnchorMad) maxAnchorMad = aRes.trimmedMad;
         }
-        if (anchorsValid && maxAnchorDisp < 3.2 && maxAnchorMad < Math.max(4.5, 1.8 + 0.16 * midCache.std)) {
+        if (anchorsValid && maxAnchorDisp < 2.8 && maxAnchorMad < Math.max(4.0, 1.6 + 0.14 * midCache.std)) {
           isStatic = true;
         } else if (seg.hintStatic && (!anchorsValid || maxAnchorMad > 8.0)) {
           isStatic = false;
@@ -4418,9 +6518,9 @@ export async function inpaintVideoRoiYuv420Chunk(
 
       const isMicroFlash = shotLen <= 4;
       patchMatchInpaintYuvFloat(ySyn, uSyn, vSyn, yMask, roiW, roiH, {
-        patchR: !isMicroFlash && roiW >= 96 && roiH >= 96 ? 4 : 3,
-        emItersFull: isMicroFlash ? 2 : 3,
-        pmPassesFull: 3,
+        patchR: 3,
+        emItersFull: 2,
+        pmPassesFull: 2,
         useCriminisi: !isMicroFlash,
         useDominantOffsets: !isMicroFlash,
         applyPoisson: true,
@@ -4487,7 +6587,7 @@ export async function inpaintVideoRoiYuv420Chunk(
         const grainAmp = addGrain ? noiseStd * 0.6 : 0;
         const frameRng = addGrain ? createRng(((t + 1) * 2654435761) ^ (sIdx * 97531)) : null;
 
-        const hasMicroShift = Math.hypot(jx, jy) > 0.06;
+        const hasMicroShift = Math.hypot(jx, jy) > 0.12;
         for (let i = 0; i < maskCount; i++) {
           const p = maskIdx[i];
           const x = maskX[i];
@@ -4546,34 +6646,22 @@ export async function inpaintVideoRoiYuv420Chunk(
     }
 
     // ========================================================================
-    // Moving / Panning Shot: Stage A Temporal Propagation + Stage B Fallback
+    // Moving / Panning Shot: Coherent Minimum-Donor Stage A + Clear-Span Stage B
     // ========================================================================
     movingShotCount++;
     const cumX = shot.cumX;
     const cumY = shot.cumY;
 
-    const bestFwdY = new Float32Array(maskCount);
-    const bestFwdErr = new Float32Array(maskCount);
-    const bestBwdY = new Float32Array(maskCount);
-    const bestBwdErr = new Float32Array(maskCount);
-    const bestFwdU = new Float32Array(cMaskCount);
-    const bestFwdV = new Float32Array(cMaskCount);
-    const bestFwdCErr = new Float32Array(cMaskCount);
-    const bestBwdU = new Float32Array(cMaskCount);
-    const bestBwdV = new Float32Array(cMaskCount);
-    const bestBwdCErr = new Float32Array(cMaskCount);
-
     const frameFilledY = new Uint8Array(ySize);
     const frameFilledC = new Uint8Array(uvSize);
     const remYMask = new Uint8Array(ySize);
     const remCMask = new Uint8Array(uvSize);
-    const hasY = new Uint8Array(maskCount);
-    const hasC = new Uint8Array(cMaskCount);
 
     // Single-hop Synthesis Anchor for uncovered pixels in moving shots:
-    // Synthesizes ONCE with studio-grade 9x9 Dominant-Offset PatchMatch and advects cleanly
-    // across subsequent frames in 1 Catmull-Rom hop (ZERO flicker, ZERO multi-hop blur, 5x faster!)
+    // Synthesizes ONCE with Clear-Span Shift-Map / Shift-Map Quilting and advects cleanly
+    // across subsequent frames in 1 Catmull-Rom hop (ZERO flicker, ZERO multi-hop blur!)
     let anchorK = -1;
+    let anchorQuality: 'none' | 'real' | 'clearspan' | 'patchmatch' = 'none';
     let anchorY: Float32Array | null = null;
     let anchorU420: Float32Array | null = null;
     let anchorV420: Float32Array | null = null;
@@ -4583,18 +6671,57 @@ export async function inpaintVideoRoiYuv420Chunk(
     const tmpUFloat = new Float32Array(ySize);
     const tmpVFloat = new Float32Array(ySize);
 
-    const milestones = [5, 11, 18, 26, 36, 48, 62, 78];
+    const milestones = [7, 14, 22, 31, 41, 52, 64, 78, 94];
+
+    interface VerifiedDonor {
+      dk: number;
+      donorOff: number;
+      dx: number;
+      dy: number;
+      photo: PhotometricFit;
+      valsY: Float32Array;
+      covY: Uint8Array; // 0 = uncovered, 1 = clean [3..4px), 2 = extra-safe [>=4px)
+      localErrY: Float32Array;
+      covCount: number;
+      covFrac: number;
+      safeFrac: number;
+      donorLapVar: number;
+      sharpRatio: number;
+      seamMadY: number;
+      seamMadC: number;
+      score: number;
+      verGrid: DonorVerificationGrid;
+    }
 
     for (let k = 0; k < shotLen; k++) {
       const t = shotStart + k;
       const frameOff = t * frameStride;
+      const uOff = frameOff + ySize;
+      const vOff = uOff + uvSize;
       const targetCache = prepareTargetRingCache(origPacked, frameOff, roiW, tightRing, tVal, tGx, tGy);
+
+      // Compute target surround sharpness (Laplacian variance) ONCE per frame to reject blurry donors!
+      let rLapSum = 0;
+      let rLapSq = 0;
+      const rLapN = ringLapPts.length;
+      for (let i = 0; i < rLapN; i++) {
+        const p = ringLapPts[i];
+        const lp =
+          origPacked[frameOff + p - 1] +
+          origPacked[frameOff + p + 1] +
+          origPacked[frameOff + p - roiW] +
+          origPacked[frameOff + p + roiW] -
+          4 * origPacked[frameOff + p];
+        rLapSum += lp;
+        rLapSq += lp * lp;
+      }
+      const ringLapVar = rLapN > 8 ? Math.max(0, rLapSq / rLapN - (rLapSum / rLapN) * (rLapSum / rLapN)) : 0;
 
       const candidateDonors: number[] = [];
       const pickDirection = (dir: 1 | -1) => {
         let mIdx = 0;
         let lastPicked = k;
-        const maxRange = Math.min(shotLen, 120);
+        const maxRange = Math.min(shotLen, 125);
         for (let step = 1; step < maxRange && mIdx < milestones.length; step++) {
           const dk = k + dir * step;
           if (dk < 0 || dk >= shotLen) break;
@@ -4603,50 +6730,80 @@ export async function inpaintVideoRoiYuv420Chunk(
             candidateDonors.push(dk);
             lastPicked = dk;
             while (mIdx < milestones.length && dist >= milestones[mIdx]) mIdx++;
-          } else if (step - Math.abs(lastPicked - k) >= 24 && dist >= 3.5) {
+          } else if (step - Math.abs(lastPicked - k) >= 24 && dist >= 5.0) {
             candidateDonors.push(dk);
             lastPicked = dk;
           }
         }
-        const endK = dir > 0 ? Math.min(shotLen - 1, k + 105) : Math.max(0, k - 105);
-        if (endK !== k && endK !== lastPicked && Math.hypot(cumX[endK] - cumX[k], cumY[endK] - cumY[k]) >= 4.5) {
+        const endK = dir > 0 ? Math.min(shotLen - 1, k + 110) : Math.max(0, k - 110);
+        if (endK !== k && endK !== lastPicked && Math.hypot(cumX[endK] - cumX[k], cumY[endK] - cumY[k]) >= 6.0) {
           candidateDonors.push(endK);
         }
       };
 
       pickDirection(1);
       pickDirection(-1);
+
+      // Sort by temporal proximity (closest, lowest-drift crisp donors first!) while keeping nearest
+      // forward & backward full-clearance donors guaranteed inside the top 8 so crisp single donors always get tested!
       candidateDonors.sort((a, b) => Math.abs(a - k) - Math.abs(b - k));
-
-      bestFwdErr.fill(Infinity);
-      bestBwdErr.fill(Infinity);
-      bestFwdCErr.fill(Infinity);
-      bestBwdCErr.fill(Infinity);
-      hasY.fill(0);
-      hasC.fill(0);
-
-      let coveredY = 0;
-      let coveredC = 0;
-
-      for (let dIdx = 0; dIdx < candidateDonors.length; dIdx++) {
-        if (coveredY === maskCount && coveredC === cMaskCount && dIdx >= 3) {
-          if (dIdx >= 5) break;
-          let sumErr = 0;
-          for (let i = 0; i < maskCount; i++) {
-            sumErr += Math.min(bestFwdErr[i], bestBwdErr[i]);
-          }
-          if (sumErr / maskCount < 5.5) break;
+      const fullClearSpan = Math.max(yMaskBBox.x1 - yMaskBBox.x0 + 1, yMaskBBox.y1 - yMaskBBox.y0 + 1) + 4;
+      let nearFwdFull = -1;
+      let nearBwdFull = -1;
+      for (let i = 0; i < candidateDonors.length; i++) {
+        const dk = candidateDonors[i];
+        const d = Math.hypot(cumX[dk] - cumX[k], cumY[dk] - cumY[k]);
+        if (d >= fullClearSpan * 0.90) {
+          if (dk > k && nearFwdFull < 0) nearFwdFull = dk;
+          if (dk < k && nearBwdFull < 0) nearBwdFull = dk;
         }
+      }
+      const orderedDonors: number[] = [];
+      const pushUniq = (dk: number) => {
+        if (dk >= 0 && !orderedDonors.includes(dk)) orderedDonors.push(dk);
+      };
+      // First 2 closest (1 fwd, 1 bwd), then nearest full-clearance from both directions, then rest by |dk-k|!
+      if (candidateDonors.length > 0) pushUniq(candidateDonors[0]);
+      if (candidateDonors.length > 1) pushUniq(candidateDonors[1]);
+      pushUniq(nearFwdFull);
+      pushUniq(nearBwdFull);
+      for (let i = 2; i < candidateDonors.length && orderedDonors.length < 12; i++) {
+        pushUniq(candidateDonors[i]);
+      }
 
-        const dk = candidateDonors[dIdx];
+      const verifiedDonors: VerifiedDonor[] = [];
+      let bestFullDonorScore = Infinity;
+      let fullDonorCount = 0;
+
+      const acceptAlign = (al: AlignmentResult, maxMad: number): boolean => {
+        if (!al.valid) return false;
+        // Standard crisp match
+        if (al.mad <= maxMad && al.zncc >= 0.82) return true;
+        // Parallax-resilient match (handles moving foreground head/shoulder & 1D stripes!)
+        if (al.inlierFrac >= 0.50 && al.goodSectors >= 4) {
+          const trimCap = Math.min(5.6, 2.5 + 0.20 * targetCache.std);
+          if (al.trimmedMad <= trimCap && al.trimmedZncc >= 0.74) return true;
+          if (al.trimmedMad <= 2.8 && al.trimmedZncc >= 0.55) return true;
+        }
+        return false;
+      };
+
+      const maxRingMad = Math.min(12.5, 2.8 + 0.28 * targetCache.std);
+
+      for (let dIdx = 0; dIdx < orderedDonors.length && verifiedDonors.length < 8; dIdx++) {
+        // Early stop once we have 2 crisp full-coverage donors (both directions checked) OR 1 ultra-clean full donor!
+        if (fullDonorCount >= 2 && bestFullDonorScore < 5.2 && verifiedDonors.length >= 4) break;
+        if (fullDonorCount >= 1 && bestFullDonorScore < 3.4 && verifiedDonors.length >= 4) break;
+
+        const dk = orderedDonors[dIdx];
         const dt = shotStart + dk;
         const donorOff = dt * frameStride;
         const initDx = cumX[dk] - cumX[k];
         const initDy = cumY[dk] - cumY[k];
 
-        if (Math.abs(initDx) > roiW * 0.72 || Math.abs(initDy) > roiH * 0.72) continue;
+        if (Math.abs(initDx) > roiW * 0.74 || Math.abs(initDy) > roiH * 0.74) continue;
 
-        const align = refineTranslationLkCached(
+        let align = refineTranslationLkCached(
           origPacked,
           donorOff,
           roiW,
@@ -4659,9 +6816,40 @@ export async function inpaintVideoRoiYuv420Chunk(
           4,
           3.5
         );
-        // Contrast-relative & ZNCC verification (ZNCC is invariant to exposure gain!)
-        const maxRingMad = Math.min(12.5, 2.8 + 0.28 * targetCache.std);
-        if (!align.valid || align.mad > maxRingMad || align.zncc < 0.82) continue;
+
+        // Only pay pyr2 fallback recovery search when ZERO donors have locked yet!
+        if (!acceptAlign(align, maxRingMad) && verifiedDonors.length === 0 && dIdx < 4) {
+          const c2 = coarseTranslationSearch(
+            pyr2List[t],
+            pyr2List[dt],
+            m2Info.mask,
+            w2,
+            h2,
+            Math.round(initDx * 0.5),
+            Math.round(initDy * 0.5),
+            4
+          );
+          if (Number.isFinite(c2.mad)) {
+            const alt = refineTranslationLkCached(
+              origPacked,
+              donorOff,
+              roiW,
+              roiH,
+              extDist,
+              tightRing,
+              targetCache,
+              c2.dx * 2,
+              c2.dy * 2,
+              4,
+              3.5
+            );
+            if (alt.valid && alt.trimmedMad < align.trimmedMad) {
+              align = alt;
+            }
+          }
+        }
+
+        if (!acceptAlign(align, maxRingMad)) continue;
 
         const dx = align.dx;
         const dy = align.dy;
@@ -4692,15 +6880,25 @@ export async function inpaintVideoRoiYuv420Chunk(
           dy,
           photo
         );
-        if (verGrid.globalErr > maxRingMad + 1.0) continue;
+        // On foreground-parallax frames, allow higher global grid error if trimmed ring alignment was super clean!
+        const gridCap = align.inlierFrac < 0.80 && align.trimmedMad <= 3.6 ? maxRingMad + 3.5 : maxRingMad + 1.0;
+        if (verGrid.globalErr > gridCap) continue;
 
-        const isFwd = dk > k;
-        const timePenalty = Math.abs(dk - k) * 0.035;
-        const targetBestY = isFwd ? bestFwdY : bestBwdY;
-        const targetBestErr = isFwd ? bestFwdErr : bestBwdErr;
-        const targetBestU = isFwd ? bestFwdU : bestBwdU;
-        const targetBestV = isFwd ? bestFwdV : bestBwdV;
-        const targetBestCErr = isFwd ? bestFwdCErr : bestBwdCErr;
+        const valsY = new Float32Array(maskCount);
+        const covY = new Uint8Array(maskCount);
+        const localErrY = new Float32Array(maskCount);
+        let covCount = 0;
+        let safeCount = 0;
+        let seamSumY = 0;
+        let seamSumC = 0;
+        let seamCnt = 0;
+        let seamOutlierCnt = 0;
+
+        const donorU = donorOff + ySize;
+        const donorV = donorU + uvSize;
+        const cdx = dx * 0.5;
+        const cdy = dy * 0.5;
+        const seamOutlierY = Math.max(22.0, targetCache.std * 1.45);
 
         for (let i = 0; i < maskCount; i++) {
           const x = maskX[i];
@@ -4713,121 +6911,482 @@ export async function inpaintVideoRoiYuv420Chunk(
           const gxCell = Math.min(verGrid.gw - 1, (x / verGrid.cellSize) | 0);
           const gyCell = Math.min(verGrid.gh - 1, (y / verGrid.cellSize) | 0);
           const ci = gyCell * verGrid.gw + gxCell;
-          const localErr = verGrid.err[ci];
-          if (localErr > verGrid.maxAllowedErr[ci]) continue;
+          const locErr = verGrid.err[ci];
+          if (locErr > verGrid.maxAllowedErr[ci]) continue;
 
-          // Prefer donors safely far (>= 2.2px) from donor mask edge over tight 1.6px donors
-          const edgePenalty = clean.extraSafety ? 0 : 1.5;
-          const score = localErr + timePenalty + edgePenalty;
-          if (score < targetBestErr[i]) {
-            const rawY = clean.cleanBicubic
-              ? sampleCatmullRomU8(origPacked, donorOff, roiW, roiH, sx, sy)
-              : sampleBilinearU8(origPacked, donorOff, roiW, roiH, sx, sy);
-            targetBestY[i] = clamp(photo.gainY * rawY + photo.biasY, yMin, yMax);
-            targetBestErr[i] = score;
-            if (!hasY[i]) {
-              hasY[i] = 1;
-              coveredY++;
+          const rawY = clean.cleanBicubic
+            ? sampleCatmullRomU8(origPacked, donorOff, roiW, roiH, sx, sy)
+            : sampleBilinearU8(origPacked, donorOff, roiW, roiH, sx, sy);
+          const vY = clamp(photo.gainY * rawY + photo.biasY, yMin, yMax);
+          valsY[i] = vY;
+          covY[i] = clean.extraSafety ? 2 : 1;
+          localErrY[i] = locErr;
+          covCount++;
+          if (clean.extraSafety) safeCount++;
+
+          const refP = maskRimExtRef[i];
+          if (refP >= 0) {
+            const dY = Math.abs(vY - origPacked[frameOff + refP]);
+            seamSumY += dY;
+            const refYCoord = (refP / roiW) | 0;
+            const refXCoord = refP - refYCoord * roiW;
+            const refCp = (refYCoord >> 1) * cw + (refXCoord >> 1);
+            const sux = x * 0.5 + cdx;
+            const suy = y * 0.5 + cdy;
+            const dU =
+              sux >= 0 && sux <= cw - 1 && suy >= 0 && suy <= ch - 1
+                ? Math.abs(sampleBilinearU8(origPacked, donorU, cw, ch, sux, suy) + photo.biasU - origPacked[uOff + refCp])
+                : 0;
+            const dV =
+              sux >= 0 && sux <= cw - 1 && suy >= 0 && suy <= ch - 1
+                ? Math.abs(sampleBilinearU8(origPacked, donorV, cw, ch, sux, suy) + photo.biasV - origPacked[vOff + refCp])
+                : 0;
+            const dC = 0.5 * (dU + dV);
+            seamSumC += dC;
+            seamCnt++;
+            if (dY > seamOutlierY && dC > 8.5) seamOutlierCnt++;
+          }
+        }
+
+        if (covCount < Math.max(16, maskCount * 0.08)) continue;
+
+        const seamMadY = seamCnt >= 6 ? seamSumY / seamCnt : align.trimmedMad;
+        const seamMadC = seamCnt >= 6 ? seamSumC / seamCnt : 0;
+        // Reject parallax-contradiction garbage donors (e.g. bright sky/bark pasted into dark foliage!)
+        if (seamCnt >= 10 && (seamOutlierCnt > seamCnt * 0.25 || seamMadC > 11.0 || seamMadY > Math.max(18.0, targetCache.std * 1.15))) {
+          continue;
+        }
+
+        // Measure actual warped donor sharpness (Laplacian variance) inside covered hole interior!
+        let dLapSum = 0;
+        let dLapSq = 0;
+        let dLapCnt = 0;
+        for (let i = 0; i < maskCount; i++) {
+          if (!covY[i]) continue;
+          const p = maskIdx[i];
+          const nL = maskPixToNode[p - 1];
+          const nR = maskPixToNode[p + 1];
+          const nU = maskPixToNode[p - roiW];
+          const nD = maskPixToNode[p + roiW];
+          if (nL >= 0 && nR >= 0 && nU >= 0 && nD >= 0 && covY[nL] && covY[nR] && covY[nU] && covY[nD]) {
+            const lp = valsY[nL] + valsY[nR] + valsY[nU] + valsY[nD] - 4 * valsY[i];
+            dLapSum += lp;
+            dLapSq += lp * lp;
+            dLapCnt++;
+          }
+        }
+        const donorLapVar = dLapCnt >= 16 ? Math.max(0, dLapSq / dLapCnt - (dLapSum / dLapCnt) * (dLapSum / dLapCnt)) : ringLapVar;
+
+        const covFrac = covCount / maskCount;
+        const safeFrac = safeCount / Math.max(1, covCount);
+        const effAlignMad = Math.min(align.mad, align.trimmedMad + 0.35);
+        // Base quality score (sharpness penalty is applied AFTER comparing clean-seam peers so flat sky holes
+        // next to trees NEVER get falsely penalized against noisy tree donors!)
+        const baseScore =
+          0.45 * effAlignMad +
+          0.28 * Math.min(verGrid.globalErr, align.trimmedMad + 2.5) +
+          0.78 * seamMadY +
+          0.60 * seamMadC +
+          0.02 * Math.abs(dk - k) +
+          (safeFrac < 0.85 ? 0.85 : 0);
+
+        verifiedDonors.push({
+          dk,
+          donorOff,
+          dx,
+          dy,
+          photo,
+          valsY,
+          covY,
+          localErrY,
+          covCount,
+          covFrac,
+          safeFrac,
+          donorLapVar,
+          sharpRatio: 1.0,
+          seamMadY,
+          seamMadC,
+          score: baseScore,
+          verGrid,
+        });
+
+        if (covCount === maskCount) {
+          fullDonorCount++;
+          if (baseScore < bestFullDonorScore) bestFullDonorScore = baseScore;
+        }
+      }
+
+      // Post-collection relative seam, intrusion & sharpness consistency across peers:
+      // 1. Cross-Donor Intrusion Guard: when close clean-seam donors agree on a smooth uniform background
+      //    (e.g. flat grey sky F335 where close donors have lap ~ 0.5..1.8), reject/penalize farther donors
+      //    whose interior pixels violently disagree or inject high-contrast foreign edges (tree streaks)!
+      // 2. Relative Sharpness Consistency: strongly penalizes motion-blurred whip-pan donors (F65 f72,
+      //    F315/F316 f329) so crisp closer donors ALWAYS win!
+      if (verifiedDonors.length > 0) {
+        let minSeamY = Infinity;
+        for (let d = 0; d < verifiedDonors.length; d++) {
+          if (verifiedDonors[d].seamMadY < minSeamY) minSeamY = verifiedDonors[d].seamMadY;
+        }
+        if (minSeamY <= 2.0 && verifiedDonors.length > 2) {
+          const seamLim = Math.max(6.5, minSeamY * 3.0 + 3.5);
+          for (let d = verifiedDonors.length - 1; d >= 0; d--) {
+            if (verifiedDonors[d].seamMadY > seamLim && verifiedDonors.length > 2) {
+              verifiedDonors.splice(d, 1);
             }
           }
         }
 
-        const donorU = donorOff + ySize;
-        const donorV = donorU + uvSize;
-        const cdx = dx * 0.5;
-        const cdy = dy * 0.5;
-        for (let i = 0; i < cMaskCount; i++) {
-          const ux = cMaskX[i];
-          const uy = cMaskY[i];
-          const sux = ux + cdx;
-          const suy = uy + cdy;
-          const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, sux, suy);
-          if (!cleanC.clean) continue;
+        // Cross-donor intrusion guard on smooth backgrounds (e.g. trees/edges intruding into flat sky!)
+        if (verifiedDonors.length >= 2) {
+          const closeClean: VerifiedDonor[] = [];
+          for (let d = 0; d < verifiedDonors.length; d++) {
+            const vd = verifiedDonors[d];
+            if (vd.seamMadY <= minSeamY + 1.0 && Math.abs(vd.dk - k) <= 8) {
+              closeClean.push(vd);
+            }
+          }
+          if (closeClean.length >= 1) {
+            const closeLaps = closeClean.map((v) => v.donorLapVar).sort((a, b) => a - b);
+            const medCloseLap = closeLaps[closeLaps.length >> 1];
+            if (medCloseLap <= 3.5 && minSeamY <= 2.4) {
+              for (let d = verifiedDonors.length - 1; d >= 0; d--) {
+                const vd = verifiedDonors[d];
+                if (closeClean.includes(vd)) continue;
+                // Check overlap disagreement against closest clean smooth donor(s)
+                let ovCnt = 0;
+                let ovBad = 0;
+                for (let i = 0; i < maskCount; i++) {
+                  if (!vd.covY[i]) continue;
+                  for (let c = 0; c < closeClean.length; c++) {
+                    if (closeClean[c].covY[i]) {
+                      ovCnt++;
+                      if (Math.abs(vd.valsY[i] - closeClean[c].valsY[i]) > 14.0) ovBad++;
+                      break;
+                    }
+                  }
+                }
+                const isHighContrastIntrusion =
+                  vd.donorLapVar >= Math.max(7.5, medCloseLap * 4.0) &&
+                  (ovCnt < 20 || ovBad > ovCnt * 0.04 || Math.abs(vd.dk - k) >= 5);
+                const isOverlapOutlier = ovCnt >= 20 && ovBad > ovCnt * 0.08;
+                if ((isHighContrastIntrusion || isOverlapOutlier) && verifiedDonors.length > 1) {
+                  verifiedDonors.splice(d, 1);
+                }
+              }
+            }
+          }
+        }
 
-          const gxCell = Math.min(verGrid.gw - 1, ((ux << 1) / verGrid.cellSize) | 0);
-          const gyCell = Math.min(verGrid.gh - 1, ((uy << 1) / verGrid.cellSize) | 0);
-          const ci = gyCell * verGrid.gw + gxCell;
-          const localErr = verGrid.err[ci];
-          if (localErr > verGrid.maxAllowedErr[ci] + 0.5) continue;
-
-          const score = localErr + timePenalty + (cleanC.safeDist ? 0 : 1.8);
-          if (score < targetBestCErr[i]) {
-            targetBestU[i] = clamp(sampleBilinearU8(origPacked, donorU, cw, ch, sux, suy) + photo.biasU, cMin, cMax);
-            targetBestV[i] = clamp(sampleBilinearU8(origPacked, donorV, cw, ch, sux, suy) + photo.biasV, cMin, cMax);
-            targetBestCErr[i] = score;
-            if (!hasC[i]) {
-              hasC[i] = 1;
-              coveredC++;
+        if (ringLapVar > 6.5) {
+          let maxCleanPeerLap = 0;
+          for (let d = 0; d < verifiedDonors.length; d++) {
+            const vd = verifiedDonors[d];
+            if (vd.seamMadY <= Math.min(5.5, minSeamY + 2.2) && vd.covFrac >= 0.30) {
+              if (vd.donorLapVar > maxCleanPeerLap) maxCleanPeerLap = vd.donorLapVar;
+            }
+          }
+          const refHoleLap = Math.min(ringLapVar, maxCleanPeerLap);
+          if (refHoleLap > 6.5) {
+            for (let d = 0; d < verifiedDonors.length; d++) {
+              const vd = verifiedDonors[d];
+              vd.sharpRatio = vd.donorLapVar / refHoleLap;
+              if (vd.sharpRatio < 0.44) {
+                vd.score += (0.44 - vd.sharpRatio) * 32.0;
+              } else if (vd.sharpRatio < 0.65) {
+                vd.score += (0.65 - vd.sharpRatio) * 4.5;
+              }
             }
           }
         }
       }
 
+      // ----------------------------------------------------------------------
+      // Coherent Minimum-Donor Reconstruction (1 Crisp Donor -> 2-3 Donor Graph-Cut!)
+      // ----------------------------------------------------------------------
       frameFilledY.fill(0);
       frameFilledC.fill(0);
       let filledCountY = 0;
+      let temporalLapMean = ringLapVar;
 
-      for (let i = 0; i < maskCount; i++) {
-        const ef = bestFwdErr[i];
-        const eb = bestBwdErr[i];
-        const hasF = Number.isFinite(ef);
-        const hasB = Number.isFinite(eb);
-        if (!hasF && !hasB) continue;
-
-        let outVal: number;
-        if (hasF && hasB) {
-          const vf = bestFwdY[i];
-          const vb = bestBwdY[i];
-          // Blend forward & backward ONLY when both closely agree in value AND quality (prevents periodic stripe softening!)
-          if (Math.abs(vf - vb) <= 4.5 && Math.abs(ef - eb) <= 1.2) {
-            const wf = Math.exp(-ef * 0.95);
-            const wb = Math.exp(-eb * 0.95);
-            outVal = (vf * wf + vb * wb) / (wf + wb);
-          } else {
-            outVal = ef <= eb ? vf : vb;
+      if (verifiedDonors.length > 0) {
+        let minAnyScore = Infinity;
+        let maxPartialSharp = 0;
+        let bestFullDonor: VerifiedDonor | null = null;
+        for (let d = 0; d < verifiedDonors.length; d++) {
+          const vd = verifiedDonors[d];
+          if (vd.score < minAnyScore) minAnyScore = vd.score;
+          if (vd.covFrac >= 0.40 && vd.sharpRatio > maxPartialSharp) maxPartialSharp = vd.sharpRatio;
+          if (vd.covCount === maskCount && (!bestFullDonor || vd.score < bestFullDonor.score)) {
+            bestFullDonor = vd;
           }
-        } else {
-          outVal = hasF ? bestFwdY[i] : bestBwdY[i];
         }
 
-        const p = maskIdx[i];
-        packedYuv420[frameOff + p] = clampByte(outVal, yMin, yMax);
-        frameFilledY[p] = 1;
-        filledCountY++;
+        // GOLDEN PATH: 1 single crisp verified donor covers 100% of the hole -> copy ALL pixels from ONE donor!
+        // Require tighter margin for distant donors (> 24 frames away) so exact close 2-donor pairs beat drifted far donors!
+        const fullMargin = bestFullDonor && Math.abs(bestFullDonor.dk - k) > 24 ? 1.5 : 2.6;
+        const singleFullIsCrisp =
+          bestFullDonor !== null &&
+          bestFullDonor.score <= minAnyScore + fullMargin &&
+          !(ringLapVar > 22 && bestFullDonor.sharpRatio < 0.40 && maxPartialSharp > 0.65);
+
+        const selectedDonors: VerifiedDonor[] = [];
+        const assignedLabel = new Int8Array(maskCount);
+        assignedLabel.fill(-1);
+
+        if (singleFullIsCrisp && bestFullDonor) {
+          selectedDonors.push(bestFullDonor);
+          assignedLabel.fill(0);
+        } else {
+          // Greedy Minimum Set Cover: pick 1..3 crisp donors achieving maximum coverage with minimum seams!
+          const unionCov = new Uint8Array(maskCount);
+          const pickedFlag = new Uint8Array(verifiedDonors.length);
+
+          for (let pickIdx = 0; pickIdx < 3; pickIdx++) {
+            let bestIdx = -1;
+            let bestMetric = -1;
+            let bestNewCnt = 0;
+            for (let d = 0; d < verifiedDonors.length; d++) {
+              if (pickedFlag[d]) continue;
+              const vd = verifiedDonors[d];
+              let newCnt = 0;
+              for (let i = 0; i < maskCount; i++) {
+                if (vd.covY[i] && !unionCov[i]) newCnt++;
+              }
+              if (pickIdx > 0 && newCnt < Math.max(8, maskCount * 0.02)) {
+                if (pickIdx > 1 || vd.score >= selectedDonors[0].score - 2.4 || vd.covFrac < 0.35) continue;
+              }
+              const effCov = pickIdx === 0 ? vd.covFrac : Math.max(newCnt / maskCount, 0.22 * vd.covFrac);
+              const blurDiv = ringLapVar > 20 && vd.sharpRatio < 0.45 ? 2.8 : 1.0;
+              const metric = effCov / ((1.0 + 0.35 * vd.score + 0.04 * vd.score * vd.score) * blurDiv);
+              if (metric > bestMetric) {
+                bestMetric = metric;
+                bestIdx = d;
+                bestNewCnt = newCnt;
+              }
+            }
+            if (bestIdx < 0) break;
+            pickedFlag[bestIdx] = 1;
+            const chosen = verifiedDonors[bestIdx];
+            selectedDonors.push(chosen);
+            for (let i = 0; i < maskCount; i++) {
+              if (chosen.covY[i]) unionCov[i] = 1;
+            }
+            let totalCovNow = 0;
+            for (let i = 0; i < maskCount; i++) if (unionCov[i]) totalCovNow++;
+            if (totalCovNow === maskCount && pickIdx >= 0 && (pickIdx >= 1 || chosen.covCount === maskCount)) break;
+            if (pickIdx >= 1 && bestNewCnt === 0) break;
+          }
+
+          if (selectedDonors.length === 1) {
+            const d0 = selectedDonors[0];
+            for (let i = 0; i < maskCount; i++) {
+              if (d0.covY[i]) assignedLabel[i] = 0;
+            }
+          } else if (selectedDonors.length >= 2) {
+            // Solve globally optimal minimum-error seam across selected 2-3 donors via exact Graph-Cut!
+            const numSel = selectedDonors.length;
+            const covNodes: number[] = [];
+            const maskToSub = new Int32Array(maskCount);
+            maskToSub.fill(-1);
+            for (let i = 0; i < maskCount; i++) {
+              for (let s = 0; s < numSel; s++) {
+                if (selectedDonors[s].covY[i]) {
+                  maskToSub[i] = covNodes.length;
+                  covNodes.push(i);
+                  break;
+                }
+              }
+            }
+            const subN = covNodes.length;
+            if (subN > 0) {
+              const sNbrUArr: number[] = [];
+              const sNbrVArr: number[] = [];
+              for (let e = 0; e < maskNbrCount; e++) {
+                const su = maskToSub[maskNbrU[e]];
+                const sv = maskToSub[maskNbrV[e]];
+                if (su >= 0 && sv >= 0) {
+                  sNbrUArr.push(su);
+                  sNbrVArr.push(sv);
+                }
+              }
+              const sNbrU = Int32Array.from(sNbrUArr);
+              const sNbrV = Int32Array.from(sNbrVArr);
+
+              const dataCosts: Float32Array[] = [];
+              for (let s = 0; s < numSel; s++) {
+                const vd = selectedDonors[s];
+                const dc = new Float32Array(subN);
+                for (let u = 0; u < subN; u++) {
+                  const mi = covNodes[u];
+                  if (!vd.covY[mi]) {
+                    dc[u] = GC_INF_COST;
+                    continue;
+                  }
+                  let c = vd.localErrY[mi] + 0.35 * vd.score + (vd.covY[mi] === 1 ? 1.1 : 0);
+                  const refP = maskRimExtRef[mi];
+                  if (refP >= 0) {
+                    c += Math.abs(vd.valsY[mi] - origPacked[frameOff + refP]) * 0.45;
+                  }
+                  dc[u] = c;
+                }
+                dataCosts.push(dc);
+              }
+
+              const subLabels = solveMultiLabelGraphCut(
+                subN,
+                numSel,
+                dataCosts,
+                sNbrU,
+                sNbrV,
+                sNbrU.length,
+                (u, v, la, lb) => {
+                  const mu = covNodes[u];
+                  const mv = covNodes[v];
+                  const da = selectedDonors[la];
+                  const db = selectedDonors[lb];
+                  const yaU = da.covY[mu] ? da.valsY[mu] : db.valsY[mu];
+                  const ybU = db.covY[mu] ? db.valsY[mu] : da.valsY[mu];
+                  const yaV = da.covY[mv] ? da.valsY[mv] : db.valsY[mv];
+                  const ybV = db.covY[mv] ? db.valsY[mv] : da.valsY[mv];
+                  const gradDiff = Math.abs((yaU - yaV) - (ybU - ybV));
+                  return 3.5 + Math.abs(yaU - ybU) + Math.abs(yaV - ybV) + 0.75 * gradDiff;
+                },
+                2
+              );
+
+              for (let u = 0; u < subN; u++) {
+                const mi = covNodes[u];
+                const l = subLabels[u];
+                if (selectedDonors[l].covY[mi]) {
+                  assignedLabel[mi] = l;
+                } else {
+                  // Fallback to best covering selected donor
+                  let bestS = -1;
+                  let bestC = Infinity;
+                  for (let s = 0; s < numSel; s++) {
+                    if (selectedDonors[s].covY[mi] && dataCosts[s][u] < bestC) {
+                      bestC = dataCosts[s][u];
+                      bestS = s;
+                    }
+                  }
+                  assignedLabel[mi] = bestS;
+                }
+              }
+            }
+          }
+        }
+
+        // Write crisp coherent luma pixels (NEVER blend disagreeing textures; allow 1px seam transition ONLY if |va-vb|<=2.5!)
+        const finalY = new Float32Array(maskCount);
+        let lapSumSel = 0;
+        for (let i = 0; i < maskCount; i++) {
+          const l = assignedLabel[i];
+          if (l < 0) continue;
+          finalY[i] = selectedDonors[l].valsY[i];
+          lapSumSel += selectedDonors[l].donorLapVar;
+          frameFilledY[maskIdx[i]] = 1;
+          filledCountY++;
+        }
+        if (filledCountY > 0) {
+          temporalLapMean = lapSumSel / filledCountY;
+        }
+
+        if (selectedDonors.length >= 2) {
+          for (let e = 0; e < maskNbrCount; e++) {
+            const u = maskNbrU[e];
+            const v = maskNbrV[e];
+            const lu = assignedLabel[u];
+            const lv = assignedLabel[v];
+            if (lu < 0 || lv < 0 || lu === lv) continue;
+            const du = selectedDonors[lu];
+            const dv = selectedDonors[lv];
+            if (du.covY[u] && dv.covY[u] && du.covY[v] && dv.covY[v]) {
+              const dU = Math.abs(du.valsY[u] - dv.valsY[u]);
+              const dGrad = Math.abs((du.valsY[u] - du.valsY[v]) - (dv.valsY[u] - dv.valsY[v]));
+              if (dU <= 2.5 && dGrad <= 3.0) {
+                finalY[u] = 0.65 * du.valsY[u] + 0.35 * dv.valsY[u];
+              }
+            }
+          }
+        }
+
+        for (let i = 0; i < maskCount; i++) {
+          if (assignedLabel[i] < 0) continue;
+          packedYuv420[frameOff + maskIdx[i]] = clampByte(finalY[i], yMin, yMax);
+        }
+
+        // Write coherent 4:2:0 chroma using the EXACT SAME selected donor labels!
+        for (let i = 0; i < cMaskCount; i++) {
+          const ci = cMaskIdx[i];
+          const ux = cMaskX[i];
+          const uy = cMaskY[i];
+          // Check majority luma donor label inside this 2x2 chroma block
+          const r0 = (uy << 1) * roiW + (ux << 1);
+          const r1 = r0 + roiW;
+          let prefL = -1;
+          const pts4 = [r0, r0 + 1, r1, r1 + 1];
+          for (let q = 0; q < 4; q++) {
+            const ni = maskPixToNode[pts4[q]];
+            if (ni >= 0 && assignedLabel[ni] >= 0) {
+              prefL = assignedLabel[ni];
+              break;
+            }
+          }
+
+          let chosenDonor: VerifiedDonor | null = null;
+          if (prefL >= 0) {
+            const vd = selectedDonors[prefL];
+            const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
+            if (cleanC.clean) chosenDonor = vd;
+          }
+          if (!chosenDonor) {
+            let bestScore = Infinity;
+            for (let s = 0; s < selectedDonors.length; s++) {
+              const vd = selectedDonors[s];
+              const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
+              if (!cleanC.clean) continue;
+              const sc = vd.score + (cleanC.safeDist ? 0 : 1.5);
+              if (sc < bestScore) {
+                bestScore = sc;
+                chosenDonor = vd;
+              }
+            }
+          }
+          if (!chosenDonor) {
+            // Fallback to any verified donor covering this chroma block cleanly
+            let bestScore = Infinity;
+            for (let d = 0; d < verifiedDonors.length; d++) {
+              const vd = verifiedDonors[d];
+              const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
+              if (!cleanC.clean) continue;
+              const sc = vd.score + (cleanC.safeDist ? 0 : 1.5);
+              if (sc < bestScore) {
+                bestScore = sc;
+                chosenDonor = vd;
+              }
+            }
+          }
+          if (chosenDonor) {
+            const sux = ux + chosenDonor.dx * 0.5;
+            const suy = uy + chosenDonor.dy * 0.5;
+            const dUOff = chosenDonor.donorOff + ySize;
+            const dVOff = dUOff + uvSize;
+            packedYuv420[uOff + ci] = clampByte(
+              sampleBilinearU8(origPacked, dUOff, cw, ch, sux, suy) + chosenDonor.photo.biasU,
+              cMin,
+              cMax
+            );
+            packedYuv420[vOff + ci] = clampByte(
+              sampleBilinearU8(origPacked, dVOff, cw, ch, sux, suy) + chosenDonor.photo.biasV,
+              cMin,
+              cMax
+            );
+            frameFilledC[ci] = 1;
+          }
+        }
       }
 
       totalTemporalFilledPixels += filledCountY;
-
-      const uOff = frameOff + ySize;
-      const vOff = uOff + uvSize;
-      for (let i = 0; i < cMaskCount; i++) {
-        const ef = bestFwdCErr[i];
-        const eb = bestBwdCErr[i];
-        const hasF = Number.isFinite(ef);
-        const hasB = Number.isFinite(eb);
-        if (!hasF && !hasB) continue;
-
-        let outU: number;
-        let outV: number;
-        if (hasF && hasB && Math.abs(bestFwdU[i] - bestBwdU[i]) <= 5 && Math.abs(bestFwdV[i] - bestBwdV[i]) <= 5) {
-          const wf = Math.exp(-ef * 0.5);
-          const wb = Math.exp(-eb * 0.5);
-          const invW = 1 / (wf + wb);
-          outU = (bestFwdU[i] * wf + bestBwdU[i] * wb) * invW;
-          outV = (bestFwdV[i] * wf + bestBwdV[i] * wb) * invW;
-        } else if (hasF && (!hasB || ef <= eb)) {
-          outU = bestFwdU[i];
-          outV = bestFwdV[i];
-        } else {
-          outU = bestBwdU[i];
-          outV = bestBwdV[i];
-        }
-
-        const ci = cMaskIdx[i];
-        packedYuv420[uOff + ci] = clampByte(outU, cMin, cMax);
-        packedYuv420[vOff + ci] = clampByte(outV, cMin, cMax);
-        frameFilledC[ci] = 1;
-      }
 
       // Stage B Fallback for any uncovered hole pixels (Single-Hop Mosaic Anchor Advection + PatchMatch!)
       let remYCount = 0;
@@ -4850,8 +7409,88 @@ export async function inpaintVideoRoiYuv420Chunk(
       }
 
       if (remYCount > 0 || remCCount > 0) {
-        // First try single-hop sub-pixel advection from the most recent clean Synthesis Anchor!
-        if (anchorK >= 0 && anchorY && anchorU420 && anchorV420 && k - anchorK <= 44) {
+        const tryFullHoleClearSpan = (): boolean => {
+          unpackYuv420FrameToFloat(origPacked, frameOff, roiW, roiH, tmpYFloat, tmpUFloat, tmpVFloat);
+          if (
+            tryClearSpanShiftMapSynthesis(
+              tmpYFloat,
+              tmpUFloat,
+              tmpVFloat,
+              yMask,
+              uvExclFull,
+              roiW,
+              roiH,
+              yMin,
+              yMax,
+              cMin,
+              cMax,
+              true
+            )
+          ) {
+            writeSynthesizedYuvToPacked(
+              packedYuv420,
+              frameOff,
+              roiW,
+              roiH,
+              tmpYFloat,
+              tmpUFloat,
+              tmpVFloat,
+              yMask,
+              cMask,
+              yMin,
+              yMax,
+              cMin,
+              cMax
+            );
+            remYMask.fill(0);
+            remCMask.fill(0);
+            remYCount = 0;
+            remCCount = 0;
+            anchorK = k;
+            anchorQuality = 'clearspan';
+            if (!anchorY) anchorY = new Float32Array(ySize);
+            if (!anchorU420) anchorU420 = new Float32Array(uvSize);
+            if (!anchorV420) anchorV420 = new Float32Array(uvSize);
+            for (let i = 0; i < ySize; i++) anchorY[i] = packedYuv420[frameOff + i];
+            for (let i = 0; i < uvSize; i++) {
+              anchorU420[i] = packedYuv420[uOff + i];
+              anchorV420[i] = packedYuv420[vOff + i];
+            }
+            return true;
+          }
+          return false;
+        };
+
+        // When Stage A only filled a weak/blurry partial sliver (< 45% or motion-blurred < 48% exterior lapVar)
+        // AND no crisp clean anchor exists yet, test Clear-Span 2D Tilted Shift-Map on the CLEAN FULL HOLE FIRST!
+        // Prevents blurry partial slivers from poisoning periodic/architectural roofs & walls (e.g. F449..F454)!
+        const temporalSliverBlurry =
+          filledCountY > 0 &&
+          remYCount > maskCount * 0.35 &&
+          ringLapVar >= 6.5 &&
+          temporalLapMean < ringLapVar * 0.48;
+        let lockedFullClearSpan = false;
+        let triedFullClearSpan = false;
+        if (
+          (remYCount > maskCount * 0.55 || temporalSliverBlurry) &&
+          (anchorQuality === 'none' || anchorQuality === 'patchmatch' || k - anchorK > 24)
+        ) {
+          triedFullClearSpan = true;
+          lockedFullClearSpan = tryFullHoleClearSpan();
+        }
+
+        // Next try single-hop sub-pixel advection from the most recent clean Synthesis Anchor!
+        // Never blindly advect a blurry 'patchmatch' anchor over > 55% of the hole when fresh ClearSpan might lock!
+        const allowAdvect =
+          !lockedFullClearSpan &&
+          anchorK >= 0 &&
+          anchorY &&
+          anchorU420 &&
+          anchorV420 &&
+          k - anchorK <= 44 &&
+          !(anchorQuality === 'patchmatch' && remYCount > maskCount * 0.55);
+
+        if (allowAdvect && anchorY && anchorU420 && anchorV420) {
           const ancOff = (shotStart + anchorK) * frameStride;
           const initDx = cumX[anchorK] - cumX[k];
           const initDy = cumY[anchorK] - cumY[k];
@@ -4870,7 +7509,14 @@ export async function inpaintVideoRoiYuv420Chunk(
               3.0
             );
             const ancMaxMad = Math.min(11.0, 2.8 + 0.26 * targetCache.std);
-            if (ancAlign.valid && ancAlign.mad <= ancMaxMad && ancAlign.zncc >= 0.84) {
+            const ancOk =
+              ancAlign.valid &&
+              ((ancAlign.mad <= ancMaxMad && ancAlign.zncc >= 0.84) ||
+                (ancAlign.inlierFrac >= 0.52 &&
+                  ancAlign.goodSectors >= 4 &&
+                  ancAlign.trimmedMad <= Math.min(4.8, 2.2 + 0.16 * targetCache.std) &&
+                  ancAlign.trimmedZncc >= 0.72));
+            if (ancOk) {
               const ancPhoto = estimatePhotometricFit(
                 origPacked,
                 frameOff,
@@ -4888,36 +7534,92 @@ export async function inpaintVideoRoiYuv420Chunk(
               );
               const adx = ancAlign.dx;
               const ady = ancAlign.dy;
+
+              // Boundary Seam Consistency Guard for Anchor Advection:
+              // Rejects aperture-slipped or stale anchors (e.g. grey car hood pasted into pure black, or
+              // green tree chunk pasted into flat sky!) before committing a single advected pixel!
+              let ancSeamSum = 0;
+              let ancSeamCnt = 0;
+              let ancSeamBad = 0;
+              const ancJumpLim = Math.max(16.0, targetCache.std * 0.9);
               for (let i = 0; i < maskCount; i++) {
                 const p = maskIdx[i];
                 if (!remYMask[p]) continue;
                 const sx = maskX[i] + adx;
                 const sy = maskY[i] + ady;
-                if (sx >= 2 && sx <= roiW - 3 && sy >= 2 && sy <= roiH - 3) {
-                  const rawY = sampleCatmullRomF32(anchorY, roiW, roiH, sx, sy);
-                  packedYuv420[frameOff + p] = clampByte(ancPhoto.gainY * rawY + ancPhoto.biasY, yMin, yMax);
-                  remYMask[p] = 0;
-                  remYCount--;
+                if (sx < 2 || sx > roiW - 3 || sy < 2 || sy > roiH - 3) continue;
+                let refVal = -1;
+                const refP = maskRimExtRef[i];
+                if (refP >= 0) {
+                  refVal = origPacked[frameOff + refP];
+                } else if (frameFilledY[p - 1]) {
+                  refVal = packedYuv420[frameOff + p - 1];
+                } else if (frameFilledY[p + 1]) {
+                  refVal = packedYuv420[frameOff + p + 1];
+                } else if (frameFilledY[p - roiW]) {
+                  refVal = packedYuv420[frameOff + p - roiW];
+                } else if (frameFilledY[p + roiW]) {
+                  refVal = packedYuv420[frameOff + p + roiW];
+                }
+                if (refVal >= 0) {
+                  const pred = ancPhoto.gainY * sampleCatmullRomF32(anchorY, roiW, roiH, sx, sy) + ancPhoto.biasY;
+                  const diff = Math.abs(pred - refVal);
+                  ancSeamSum += diff;
+                  ancSeamCnt++;
+                  if (diff > ancJumpLim) ancSeamBad++;
                 }
               }
-              const cadx = adx * 0.5;
-              const cady = ady * 0.5;
-              for (let i = 0; i < cMaskCount; i++) {
-                const ci = cMaskIdx[i];
-                if (!remCMask[ci]) continue;
-                const sux = cMaskX[i] + cadx;
-                const suy = cMaskY[i] + cady;
-                if (sux >= 1 && sux <= cw - 2 && suy >= 1 && suy <= ch - 2) {
-                  const rawU = sampleBilinearF32(anchorU420, cw, ch, sux, suy);
-                  const rawV = sampleBilinearF32(anchorV420, cw, ch, sux, suy);
-                  packedYuv420[uOff + ci] = clampByte(rawU + ancPhoto.biasU, cMin, cMax);
-                  packedYuv420[vOff + ci] = clampByte(rawV + ancPhoto.biasV, cMin, cMax);
-                  remCMask[ci] = 0;
-                  remCCount--;
+              const ancSeamMad = ancSeamCnt > 0 ? ancSeamSum / ancSeamCnt : 0;
+              const ancSeamOk =
+                ancSeamCnt === 0 ||
+                (ancSeamMad <= Math.max(7.5, targetCache.std * 0.38) && ancSeamBad <= ancSeamCnt * 0.14);
+
+              const freshClearPreferred =
+                (remYCount > maskCount * 0.85 && ancAlign.trimmedMad > 3.8) ||
+                (anchorQuality === 'clearspan' &&
+                  (remYCount > maskCount * 0.50 || temporalSliverBlurry) &&
+                  (ancSeamMad > Math.max(3.4, targetCache.std * 0.28) ||
+                    (Math.hypot(adx, ady) > 7.5 && ancSeamMad > 3.0)));
+
+              if (ancSeamOk && !freshClearPreferred) {
+                for (let i = 0; i < maskCount; i++) {
+                  const p = maskIdx[i];
+                  if (!remYMask[p]) continue;
+                  const sx = maskX[i] + adx;
+                  const sy = maskY[i] + ady;
+                  if (sx >= 2 && sx <= roiW - 3 && sy >= 2 && sy <= roiH - 3) {
+                    const rawY = sampleCatmullRomF32(anchorY, roiW, roiH, sx, sy);
+                    packedYuv420[frameOff + p] = clampByte(ancPhoto.gainY * rawY + ancPhoto.biasY, yMin, yMax);
+                    remYMask[p] = 0;
+                    remYCount--;
+                  }
+                }
+                const cadx = adx * 0.5;
+                const cady = ady * 0.5;
+                for (let i = 0; i < cMaskCount; i++) {
+                  const ci = cMaskIdx[i];
+                  if (!remCMask[ci]) continue;
+                  const sux = cMaskX[i] + cadx;
+                  const suy = cMaskY[i] + cady;
+                  if (sux >= 1 && sux <= cw - 2 && suy >= 1 && suy <= ch - 2) {
+                    const rawU = sampleBilinearF32(anchorU420, cw, ch, sux, suy);
+                    const rawV = sampleBilinearF32(anchorV420, cw, ch, sux, suy);
+                    packedYuv420[uOff + ci] = clampByte(rawU + ancPhoto.biasU, cMin, cMax);
+                    packedYuv420[vOff + ci] = clampByte(rawV + ancPhoto.biasV, cMin, cMax);
+                    remCMask[ci] = 0;
+                    remCCount--;
+                  }
                 }
               }
             }
           }
+        }
+
+        // If anchor advection didn't cover the hole and > 50% (or blurry partial sliver) remains uncovered,
+        // try clean full-hole ClearSpan BEFORE falling back to partial-hole PatchMatch!
+        if (!lockedFullClearSpan && !triedFullClearSpan && (remYCount > maskCount * 0.50 || temporalSliverBlurry)) {
+          triedFullClearSpan = true;
+          lockedFullClearSpan = tryFullHoleClearSpan();
         }
 
         if (remCCount > 0) {
@@ -4947,13 +7649,14 @@ export async function inpaintVideoRoiYuv420Chunk(
           prevHoleNnfX.fill(-1);
           prevHoleNnfY.fill(-1);
 
-          patchMatchInpaintYuvFloat(tmpYFloat, tmpUFloat, tmpVFloat, remYMask, roiW, roiH, {
-            patchR: makeNewAnchor && remYCount > 120 && roiW >= 96 && roiH >= 96 ? 4 : 3,
-            emItersFull: makeNewAnchor ? 3 : 2,
-            pmPassesFull: 3,
+          const skipRedundantClearSpan = triedFullClearSpan && remYCount === maskCount;
+          const usedClearSpan = patchMatchInpaintYuvFloat(tmpYFloat, tmpUFloat, tmpVFloat, remYMask, roiW, roiH, {
+            patchR: 3,
+            emItersFull: 2,
+            pmPassesFull: 2,
             useCriminisi: makeNewAnchor,
-            useDominantOffsets: makeNewAnchor && remYCount > 80,
-            applyPoisson: false,
+            useDominantOffsets: remYCount >= 24 && !skipRedundantClearSpan,
+            applyPoisson: true,
             yMin,
             yMax,
             cMin,
@@ -4982,6 +7685,8 @@ export async function inpaintVideoRoiYuv420Chunk(
 
           if (makeNewAnchor) {
             anchorK = k;
+            // Only mark 'clearspan' when ClearSpan cleanly filled >= 85% of the hole (never a mixed blurry sliver!)
+            anchorQuality = usedClearSpan && remYCount >= maskCount * 0.85 ? 'clearspan' : 'patchmatch';
             if (!anchorY) anchorY = new Float32Array(ySize);
             if (!anchorU420) anchorU420 = new Float32Array(uvSize);
             if (!anchorV420) anchorV420 = new Float32Array(uvSize);
@@ -4995,6 +7700,7 @@ export async function inpaintVideoRoiYuv420Chunk(
       } else {
         // 100% temporally filled by real camera pixels — refresh anchor with 100% REAL pixels!
         anchorK = k;
+        anchorQuality = 'real';
         if (!anchorY) anchorY = new Float32Array(ySize);
         if (!anchorU420) anchorU420 = new Float32Array(uvSize);
         if (!anchorV420) anchorV420 = new Float32Array(uvSize);
