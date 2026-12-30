@@ -1,5 +1,28 @@
 apply plugin: 'com.android.application'
 
+def releaseKeystorePath = System.getenv("ZERODROP_KEYSTORE_PATH")?.trim()
+def releaseKeystorePassword = System.getenv("ZERODROP_KEYSTORE_PASSWORD")
+def releaseKeyAlias = System.getenv("ZERODROP_KEY_ALIAS")?.trim()
+def releaseKeyPassword = System.getenv("ZERODROP_KEY_PASSWORD")
+def releaseKeystoreFile = releaseKeystorePath ? file(releaseKeystorePath) : null
+def hasReleaseSigningConfig = (
+    releaseKeystoreFile != null &&
+    releaseKeystoreFile.isFile() &&
+    releaseKeystorePassword != null && !releaseKeystorePassword.isEmpty() &&
+    releaseKeyAlias != null && !releaseKeyAlias.isEmpty() &&
+    releaseKeyPassword != null && !releaseKeyPassword.isEmpty()
+)
+
+def isCiOrStrictRelease = (
+    "true".equalsIgnoreCase(System.getenv("CI") ?: "") ||
+    "true".equalsIgnoreCase(System.getenv("ZERODROP_REQUIRE_RELEASE_SIGNING") ?: "")
+)
+def allowDebugSigningForRelease = (
+    !isCiOrStrictRelease &&
+    project.hasProperty("allowDebugSigningForRelease") &&
+    "true".equalsIgnoreCase(project.property("allowDebugSigningForRelease").toString())
+)
+
 android {
     namespace = "app.zerodrop.mobile"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -18,25 +41,53 @@ android {
     }
     signingConfigs {
         release {
-            def ksPath = System.getenv("ZERODROP_KEYSTORE_PATH")
-            if (ksPath != null && !ksPath.trim().isEmpty()) {
-                storeFile file(ksPath)
-                storePassword System.getenv("ZERODROP_KEYSTORE_PASSWORD") ?: ""
-                keyAlias System.getenv("ZERODROP_KEY_ALIAS") ?: ""
-                keyPassword System.getenv("ZERODROP_KEY_PASSWORD") ?: ""
+            if (hasReleaseSigningConfig) {
+                storeFile releaseKeystoreFile
+                storePassword releaseKeystorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
             }
         }
     }
     buildTypes {
         release {
-            def ksPath = System.getenv("ZERODROP_KEYSTORE_PATH")
-            if (ksPath != null && !ksPath.trim().isEmpty() && file(ksPath).exists()) {
+            if (hasReleaseSigningConfig) {
                 signingConfig signingConfigs.release
-            } else {
+            } else if (allowDebugSigningForRelease) {
                 signingConfig signingConfigs.debug
             }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def releasePackagingTasks = ['assembleRelease', 'bundleRelease', 'packageRelease', 'signReleaseBundle'] as Set
+    def runningReleaseTask = taskGraph.allTasks.find { task ->
+        task.project == project && releasePackagingTasks.contains(task.name)
+    }
+    if (runningReleaseTask != null && !hasReleaseSigningConfig) {
+        if (allowDebugSigningForRelease) {
+            logger.warn("WARNING: Building '${runningReleaseTask.name}' with debug signing because -PallowDebugSigningForRelease=true was explicitly passed locally.")
+        } else {
+            def missing = []
+            if (!releaseKeystorePath) {
+                missing << "ZERODROP_KEYSTORE_PATH (unset)"
+            } else if (releaseKeystoreFile == null || !releaseKeystoreFile.isFile()) {
+                missing << "ZERODROP_KEYSTORE_PATH (file not found: ${releaseKeystorePath})"
+            }
+            if (!releaseKeystorePassword) missing << "ZERODROP_KEYSTORE_PASSWORD"
+            if (!releaseKeyAlias) missing << "ZERODROP_KEY_ALIAS"
+            if (!releaseKeyPassword) missing << "ZERODROP_KEY_PASSWORD"
+
+            def hint = isCiOrStrictRelease
+                ? "Release signing is strictly required when CI=true or ZERODROP_REQUIRE_RELEASE_SIGNING=true (debug fallback is disallowed)."
+                : "Set all 4 release signing environment variables, run ./gradlew assembleDebug for debug builds, or pass -PallowDebugSigningForRelease=true for local-only release testing."
+            throw new org.gradle.api.GradleException(
+                "Refusing to run '${runningReleaseTask.name}' without a valid Android release signing configuration. " +
+                "Missing/invalid: ${missing.join(', ')}. ${hint}"
+            )
         }
     }
 }

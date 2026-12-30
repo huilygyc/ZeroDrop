@@ -104,6 +104,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Android release signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ZERODROP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.ZERODROP_KEYSTORE_PASSWORD }}
+          ZERODROP_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.ZERODROP_KEY_ALIAS }}
+          ZERODROP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ZERODROP_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${ZERODROP_KEYSTORE_PASSWORD:-}" ] || MISSING+=("ANDROID_KEYSTORE_PASSWORD (or ZERODROP_KEYSTORE_PASSWORD)")
+          [ -n "${ZERODROP_KEY_ALIAS:-}" ] || MISSING+=("ANDROID_KEY_ALIAS (or ZERODROP_KEY_ALIAS)")
+          [ -n "${ZERODROP_KEY_PASSWORD:-}" ] || MISSING+=("ANDROID_KEY_PASSWORD (or ZERODROP_KEY_PASSWORD)")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            for SECRET_NAME in "${MISSING[@]}"; do
+              echo "::error::Missing required Android release signing secret: ${SECRET_NAME}"
+            done
+            echo "::error::Refusing to build an unsigned or debug-signed Android release APK. Configure all 4 signing secrets in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -122,28 +142,99 @@ jobs:
           fi
       - run: npm ci
       - run: npm run build:android
-      - name: Build Android APK
+      - name: Build & Verify Release-Signed Android APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ZERODROP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ZERODROP_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ZERODROP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ZERODROP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.ZERODROP_KEYSTORE_PASSWORD }}
+          ZERODROP_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.ZERODROP_KEY_ALIAS }}
+          ZERODROP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ZERODROP_KEY_PASSWORD }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 || secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          ZERODROP_REQUIRE_RELEASE_SIGNING: 'true'
         run: |
+          set -euo pipefail
+          MISSING=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${ZERODROP_KEYSTORE_PASSWORD:-}" ] || MISSING+=("ANDROID_KEYSTORE_PASSWORD (or ZERODROP_KEYSTORE_PASSWORD)")
+          [ -n "${ZERODROP_KEY_ALIAS:-}" ] || MISSING+=("ANDROID_KEY_ALIAS (or ZERODROP_KEY_ALIAS)")
+          [ -n "${ZERODROP_KEY_PASSWORD:-}" ] || MISSING+=("ANDROID_KEY_PASSWORD (or ZERODROP_KEY_PASSWORD)")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            for SECRET_NAME in "${MISSING[@]}"; do
+              echo "::error::Missing required Android release signing secret: ${SECRET_NAME}"
+            done
+            exit 1
+          fi
+
           chmod +x gradlew
           VERSION=$(node -p "require('../package.json').version")
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ZERODROP_KEYSTORE_PASSWORD" ] && [ -n "$ZERODROP_KEY_ALIAS" ] && [ -n "$ZERODROP_KEY_PASSWORD" ]; then
-            KS_FILE="${RUNNER_TEMP}/zerodrop-release.keystore"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
-            export ZERODROP_KEYSTORE_PATH="$KS_FILE"
-            ./gradlew assembleRelease
-            rm -f "$KS_FILE"
-            cp app/build/outputs/apk/release/app-release.apk "../ZeroDrop-Android-${VERSION}.apk"
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 / signing secrets not configured — falling back to assembleDebug (in-place upgrades across CI runs require a persistent release keystore)."
-            ./gradlew assembleDebug
-            cp app/build/outputs/apk/debug/app-debug.apk "../ZeroDrop-Android-${VERSION}.apk"
+
+          KS_FILE="${RUNNER_TEMP}/zerodrop-release.keystore"
+          trap 'rm -f "$KS_FILE"' EXIT
+
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_FILE"; then
+            echo "::error::Failed to base64-decode ANDROID_KEYSTORE_BASE64."
+            exit 1
           fi
+          if [ ! -s "$KS_FILE" ]; then
+            echo "::error::Decoded Android release keystore file is empty."
+            exit 1
+          fi
+          chmod 600 "$KS_FILE"
+
+          if ! keytool -list -keystore "$KS_FILE" -alias "$ZERODROP_KEY_ALIAS" -storepass:env ZERODROP_KEYSTORE_PASSWORD >/dev/null; then
+            echo "::error::Failed to validate keystore or alias '${ZERODROP_KEY_ALIAS}' via keytool. Verify ANDROID_KEYSTORE_BASE64, keystore password, and key alias secrets."
+            exit 1
+          fi
+
+          export ZERODROP_KEYSTORE_PATH="$KS_FILE"
+          export ZERODROP_REQUIRE_RELEASE_SIGNING=true
+          ./gradlew assembleRelease
+
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected release APK not found at ${APK_PATH}"
+            exit 1
+          fi
+
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            echo "Verifying APK signature with: ${APKSIGNER}"
+            CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          else
+            echo "apksigner not found under ${SDK_DIR}/build-tools; falling back to keytool -printcert"
+            CERT_OUTPUT="$(keytool -printcert -jarfile "$APK_PATH")"
+          fi
+          echo "$CERT_OUTPUT"
+
+          if printf '%s\n' "$CERT_OUTPUT" | grep -qi 'CN=Android Debug'; then
+            echo "::error::Built APK is signed with an Android Debug certificate (CN=Android Debug)! Refusing to publish."
+            exit 1
+          fi
+
+          ACTUAL_SHA256="$(printf '%s\n' "$CERT_OUTPUT" | grep -Ei '(SHA-256 digest:|^[[:space:]]*SHA-?256:)' | head -n 1 | sed -E 's/^.*SHA-?256( digest)?:[[:space:]]*//I' | tr -cd '0-9A-Fa-f' | tr 'A-F' 'a-f')"
+          if [ "${#ACTUAL_SHA256}" -ne 64 ]; then
+            echo "::error::Failed to extract valid 64-hex-character SHA-256 signing certificate fingerprint from APK."
+            exit 1
+          fi
+          echo "Android release APK signing certificate SHA-256: ${ACTUAL_SHA256}"
+
+          if [ -n "${ANDROID_SIGNING_CERT_SHA256:-}" ]; then
+            EXPECTED_SHA256="$(printf '%s' "$ANDROID_SIGNING_CERT_SHA256" | tr -cd '0-9A-Fa-f' | tr 'A-F' 'a-f')"
+            if [ "${#EXPECTED_SHA256}" -ne 64 ]; then
+              echo "::error::ANDROID_SIGNING_CERT_SHA256 is set but is not a valid 64-hex-character SHA-256 fingerprint."
+              exit 1
+            fi
+            if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+              echo "::error::Android APK signing certificate SHA-256 mismatch! Expected: ${EXPECTED_SHA256}, Actual: ${ACTUAL_SHA256}"
+              exit 1
+            fi
+            echo "Verified APK signing certificate matches expected ANDROID_SIGNING_CERT_SHA256."
+          else
+            echo "::notice::ANDROID_SIGNING_CERT_SHA256 is not configured; skipped fingerprint pinning check. Set vars.ANDROID_SIGNING_CERT_SHA256=${ACTUAL_SHA256} to pin this release signing key."
+          fi
+
+          cp "$APK_PATH" "../ZeroDrop-Android-${VERSION}.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: zerodrop-android

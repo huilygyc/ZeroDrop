@@ -163,8 +163,6 @@ export default defineConfig({
         globIgnores: [
           '**/node_modules/**/*',
           'ort/**',
-          'assets/pdf.worker-*.js',
-          'assets/pdf.worker.min-*.mjs',
           'assets/ort.bundle.min-*.js',
           'assets/ort.webgpu.bundle.min-*.js',
         ],
@@ -177,20 +175,6 @@ export default defineConfig({
               cacheName: `zerodrop-lazy-engines-${pkgVersion}`,
               expiration: {
                 maxEntries: 8,
-                maxAgeSeconds: 60 * 60 * 24 * 60,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
-            urlPattern: /\/assets\/pdf\.worker-.*\.js$/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: `zerodrop-pdf-worker-${pkgVersion}`,
-              expiration: {
-                maxEntries: 4,
                 maxAgeSeconds: 60 * 60 * 24 * 60,
               },
               cacheableResponse: {

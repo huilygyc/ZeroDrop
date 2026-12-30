@@ -2,39 +2,116 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, degrees, type PDFImage, type PDFPage } from 'pdf-lib';
 import PdfWorker from './pdf.worker?worker';
 
-let sharedPdfWorker: pdfjsLib.PDFWorker | null = null;
-let sharedWorkerPort: Worker | null = null;
+interface SharedPdfWorkerEntry {
+  worker: pdfjsLib.PDFWorker;
+  port: Worker;
+  ready: boolean;
+  failedError: Error | null;
+  failListeners: Set<(err: Error) => void>;
+  fail: (err: Error) => void;
+}
 
-function getSharedPdfWorker(): pdfjsLib.PDFWorker | undefined {
-  if (typeof Worker === 'undefined') return undefined;
-  if (sharedPdfWorker && !sharedPdfWorker.destroyed) {
-    return sharedPdfWorker;
+const PDF_WORKER_STARTUP_TIMEOUT_MS = 20000;
+
+let sharedWorkerEntry: SharedPdfWorkerEntry | null = null;
+
+function resetSharedPdfWorker(targetPort?: Worker | null): void {
+  if (targetPort && sharedWorkerEntry?.port !== targetPort) {
+    return;
   }
-  if (sharedWorkerPort) {
+  const entry = sharedWorkerEntry;
+  sharedWorkerEntry = null;
+  if (!entry) return;
+
+  if (pdfjsLib.GlobalWorkerOptions.workerPort === entry.port) {
+    pdfjsLib.GlobalWorkerOptions.workerPort = null;
+  }
+  if (!entry.worker.destroyed) {
     try {
-      sharedWorkerPort.terminate();
+      entry.worker.destroy();
     } catch {
       // ignore
     }
-    sharedWorkerPort = null;
   }
   try {
-    const port = new PdfWorker();
-    sharedWorkerPort = port;
-    pdfjsLib.GlobalWorkerOptions.workerPort = port;
-    sharedPdfWorker = new pdfjsLib.PDFWorker({ port: port as unknown as null });
-    return sharedPdfWorker;
+    entry.port.terminate();
   } catch {
-    if (sharedWorkerPort) {
+    // ignore
+  }
+}
+
+function getSharedPdfWorkerEntry(): SharedPdfWorkerEntry | undefined {
+  if (typeof Worker === 'undefined') return undefined;
+  if (sharedWorkerEntry && !sharedWorkerEntry.failedError && !sharedWorkerEntry.worker.destroyed) {
+    return sharedWorkerEntry;
+  }
+  resetSharedPdfWorker();
+
+  let port: Worker | null = null;
+  try {
+    port = new PdfWorker();
+    pdfjsLib.GlobalWorkerOptions.workerPort = port;
+    const worker = new pdfjsLib.PDFWorker({ port: port as unknown as null });
+
+    const entry: SharedPdfWorkerEntry = {
+      worker,
+      port,
+      ready: false,
+      failedError: null,
+      failListeners: new Set(),
+      fail(err: Error) {
+        if (entry.failedError) return;
+        entry.failedError = err;
+        resetSharedPdfWorker(entry.port);
+        const listeners = Array.from(entry.failListeners);
+        entry.failListeners.clear();
+        for (const listener of listeners) {
+          try {
+            listener(err);
+          } catch {
+            // ignore
+          }
+        }
+      },
+    };
+
+    const onFirstMessage = () => {
+      entry.ready = true;
+      port?.removeEventListener('message', onFirstMessage);
+    };
+    const onWorkerError = (ev: Event) => {
+      if (typeof ev.preventDefault === 'function') {
+        ev.preventDefault();
+      }
+      const msg =
+        'message' in ev && typeof (ev as ErrorEvent).message === 'string' && (ev as ErrorEvent).message
+          ? `: ${(ev as ErrorEvent).message}`
+          : '';
+      entry.fail(
+        new Error(
+          `PDF worker failed to load${msg}. If you are offline, reload once while online so offline assets can finish caching.`
+        )
+      );
+    };
+
+    port.addEventListener('message', onFirstMessage);
+    port.addEventListener('error', onWorkerError);
+    port.addEventListener('messageerror', onWorkerError);
+
+    sharedWorkerEntry = entry;
+    return entry;
+  } catch {
+    if (port) {
+      if (pdfjsLib.GlobalWorkerOptions.workerPort === port) {
+        pdfjsLib.GlobalWorkerOptions.workerPort = null;
+      }
       try {
-        sharedWorkerPort.terminate();
+        port.terminate();
       } catch {
         // ignore
       }
-      sharedWorkerPort = null;
     }
-    pdfjsLib.GlobalWorkerOptions.workerPort = null;
-    sharedPdfWorker = null;
+    sharedWorkerEntry = null;
     return undefined;
   }
 }
@@ -44,15 +121,63 @@ export { pdfjsLib };
 /**
  * Safely opens a PDF with pdfjs-dist by cloning the underlying bytes first,
  * since pdf.js transfers the ArrayBuffer to its Web Worker (detaching the original).
- * Uses a Vite-transpiled ES2018 IIFE Worker (no module worker / Promise.withResolvers crash on older WebViews).
+ * Uses a Vite-transpiled ES2018 IIFE Worker (no module worker / Promise.withResolvers crash on older WebViews)
+ * and fails cleanly instead of hanging forever if the worker script cannot load (e.g. offline without SW cache).
  */
 export async function openPdfForRender(
   bytes: ArrayBuffer | Uint8Array
 ): Promise<pdfjsLib.PDFDocumentProxy> {
   const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes.slice(0));
-  const worker = getSharedPdfWorker();
-  const loadingTask = pdfjsLib.getDocument(worker ? { data: copy, worker } : { data: copy });
-  return loadingTask.promise;
+  const entry = getSharedPdfWorkerEntry();
+  const loadingTask = pdfjsLib.getDocument(
+    entry ? { data: copy, worker: entry.worker } : { data: copy }
+  );
+  if (!entry) {
+    return loadingTask.promise;
+  }
+
+  let cleanupGuard: (() => void) | undefined;
+  const workerGuard = new Promise<never>((_resolve, reject) => {
+    if (entry.failedError) {
+      reject(entry.failedError);
+      return;
+    }
+
+    const onFail = (err: Error) => reject(err);
+    entry.failListeners.add(onFail);
+
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    if (!entry.ready) {
+      startupTimer = setTimeout(() => {
+        if (!entry.ready && !entry.failedError) {
+          entry.fail(
+            new Error(
+              'PDF worker initialization timed out. If you are offline, reload once while online so offline assets can finish caching.'
+            )
+          );
+        }
+      }, PDF_WORKER_STARTUP_TIMEOUT_MS);
+    }
+
+    cleanupGuard = () => {
+      entry.failListeners.delete(onFail);
+      if (startupTimer !== null) {
+        clearTimeout(startupTimer);
+      }
+    };
+  });
+
+  try {
+    return await Promise.race([loadingTask.promise, workerGuard]);
+  } catch (err) {
+    if (entry.failedError) {
+      loadingTask.promise.catch(() => {});
+      void loadingTask.destroy().catch(() => {});
+    }
+    throw err;
+  } finally {
+    cleanupGuard?.();
+  }
 }
 
 export async function renderPdfPageToCanvas(

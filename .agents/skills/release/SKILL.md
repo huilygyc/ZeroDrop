@@ -11,6 +11,25 @@ Only execute this skill when explicitly instructed by the repository owner (`hui
 - Ensure all target PRs into `future` have green CI (`Typecheck & Production Build`).
 - Merge `future` into `main` (via PR on GitHub or admin fast-forward/merge after local QA).
 
+## 1.5 Android Release Signing Prerequisites (Mandatory)
+`.github/workflows/release.yml` fails closed if Android release signing is missing and **never** falls back to `assembleDebug`. Before tagging a release, verify these 4 repository Actions **Secrets** are configured in **Settings -> Secrets and variables -> Actions**:
+- `ANDROID_KEYSTORE_BASE64`: Base64-encoded PKCS12/JKS release keystore (`zerodrop-release.keystore`).
+- `ANDROID_KEYSTORE_PASSWORD` *(alias `ZERODROP_KEYSTORE_PASSWORD` also accepted)*: Keystore password.
+- `ANDROID_KEY_ALIAS` *(alias `ZERODROP_KEY_ALIAS` also accepted)*: Signing key alias (e.g. `zerodrop-release`).
+- `ANDROID_KEY_PASSWORD` *(alias `ZERODROP_KEY_PASSWORD` also accepted)*: Key password (same as keystore password for PKCS12).
+- *(Optional, strongly recommended)* `ANDROID_SIGNING_CERT_SHA256` (Actions **Variable** or **Secret**): 64-hex SHA-256 certificate fingerprint (colons/case normalized) to pin the exact signing certificate in CI.
+
+**One-time keystore generation & offline backup (never commit `*.keystore` / `*.jks`):**
+```bash
+keytool -genkeypair -v -storetype PKCS12 -keystore zerodrop-release.keystore \
+  -alias zerodrop-release -keyalg RSA -keysize 4096 -validity 10000
+base64 -w 0 zerodrop-release.keystore > zerodrop-release.keystore.b64
+keytool -list -v -keystore zerodrop-release.keystore -alias zerodrop-release | grep SHA256
+```
+Store `zerodrop-release.keystore`, its passwords, alias, and SHA-256 fingerprint in an encrypted offline password manager/backup immediately, then delete the temporary `.b64` file. Losing this keystore permanently breaks in-place Android upgrades.
+
+> **Upgrade-Safety Note (Legacy Debug Builds):** Users currently running an earlier CI debug-signed APK (e.g. `v1.5.0` or early `v1.5.1`) cannot upgrade in-place to the release-signed APK due to Android signature mismatch. **NEVER** advise users to uninstall the old app before exporting/verifying any files stored only in the in-app Local File Vault (`本地文件库`), because uninstalling permanently deletes WebView IndexedDB and app-private storage. Files already saved to shared `Documents/ZeroDrop` survive uninstall, but Vault-only items must be exported first.
+
 ## 2. Bump Version Consistently in All 4 Locations
 Update `X.Y.Z` identically in:
 1. `package.json` (`"version": "X.Y.Z"`)
