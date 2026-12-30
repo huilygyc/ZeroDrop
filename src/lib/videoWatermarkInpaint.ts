@@ -363,6 +363,8 @@ function expandChromaMaskForPersistentBleed(
       }
       if (cleanNbrs.length < 3) continue;
 
+      const duArr = new Float32Array(nS);
+      const dvArr = new Float32Array(nS);
       let sumDu = 0;
       let sumDv = 0;
       for (let s = 0; s < nS; s++) {
@@ -376,12 +378,33 @@ function expandChromaMaskForPersistentBleed(
           sv += packed[vo + ni];
         }
         const inv = 1 / cleanNbrs.length;
-        sumDu += packed[uo + ci] - su * inv;
-        sumDv += packed[vo + ci] - sv * inv;
+        const du = packed[uo + ci] - su * inv;
+        const dv = packed[vo + ci] - sv * inv;
+        duArr[s] = du;
+        dvArr[s] = dv;
+        sumDu += du;
+        sumDv += dv;
       }
       const meanDu = sumDu / nS;
       const meanDv = sumDv / nS;
-      if (Math.hypot(meanDu, meanDv) >= 0.95) {
+      const meanMag = Math.hypot(meanDu, meanDv);
+      if (meanMag < 1.15) continue;
+
+      // Statistical persistence guard (t-test + sign consistency):
+      // True watermark 4:2:0 bleed pushes U/V in the SAME direction across frames (high t-stat & sign consistency),
+      // whereas vivid moving colorful backgrounds have large chroma variance and random sign (~50%)!
+      let varSum = 0;
+      let sameSign = 0;
+      for (let s = 0; s < nS; s++) {
+        const ddu = duArr[s] - meanDu;
+        const ddv = dvArr[s] - meanDv;
+        varSum += ddu * ddu + ddv * ddv;
+        if (duArr[s] * meanDu + dvArr[s] * meanDv > 0) sameSign++;
+      }
+      const se = Math.sqrt(varSum / Math.max(1, nS * Math.max(1, nS - 1)));
+      const tStat = meanMag / Math.max(0.15, se);
+      const sameSignFrac = sameSign / nS;
+      if ((meanMag >= 1.25 && tStat >= 3.0 && sameSignFrac >= 0.72) || (meanMag >= 3.2 && sameSignFrac >= 0.65)) {
         cMask[ci] = 1;
       }
     }
@@ -650,11 +673,21 @@ function suppressBoundaryRingingU8(
         if (diffInOut > 3.0) continue;
         const targetU = 0.5 * (inU + outU);
         const targetV = 0.5 * (inV + outV);
-        const cThresh = maxOutGrad <= 1.2 && diffInOut <= 2.0 ? 0.85 : 1.65;
-        if (Math.abs(curU - targetU) >= cThresh || Math.abs(curV - targetV) >= cThresh) {
+        const loU = Math.min(inU, outU);
+        const hiU = Math.max(inU, outU);
+        const loV = Math.min(inV, outV);
+        const hiV = Math.max(inV, outV);
+        // Require non-monotonic chroma overshoot (genuine 4:2:0 fringe spike sticking out from BOTH sides)
+        // so smooth monotonic colorful waves / gradients are never flattened!
+        const smoothC = maxOutGrad <= 1.2 && diffInOut <= 2.0;
+        const cMargin = smoothC ? 0.55 : 1.15;
+        const cThresh = smoothC ? 0.95 : 1.65;
+        const spikeU = (curU < loU - cMargin || curU > hiU + cMargin) && Math.abs(curU - targetU) >= cThresh;
+        const spikeV = (curV < loV - cMargin || curV > hiV + cMargin) && Math.abs(curV - targetV) >= cThresh;
+        if (spikeU || spikeV) {
           cFixIdx.push(ci);
-          cFixU.push(clampByte(targetU, cMin, cMax));
-          cFixV.push(clampByte(targetV, cMin, cMax));
+          cFixU.push(spikeU ? clampByte(targetU, cMin, cMax) : curU);
+          cFixV.push(spikeV ? clampByte(targetV, cMin, cMax) : curV);
         }
       } else if (nIn >= 2 && maxInU - minInU <= 2.5 && maxInV - minInV <= 2.5) {
         // Concave valley / letter counter enclosed by >= 2 smooth repaired chroma blocks!
@@ -1737,11 +1770,17 @@ function segmentShots(
         const align2 = coarseTranslationSearch(pyr2List[t - 1], pyr2List[t], mask2, w2, h2, align4.dx * 2, align4.dy * 2, 2);
         const sm = evalShiftedMetrics(pyr2List[t - 1], pyr2List[t], mask2, w2, h2, align2.dx, align2.dy);
         const effMad = Math.min(align2.mad, sm.sMad);
-        const isSmoothPan = sm.sZncc >= 0.72 && sm.sMad < Math.max(9.0, madY * 0.56);
+        // A genuine smooth pan explains the frame change (low relative residual) and does NOT undergo
+        // a massive 1-frame histogram upheaval (histL1 >= 0.72) unless shifted ZNCC is near-exact!
+        const isSmoothPan =
+          sm.sZncc >= 0.72 &&
+          sm.sMad < Math.min(9.0, Math.max(4.5, madY * 0.58)) &&
+          (histL1 < 0.72 || (sm.sZncc >= 0.86 && sm.sMad < Math.min(4.0, madY * 0.42)));
         if (!isSmoothPan) {
           if (
             (effMad > 20.0 && histL1 > 0.14) ||
             (effMad > 12.0 && sm.sZncc < 0.50 && histL1 > 0.24) ||
+            (histL1 >= 0.85 && effMad > 4.5 && effMad > madY * 0.55) ||
             (effMad > 5.2 && histL1 >= 0.78 && madUV >= 1.45) ||
             (effMad > 4.0 && sm.sZncc < 0.65 && histL1 > 0.48 && madUV >= 1.45) ||
             (effMad > 7.5 && sm.sZncc < 0.36 && (histL1 > 0.42 || madUV > 9.0)) ||
@@ -1905,7 +1944,8 @@ function poissonSeamAlignYuvFloat(
   maxDeltaY = 22,
   maxDeltaC = 10,
   sorIters = 44,
-  edgeSigma = 14
+  edgeSigma = 14,
+  maxNormalGrad = 18
 ): void {
   const n = w * h;
   const dY = new Float32Array(n);
@@ -1941,7 +1981,7 @@ function poissonSeamAlignYuvFloat(
         const qyIn = y + dy * 2;
 
         if (qxIn >= 0 && qxIn < w && qyIn >= 0 && qyIn < h) {
-          if (Math.abs(yCh[q] - yCh[qyIn * w + qxIn]) > 18) return;
+          if (Math.abs(yCh[q] - yCh[qyIn * w + qxIn]) > maxNormalGrad) return;
         }
 
         let rY = yCh[p];
@@ -1960,9 +2000,12 @@ function poissonSeamAlignYuvFloat(
             yCh[pOut1],
             pOut2 >= 0 ? yCh[pOut2] : null,
             3.5,
-            18
+            maxNormalGrad
           );
           if (Number.isNaN(cleanY)) return;
+          // Reject steep normal-slope boundary constraints (e.g. mask edge parallel to periodic stripes)
+          // where sub-pixel phase offset looks like a fake +-8 Y illumination step!
+          if (maxNormalGrad < 18 && Math.abs(yCh[p] - yCh[pOut1]) > maxNormalGrad) return;
           rY = cleanY;
 
           const cleanU = cleanBorderTargetScalar(
@@ -2146,7 +2189,8 @@ function poissonSeamAlignScalarU8(
   edgeSigma: number,
   haloThresh: number,
   sorIters: number,
-  bbox?: { x0: number; y0: number; x1: number; y1: number }
+  bbox?: { x0: number; y0: number; x1: number; y1: number },
+  maxNormalGrad?: number
 ): void {
   let bx0 = w;
   let by0 = h;
@@ -2183,7 +2227,7 @@ function poissonSeamAlignScalarU8(
 
   const dVal = new Float32Array(sn);
   const hasBorder = new Uint8Array(sn);
-  const edgeSkip = edgeSigma * 1.35;
+  const edgeSkip = maxNormalGrad !== undefined ? maxNormalGrad : edgeSigma * 1.35;
   let borderCount = 0;
   let energy = 0;
   let mCount = 0;
@@ -3114,7 +3158,8 @@ function tryClearSpanShiftMapSynthesis(
   yMax: number,
   cMin: number,
   cMax: number,
-  applyPoisson: boolean
+  applyPoisson: boolean,
+  strictLock = false
 ): boolean {
   const n = w * h;
   let maskCount = 0;
@@ -3159,10 +3204,12 @@ function tryClearSpanShiftMapSynthesis(
   const extDistMask = computeExactEdt(mask, w, h, 1);
   const holeDistMask = computeExactEdt(mask, w, h, 0);
   const srcDistExcl = computeExactEdt(srcExcl, w, h, 1);
-  const minSrcClear = 1.8;
+  // srcExcl is already 2x2 chroma-aligned (+1..2px beyond yMask), so 1.4px keeps exact clean margin
+  // while unlocking full-width clear-span horizontal shifts even on tight user-drawn ROIs!
+  const minSrcClear = 1.4;
 
   const isCleanSrc = (sx: number, sy: number): boolean =>
-    sx >= 2 && sx < w - 2 && sy >= 2 && sy < h - 2 && srcDistExcl[sy * w + sx] >= minSrcClear;
+    sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1 && srcDistExcl[sy * w + sx] >= minSrcClear;
 
   const gx = new Float32Array(n);
   const gy = new Float32Array(n);
@@ -3201,13 +3248,17 @@ function tryClearSpanShiftMapSynthesis(
   const ringCount = ringP.length;
   if (ringCount < 28) return false;
 
-  // Baseline ring luma std & gradient RMS
+  // Baseline ring luma std, gradient RMS, and quantile envelope [ringP03..ringP97]
+  // Used to penalize candidate shifts that copy localized interior blemishes (dark nail heads,
+  // stains, dark barn doors, bright lamps) that never touch the comparison ring!
   let rSumY = 0;
   let rSumYY = 0;
   let rSumG2 = 0;
+  const ringYVals = new Float32Array(ringCount);
   for (let i = 0; i < ringCount; i++) {
     const p = ringP[i];
     const yv = yCh[p];
+    ringYVals[i] = yv;
     rSumY += yv;
     rSumYY += yv * yv;
     rSumG2 += gx[p] * gx[p] + gy[p] * gy[p];
@@ -3215,6 +3266,11 @@ function tryClearSpanShiftMapSynthesis(
   const rMeanY = rSumY / ringCount;
   const ringStd = Math.sqrt(Math.max(0, rSumYY / ringCount - rMeanY * rMeanY));
   const ringGradRms = Math.sqrt(rSumG2 / ringCount);
+  ringYVals.sort();
+  const ringP02 = ringYVals[Math.min(ringCount - 1, Math.floor(ringCount * 0.02))];
+  const ringP98 = ringYVals[Math.min(ringCount - 1, Math.floor(ringCount * 0.98))];
+  const lowEnv = ringP02 - Math.max(2.0, 0.35 * ringStd);
+  const highEnv = ringP98 + Math.max(2.0, 0.35 * ringStd);
 
   // Subsample ~36 coarse ring points & ~32 mask probe points for ultra-fast full-ROI 2D scan!
   const cRingStep = Math.max(1, Math.floor(ringCount / 36));
@@ -3267,14 +3323,14 @@ function tryClearSpanShiftMapSynthesis(
         const x0 = Math.floor(fx);
         const y0 = Math.floor(fy);
         if (
-          x0 >= 2 &&
+          x0 >= 1 &&
           x0 + 2 < w &&
-          y0 >= 2 &&
+          y0 >= 1 &&
           y0 + 2 < h &&
-          srcDistExcl[y0 * w + x0] >= 2.2 &&
-          srcDistExcl[y0 * w + x0 + 1] >= 2.2 &&
-          srcDistExcl[(y0 + 1) * w + x0] >= 2.2 &&
-          srcDistExcl[(y0 + 1) * w + x0 + 1] >= 2.2
+          srcDistExcl[y0 * w + x0] >= 1.5 &&
+          srcDistExcl[y0 * w + x0 + 1] >= 1.5 &&
+          srcDistExcl[(y0 + 1) * w + x0] >= 1.5 &&
+          srcDistExcl[(y0 + 1) * w + x0 + 1] >= 1.5
         ) {
           cov++;
         }
@@ -3480,6 +3536,41 @@ function tryClearSpanShiftMapSynthesis(
       }
     }
 
+    // Interior source-anomaly guard: penalizes shifts that copy localized dark blemishes / screw heads /
+    // dark doors / bright glare spots into the hole interior (even when the comparison ring looks clean!).
+    let anomSqSum = 0;
+    let anomCnt = 0;
+    let inSumY = 0;
+    let inCnt = 0;
+    for (let i = 0; i < maskCount; i++) {
+      const sx = maskX[i] + iox;
+      const sy = maskY[i] + ioy;
+      if (!isCleanSrc(sx, sy)) continue;
+      const vy = yCh[sy * w + sx] + useDY;
+      inSumY += vy;
+      inCnt++;
+      if (vy < lowEnv) {
+        const ex = lowEnv - vy;
+        anomSqSum += ex * ex;
+        anomCnt++;
+      } else if (vy > highEnv) {
+        const ex = vy - highEnv;
+        anomSqSum += ex * ex;
+        anomCnt++;
+      }
+    }
+    if (inCnt > 0) {
+      if (anomCnt > 0) {
+        score += (anomSqSum / inCnt) * 48.0 + (anomCnt >= 2 ? 22.0 + anomCnt * 3.5 : anomCnt * 3.0);
+      }
+      const meanDev = Math.abs(inSumY / inCnt - rMeanY);
+      const meanAllow = Math.max(5.5, ringStd * 0.95);
+      if (meanDev > meanAllow) {
+        const md = meanDev - meanAllow;
+        score += md * md * 0.85;
+      }
+    }
+
     return {
       ox,
       oy,
@@ -3531,52 +3622,88 @@ function tryClearSpanShiftMapSynthesis(
     }
   };
 
+  const evalCoarsePoint = (ox: number, oy: number) => {
+    if (ox * ox + oy * oy < minSpan * minSpan) return;
+    let cov = 0;
+    for (let i = 0; i < probeN; i++) {
+      if (isCleanSrc(probeX[i] + ox, probeY[i] + oy)) cov++;
+    }
+    const coverFrac = cov / probeN;
+    if (coverFrac < 0.38) return;
+
+    let sumDY = 0;
+    let vCnt = 0;
+    for (let i = 0; i < cRingN; i++) {
+      const ri = cRingIdx[i];
+      const sx = ringX[ri] + ox;
+      const sy = ringY[ri] + oy;
+      if (!isCleanSrc(sx, sy)) continue;
+      sumDY += yCh[ringP[ri]] - yCh[sy * w + sx];
+      vCnt++;
+    }
+    if (vCnt < 10) return;
+    const meanDY = sumDY / vCnt;
+    if (Math.abs(meanDY) > 26) return;
+
+    // Huber-capped coarse cost so a roofline / foreground head corner doesn't hide periodic shifts!
+    let errSum = 0;
+    for (let i = 0; i < cRingN; i++) {
+      const ri = cRingIdx[i];
+      const sx = ringX[ri] + ox;
+      const sy = ringY[ri] + oy;
+      if (!isCleanSrc(sx, sy)) continue;
+      const bp = ringP[ri];
+      const sp = sy * w + sx;
+      const dy = yCh[bp] - yCh[sp] - meanDY;
+      const dgx = gx[bp] - gx[sp];
+      const dgy = gy[bp] - gy[sp];
+      const e = dy * dy + 1.5 * (dgx * dgx + dgy * dgy);
+      errSum += e < 400 ? e : 400 + (e - 400) * 0.15;
+    }
+    // Fast interior probe anomaly penalty inside coarse scan so shifts hitting black letterbox bars
+    // or dark interior blemishes NEVER crowd out spotless shifts in fullHits / dirHits!
+    let cAnom = 0;
+    for (let i = 0; i < probeN; i++) {
+      const sx = probeX[i] + ox;
+      const sy = probeY[i] + oy;
+      if (!isCleanSrc(sx, sy)) continue;
+      const vy = yCh[sy * w + sx] + meanDY;
+      if (vy < lowEnv) {
+        const ex = lowEnv - vy;
+        cAnom += ex * ex * 1.8 + 14.0;
+      } else if (vy > highEnv) {
+        const ex = vy - highEnv;
+        cAnom += ex * ex * 1.8 + 14.0;
+      }
+    }
+    const cScore = errSum / vCnt + 0.045 * meanDY * meanDY + 0.0004 * (ox * ox + oy * oy) + cAnom / Math.max(1, cov);
+    const hit: CoarseHit = { ox, oy, score: cScore, coverFrac };
+    if (coverFrac >= 0.90 && vCnt >= cRingN * 0.45) {
+      insertTop(fullHits, hit, 12, 5);
+    }
+    const dir = Math.abs(ox) >= Math.abs(oy) ? (ox < 0 ? 0 : 1) : oy < 0 ? 2 : 3;
+    insertTop(dirHits[dir], hit, 3, 6);
+  };
+
   for (let oy = minOy; oy <= maxOy; oy += 3) {
     for (let ox = minOx; ox <= maxOx; ox += 3) {
-      if (ox * ox + oy * oy < minSpan * minSpan) continue;
-      let cov = 0;
-      for (let i = 0; i < probeN; i++) {
-        if (isCleanSrc(probeX[i] + ox, probeY[i] + oy)) cov++;
-      }
-      const coverFrac = cov / probeN;
-      if (coverFrac < 0.38) continue;
-
-      let sumDY = 0;
-      let vCnt = 0;
-      for (let i = 0; i < cRingN; i++) {
-        const ri = cRingIdx[i];
-        const sx = ringX[ri] + ox;
-        const sy = ringY[ri] + oy;
-        if (!isCleanSrc(sx, sy)) continue;
-        sumDY += yCh[ringP[ri]] - yCh[sy * w + sx];
-        vCnt++;
-      }
-      if (vCnt < 10) continue;
-      const meanDY = sumDY / vCnt;
-      if (Math.abs(meanDY) > 26) continue;
-
-      // Huber-capped coarse cost so a roofline / foreground head corner doesn't hide periodic shifts!
-      let errSum = 0;
-      for (let i = 0; i < cRingN; i++) {
-        const ri = cRingIdx[i];
-        const sx = ringX[ri] + ox;
-        const sy = ringY[ri] + oy;
-        if (!isCleanSrc(sx, sy)) continue;
-        const bp = ringP[ri];
-        const sp = sy * w + sx;
-        const dy = yCh[bp] - yCh[sp] - meanDY;
-        const dgx = gx[bp] - gx[sp];
-        const dgy = gy[bp] - gy[sp];
-        const e = dy * dy + 1.5 * (dgx * dgx + dgy * dgy);
-        errSum += e < 400 ? e : 400 + (e - 400) * 0.15;
-      }
-      const cScore = errSum / vCnt + 0.045 * meanDY * meanDY + 0.0004 * (ox * ox + oy * oy);
-      const hit: CoarseHit = { ox, oy, score: cScore, coverFrac };
-      if (coverFrac >= 0.90 && vCnt >= cRingN * 0.45) {
-        insertTop(fullHits, hit, 8, 5);
-      }
-      const dir = Math.abs(ox) >= Math.abs(oy) ? (ox < 0 ? 0 : 1) : oy < 0 ? 2 : 3;
-      insertTop(dirHits[dir], hit, 2, 6);
+      evalCoarsePoint(ox, oy);
+    }
+  }
+  // Exact stride-1 narrow-band cardinal scan (oy in [-2..2] & ox in [-2..2]):
+  // Guarantees short-wavelength (5-8px) horizontal/vertical periodic peaks (e.g. corrugated ribs,
+  // tiles, bricks, blinds) NEVER alias into anti-phase on the stride-3 grid! (< 0.8ms!)
+  for (let oy = -2; oy <= 2; oy++) {
+    if (oy < minOy || oy > maxOy) continue;
+    for (let ox = minOx; ox <= maxOx; ox++) {
+      evalCoarsePoint(ox, oy);
+    }
+  }
+  for (let ox = -2; ox <= 2; ox++) {
+    if (ox < minOx || ox > maxOx) continue;
+    for (let oy = minOy; oy <= maxOy; oy++) {
+      if (oy >= -2 && oy <= 2) continue;
+      evalCoarsePoint(ox, oy);
     }
   }
 
@@ -3651,7 +3778,7 @@ function tryClearSpanShiftMapSynthesis(
   if (!bestSingle || bestSingle.score > 16) {
     for (let d = 0; d < 4; d++) {
       const list = dirHits[d];
-      for (let i = 0; i < Math.min(2, list.length); i++) {
+      for (let i = 0; i < Math.min(3, list.length); i++) {
         const base = list[i];
         if (base.score > 340) continue;
         let localBest: ClearSpanCandidate | null = null;
@@ -3794,6 +3921,8 @@ function tryClearSpanShiftMapSynthesis(
           gxA[m] = gx[sp];
           gyA[m] = gy[sp];
           let c = 0.08 * ca.normRmsY;
+          if (yA[m] < lowEnv) c += (lowEnv - yA[m]) * 4.5;
+          else if (yA[m] > highEnv) c += (yA[m] - highEnv) * 4.5;
           const refP = bndExtRef[m];
           if (refP >= 0) {
             c += Math.abs(yA[m] - yCh[refP]) * 0.55 + (Math.abs(gxA[m] - gx[refP]) + Math.abs(gyA[m] - gy[refP])) * 0.35;
@@ -3808,6 +3937,8 @@ function tryClearSpanShiftMapSynthesis(
           gxB[m] = gx[sp];
           gyB[m] = gy[sp];
           let c = 0.08 * cb.normRmsY;
+          if (yB[m] < lowEnv) c += (lowEnv - yB[m]) * 4.5;
+          else if (yB[m] > highEnv) c += (yB[m] - highEnv) * 4.5;
           const refP = bndExtRef[m];
           if (refP >= 0) {
             c += Math.abs(yB[m] - yCh[refP]) * 0.55 + (Math.abs(gxB[m] - gx[refP]) + Math.abs(gyB[m] - gy[refP])) * 0.35;
@@ -3882,6 +4013,16 @@ function tryClearSpanShiftMapSynthesis(
     }
     // 2. Periodic / directional / architectural texture match (requires positive gradient alignment!)
     const relGradErr = normRmsGrad / Math.max(2.2, ringGradRms);
+    if (strictLock) {
+      const strictRmsCap = Math.max(4.4, ringStd * 0.44);
+      return (
+        gradCorr >= 0.62 &&
+        structCorr >= 0.68 &&
+        normRmsY <= strictRmsCap &&
+        relGradErr <= 0.80 &&
+        seamMad <= Math.max(4.5, ringStd * 0.36)
+      );
+    }
     const maxRmsY = Math.max(6.8, ringStd * 0.54);
     return (
       gradCorr >= 0.44 &&
@@ -3976,8 +4117,10 @@ function tryClearSpanShiftMapSynthesis(
 
   // Illumination-Only Anisotropic Poisson: preserves 100% verbatim copied stripe/tile gradients
   // while smoothly eliminating spatial lighting/chroma gradients across the boundary!
+  // Uses steep-normal-slope phase guard (maxNormalGrad=3.2) & tight maxDeltaY=6.5 so vertical/horizontal
+  // mask legs parallel to periodic ribs NEVER diffuse sub-pixel phase mismatch into fake dark bands!
   if (applyPoisson) {
-    poissonSeamAlignYuvFloat(yCh, uCh, vCh, mask, w, h, yMin, yMax, cMin, cMax, 22, 10, 60, 24);
+    poissonSeamAlignYuvFloat(yCh, uCh, vCh, mask, w, h, yMin, yMax, cMin, cMax, 6.5, 4.5, 60, 24, 3.2);
   }
   return true;
 }
@@ -4525,7 +4668,10 @@ function patchMatchInpaintYuvFloat(
     // Dilate source exclude mask by patchR+1 so source patches never touch contaminated 1px AA/4:2:0 edges!
     const dilatedForValid = dilateBinaryMask(lse, lw, lh, patchR + (lvlIdx === 0 ? 1 : 0));
     const lvlExtDist = computeExactEdt(lm, lw, lh, 1);
-    const maxSrcDist = Math.max(36, Math.min(lw, lh) * 0.36);
+    const maxSrcDist =
+      lvlIdx === 0 && maskCount <= 160
+        ? Math.max(14, Math.min(lw, lh) * 0.16)
+        : Math.max(36, Math.min(lw, lh) * 0.36);
 
     const validSourceMap = new Uint8Array(ln);
     const validSourcesX = new Int16Array(ln);
@@ -5982,6 +6128,8 @@ function buildLocalDonorErrorGrid(
   offDonor: number,
   w: number,
   h: number,
+  ySize: number,
+  uvSize: number,
   extDist: Float32Array,
   dx: number,
   dy: number,
@@ -6000,9 +6148,20 @@ function buildLocalDonorErrorGrid(
   let globYY = 0;
   let globCnt = 0;
 
+  const cw = w >> 1;
+  const ch = h >> 1;
+  const tU = offTarget + ySize;
+  const tV = tU + uvSize;
+  const dU = offDonor + ySize;
+  const dV = dU + uvSize;
+  const cdx = dx * 0.5;
+  const cdy = dy * 0.5;
+
   for (let y = 2; y < h - 2; y += 3) {
     const row = y * w;
     const gy = (y / cellSize) | 0;
+    const uy = y >> 1;
+    const cRow = uy * cw;
     for (let x = 2; x < w - 2; x += 3) {
       if (extDist[row + x] < 2.0) continue;
       const bx = x + dx;
@@ -6011,7 +6170,24 @@ function buildLocalDonorErrorGrid(
       if (extDist[Math.round(by) * w + Math.round(bx)] < 2.0) continue;
       const tv = packed[offTarget + row + x];
       const pred = photo.gainY * sampleBilinearU8(packed, offDonor, w, h, bx, by) + photo.biasY;
-      const e = Math.abs(pred - tv);
+      let e = Math.abs(pred - tv);
+
+      // Isoluminant colored foreground-occluder guard:
+      // Catches moving colored objects (e.g. red ball, bright clothing, skin) whose luma matches
+      // the background while chroma U/V deviates strongly (> 6 levels) between target & donor!
+      const ux = x >> 1;
+      const bux = ux + cdx;
+      const buy = uy + cdy;
+      if (bux >= 0.5 && bux <= cw - 1.5 && buy >= 0.5 && buy <= ch - 1.5) {
+        const ci = cRow + ux;
+        const du = Math.abs(sampleBilinearU8(packed, dU, cw, ch, bux, buy) + photo.biasU - packed[tU + ci]);
+        const dv = Math.abs(sampleBilinearU8(packed, dV, cw, ch, bux, buy) + photo.biasV - packed[tV + ci]);
+        const cMax = du > dv ? du : dv;
+        if (cMax > 6.5) {
+          e += (cMax - 6.5) * 0.9;
+        }
+      }
+
       const clampedE = e < 36 ? e : 36;
       const gi = gy * gw + ((x / cellSize) | 0);
       sumErr[gi] += clampedE;
@@ -6875,6 +7051,8 @@ export async function inpaintVideoRoiYuv420Chunk(
           donorOff,
           roiW,
           roiH,
+          ySize,
+          uvSize,
           extDist,
           dx,
           dy,
@@ -6944,7 +7122,7 @@ export async function inpaintVideoRoiYuv420Chunk(
             const dC = 0.5 * (dU + dV);
             seamSumC += dC;
             seamCnt++;
-            if (dY > seamOutlierY && dC > 8.5) seamOutlierCnt++;
+            if ((dY > seamOutlierY && dC > 8.5) || dC > 16.0) seamOutlierCnt++;
           }
         }
 
@@ -6952,8 +7130,16 @@ export async function inpaintVideoRoiYuv420Chunk(
 
         const seamMadY = seamCnt >= 6 ? seamSumY / seamCnt : align.trimmedMad;
         const seamMadC = seamCnt >= 6 ? seamSumC / seamCnt : 0;
-        // Reject parallax-contradiction garbage donors (e.g. bright sky/bark pasted into dark foliage!)
-        if (seamCnt >= 10 && (seamOutlierCnt > seamCnt * 0.25 || seamMadC > 11.0 || seamMadY > Math.max(18.0, targetCache.std * 1.15))) {
+        // Reject parallax-contradiction & low-contrast periodic phase-slipped garbage donors
+        // (e.g. bright sky/bark in dark foliage, or out-of-phase corrugated stripes with seamMadY > std!)
+        const partialSeamCap =
+          covCount < maskCount * 0.80 && targetCache.std <= 10.0
+            ? Math.max(5.8, targetCache.std * 1.05)
+            : Math.max(18.0, targetCache.std * 1.15);
+        if (
+          seamCnt >= 10 &&
+          (seamOutlierCnt > seamCnt * 0.25 || seamMadC > 11.0 || seamMadY > partialSeamCap)
+        ) {
           continue;
         }
 
@@ -7107,6 +7293,7 @@ export async function inpaintVideoRoiYuv420Chunk(
       frameFilledC.fill(0);
       let filledCountY = 0;
       let temporalLapMean = ringLapVar;
+      let temporalSeamMean = 0;
 
       if (verifiedDonors.length > 0) {
         let minAnyScore = Infinity;
@@ -7279,16 +7466,19 @@ export async function inpaintVideoRoiYuv420Chunk(
         // Write crisp coherent luma pixels (NEVER blend disagreeing textures; allow 1px seam transition ONLY if |va-vb|<=2.5!)
         const finalY = new Float32Array(maskCount);
         let lapSumSel = 0;
+        let seamSumSel = 0;
         for (let i = 0; i < maskCount; i++) {
           const l = assignedLabel[i];
           if (l < 0) continue;
           finalY[i] = selectedDonors[l].valsY[i];
           lapSumSel += selectedDonors[l].donorLapVar;
+          seamSumSel += selectedDonors[l].seamMadY;
           frameFilledY[maskIdx[i]] = 1;
           filledCountY++;
         }
         if (filledCountY > 0) {
           temporalLapMean = lapSumSel / filledCountY;
+          temporalSeamMean = seamSumSel / filledCountY;
         }
 
         if (selectedDonors.length >= 2) {
@@ -7315,73 +7505,114 @@ export async function inpaintVideoRoiYuv420Chunk(
           packedYuv420[frameOff + maskIdx[i]] = clampByte(finalY[i], yMin, yMax);
         }
 
-        // Write coherent 4:2:0 chroma using the EXACT SAME selected donor labels!
+        // Write 4:2:0 chroma via bidirectional temporal interpolation (forward + backward verified donors)!
+        // Luma stays 100% single-donor / Graph-Cut sharp, while low-frequency 4:2:0 U/V cancels linear
+        // temporal white-balance / color-wave drift to O(dt^2) whenever both directions agree cleanly!
         for (let i = 0; i < cMaskCount; i++) {
           const ci = cMaskIdx[i];
           const ux = cMaskX[i];
           const uy = cMaskY[i];
-          // Check majority luma donor label inside this 2x2 chroma block
           const r0 = (uy << 1) * roiW + (ux << 1);
           const r1 = r0 + roiW;
-          let prefL = -1;
+          let prefDonor: VerifiedDonor | null = null;
+          let refLuma = -1;
           const pts4 = [r0, r0 + 1, r1, r1 + 1];
           for (let q = 0; q < 4; q++) {
             const ni = maskPixToNode[pts4[q]];
             if (ni >= 0 && assignedLabel[ni] >= 0) {
-              prefL = assignedLabel[ni];
+              prefDonor = selectedDonors[assignedLabel[ni]];
+              refLuma = finalY[ni];
               break;
             }
           }
 
-          let chosenDonor: VerifiedDonor | null = null;
-          if (prefL >= 0) {
-            const vd = selectedDonors[prefL];
+          let bestFwd: VerifiedDonor | null = null;
+          let bestFwdSc = Infinity;
+          let bestBwd: VerifiedDonor | null = null;
+          let bestBwdSc = Infinity;
+
+          for (let d = 0; d < verifiedDonors.length; d++) {
+            const vd = verifiedDonors[d];
             const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
-            if (cleanC.clean) chosenDonor = vd;
-          }
-          if (!chosenDonor) {
-            let bestScore = Infinity;
-            for (let s = 0; s < selectedDonors.length; s++) {
-              const vd = selectedDonors[s];
-              const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
-              if (!cleanC.clean) continue;
-              const sc = vd.score + (cleanC.safeDist ? 0 : 1.5);
-              if (sc < bestScore) {
-                bestScore = sc;
-                chosenDonor = vd;
+            if (!cleanC.clean) continue;
+            // Verify luma consistency if this block overlaps the crisp luma hole
+            if (refLuma >= 0) {
+              let lumaMismatch = false;
+              for (let q = 0; q < 4; q++) {
+                const ni = maskPixToNode[pts4[q]];
+                if (ni >= 0 && vd.covY[ni]) {
+                  if (Math.abs(vd.valsY[ni] - finalY[ni]) > 14.0) lumaMismatch = true;
+                  break;
+                }
+              }
+              if (lumaMismatch && vd !== prefDonor) continue;
+            }
+            const dtAbs = Math.abs(vd.dk - k);
+            const sc =
+              vd.score +
+              0.12 * dtAbs +
+              (cleanC.safeDist ? 0 : 1.5) -
+              (vd === prefDonor ? 1.2 : 0);
+            if (vd.dk > k) {
+              if (sc < bestFwdSc) {
+                bestFwdSc = sc;
+                bestFwd = vd;
+              }
+            } else {
+              if (sc < bestBwdSc) {
+                bestBwdSc = sc;
+                bestBwd = vd;
               }
             }
           }
-          if (!chosenDonor) {
-            // Fallback to any verified donor covering this chroma block cleanly
-            let bestScore = Infinity;
-            for (let d = 0; d < verifiedDonors.length; d++) {
-              const vd = verifiedDonors[d];
-              const cleanC = checkDonorCleanChroma(cMask, cExtDist, cw, ch, ux + vd.dx * 0.5, uy + vd.dy * 0.5);
-              if (!cleanC.clean) continue;
-              const sc = vd.score + (cleanC.safeDist ? 0 : 1.5);
-              if (sc < bestScore) {
-                bestScore = sc;
-                chosenDonor = vd;
-              }
+
+          if (bestFwd && bestBwd) {
+            const uF =
+              sampleBilinearU8(origPacked, bestFwd.donorOff + ySize, cw, ch, ux + bestFwd.dx * 0.5, uy + bestFwd.dy * 0.5) +
+              bestFwd.photo.biasU;
+            const vF =
+              sampleBilinearU8(origPacked, bestFwd.donorOff + ySize + uvSize, cw, ch, ux + bestFwd.dx * 0.5, uy + bestFwd.dy * 0.5) +
+              bestFwd.photo.biasV;
+            const uB =
+              sampleBilinearU8(origPacked, bestBwd.donorOff + ySize, cw, ch, ux + bestBwd.dx * 0.5, uy + bestBwd.dy * 0.5) +
+              bestBwd.photo.biasU;
+            const vB =
+              sampleBilinearU8(origPacked, bestBwd.donorOff + ySize + uvSize, cw, ch, ux + bestBwd.dx * 0.5, uy + bestBwd.dy * 0.5) +
+              bestBwd.photo.biasV;
+
+            if (Math.abs(uF - uB) <= 22 && Math.abs(vF - vB) <= 22) {
+              const dtF = Math.max(1, bestFwd.dk - k);
+              const dtB = Math.max(1, k - bestBwd.dk);
+              const wF = 1 / ((dtF + 0.5) * (1 + 0.12 * Math.max(0, bestFwdSc)));
+              const wB = 1 / ((dtB + 0.5) * (1 + 0.12 * Math.max(0, bestBwdSc)));
+              const invW = 1 / (wF + wB);
+              packedYuv420[uOff + ci] = clampByte((uF * wF + uB * wB) * invW, cMin, cMax);
+              packedYuv420[vOff + ci] = clampByte((vF * wF + vB * wB) * invW, cMin, cMax);
+            } else {
+              const pickF = bestFwdSc <= bestBwdSc;
+              packedYuv420[uOff + ci] = clampByte(pickF ? uF : uB, cMin, cMax);
+              packedYuv420[vOff + ci] = clampByte(pickF ? vF : vB, cMin, cMax);
             }
-          }
-          if (chosenDonor) {
-            const sux = ux + chosenDonor.dx * 0.5;
-            const suy = uy + chosenDonor.dy * 0.5;
-            const dUOff = chosenDonor.donorOff + ySize;
-            const dVOff = dUOff + uvSize;
-            packedYuv420[uOff + ci] = clampByte(
-              sampleBilinearU8(origPacked, dUOff, cw, ch, sux, suy) + chosenDonor.photo.biasU,
-              cMin,
-              cMax
-            );
-            packedYuv420[vOff + ci] = clampByte(
-              sampleBilinearU8(origPacked, dVOff, cw, ch, sux, suy) + chosenDonor.photo.biasV,
-              cMin,
-              cMax
-            );
             frameFilledC[ci] = 1;
+          } else {
+            const chosenDonor = bestFwd || bestBwd;
+            if (chosenDonor) {
+              const sux = ux + chosenDonor.dx * 0.5;
+              const suy = uy + chosenDonor.dy * 0.5;
+              const dUOff = chosenDonor.donorOff + ySize;
+              const dVOff = dUOff + uvSize;
+              packedYuv420[uOff + ci] = clampByte(
+                sampleBilinearU8(origPacked, dUOff, cw, ch, sux, suy) + chosenDonor.photo.biasU,
+                cMin,
+                cMax
+              );
+              packedYuv420[vOff + ci] = clampByte(
+                sampleBilinearU8(origPacked, dVOff, cw, ch, sux, suy) + chosenDonor.photo.biasV,
+                cMin,
+                cMax
+              );
+              frameFilledC[ci] = 1;
+            }
           }
         }
       }
@@ -7409,7 +7640,7 @@ export async function inpaintVideoRoiYuv420Chunk(
       }
 
       if (remYCount > 0 || remCCount > 0) {
-        const tryFullHoleClearSpan = (): boolean => {
+        const tryFullHoleClearSpan = (strictLock: boolean): boolean => {
           unpackYuv420FrameToFloat(origPacked, frameOff, roiW, roiH, tmpYFloat, tmpUFloat, tmpVFloat);
           if (
             tryClearSpanShiftMapSynthesis(
@@ -7424,7 +7655,8 @@ export async function inpaintVideoRoiYuv420Chunk(
               yMax,
               cMin,
               cMax,
-              true
+              true,
+              strictLock
             )
           ) {
             writeSynthesizedYuvToPacked(
@@ -7461,22 +7693,31 @@ export async function inpaintVideoRoiYuv420Chunk(
           return false;
         };
 
-        // When Stage A only filled a weak/blurry partial sliver (< 45% or motion-blurred < 48% exterior lapVar)
-        // AND no crisp clean anchor exists yet, test Clear-Span 2D Tilted Shift-Map on the CLEAN FULL HOLE FIRST!
-        // Prevents blurry partial slivers from poisoning periodic/architectural roofs & walls (e.g. F449..F454)!
+        // When Stage A leaves a substantial uncovered region (> 32% or > 25% with phase-noisy seams)
+        // OR a motion-blurred partial sliver, evaluate clean full-hole Clear-Span Shift-Map FIRST!
+        // Uses strict structural lock when Stage A already filled > 45% so natural non-periodic scenes
+        // stay temporal while periodic walls/roofs (e.g. corrugated siding) get 100% seamless stripes!
         const temporalSliverBlurry =
           filledCountY > 0 &&
           remYCount > maskCount * 0.35 &&
           ringLapVar >= 6.5 &&
           temporalLapMean < ringLapVar * 0.48;
+        const temporalSeamWeak =
+          filledCountY > 0 &&
+          remYCount > maskCount * 0.25 &&
+          temporalSeamMean > Math.max(4.4, targetCache.std * 0.72);
+        const wantFullClearSpan =
+          remYCount > maskCount * 0.32 || temporalSliverBlurry || temporalSeamWeak;
+        const strictFullClear = remYCount <= maskCount * 0.55 && !temporalSliverBlurry;
+
         let lockedFullClearSpan = false;
         let triedFullClearSpan = false;
         if (
-          (remYCount > maskCount * 0.55 || temporalSliverBlurry) &&
+          wantFullClearSpan &&
           (anchorQuality === 'none' || anchorQuality === 'patchmatch' || k - anchorK > 24)
         ) {
           triedFullClearSpan = true;
-          lockedFullClearSpan = tryFullHoleClearSpan();
+          lockedFullClearSpan = tryFullHoleClearSpan(strictFullClear);
         }
 
         // Next try single-hop sub-pixel advection from the most recent clean Synthesis Anchor!
@@ -7577,9 +7818,9 @@ export async function inpaintVideoRoiYuv420Chunk(
               const freshClearPreferred =
                 (remYCount > maskCount * 0.85 && ancAlign.trimmedMad > 3.8) ||
                 (anchorQuality === 'clearspan' &&
-                  (remYCount > maskCount * 0.50 || temporalSliverBlurry) &&
-                  (ancSeamMad > Math.max(3.4, targetCache.std * 0.28) ||
-                    (Math.hypot(adx, ady) > 7.5 && ancSeamMad > 3.0)));
+                  wantFullClearSpan &&
+                  (ancSeamMad > Math.max(4.6, targetCache.std * 0.42) ||
+                    (Math.hypot(adx, ady) > 7.5 && ancSeamMad > 3.6)));
 
               if (ancSeamOk && !freshClearPreferred) {
                 for (let i = 0; i < maskCount; i++) {
@@ -7615,11 +7856,11 @@ export async function inpaintVideoRoiYuv420Chunk(
           }
         }
 
-        // If anchor advection didn't cover the hole and > 50% (or blurry partial sliver) remains uncovered,
+        // If anchor advection didn't cover the hole and substantial area (or blurry/weak Stage A) remains,
         // try clean full-hole ClearSpan BEFORE falling back to partial-hole PatchMatch!
-        if (!lockedFullClearSpan && !triedFullClearSpan && (remYCount > maskCount * 0.50 || temporalSliverBlurry)) {
+        if (!lockedFullClearSpan && !triedFullClearSpan && wantFullClearSpan) {
           triedFullClearSpan = true;
-          lockedFullClearSpan = tryFullHoleClearSpan();
+          lockedFullClearSpan = tryFullHoleClearSpan(strictFullClear);
         }
 
         if (remCCount > 0) {
@@ -7643,57 +7884,115 @@ export async function inpaintVideoRoiYuv420Chunk(
         if (remYCount > 0) {
           unpackYuv420FrameToFloat(packedYuv420, frameOff, roiW, roiH, tmpYFloat, tmpUFloat, tmpVFloat);
 
-          const makeNewAnchor = anchorK < 0 || k - anchorK > 36 || remYCount > maskCount * 0.14;
-          if (!prevHoleNnfX) prevHoleNnfX = new Int16Array(ySize);
-          if (!prevHoleNnfY) prevHoleNnfY = new Int16Array(ySize);
-          prevHoleNnfX.fill(-1);
-          prevHoleNnfY.fill(-1);
+          // Boundary-consistent smooth-sliver guard:
+          // When Stage A cleanly filled >= 84% of a smooth uniform sky/wall/bokeh hole (temporalLapMean <= 10)
+          // and left only a tiny narrow sliver (<= 160px) bordering a high-contrast foreground object (e.g. foliage
+          // next to sky on F335), smoothly bridge the sliver via harmonic continuation instead of letting
+          // PatchMatch/Quilt teleport dark foreground speckles across the edge into uniform sky!
+          let handledSmoothSliver = false;
+          if (filledCountY >= maskCount * 0.84 && remYCount <= Math.min(160, Math.round(maskCount * 0.16))) {
+            const bndVals: number[] = [];
+            const seenBnd = new Uint8Array(ySize);
+            for (let i = 0; i < maskCount; i++) {
+              const p = maskIdx[i];
+              if (!remYMask[p]) continue;
+              const x = maskX[i];
+              const y = maskY[i];
+              for (let dy = -1; dy <= 1; dy++) {
+                const ny = y + dy;
+                if (ny < 0 || ny >= roiH) continue;
+                const nr = ny * roiW;
+                for (let dx = -1; dx <= 1; dx++) {
+                  const nx = x + dx;
+                  if (nx < 0 || nx >= roiW) continue;
+                  const np = nr + nx;
+                  if (!remYMask[np] && !seenBnd[np]) {
+                    seenBnd[np] = 1;
+                    bndVals.push(tmpYFloat[np]);
+                  }
+                }
+              }
+            }
+            if (bndVals.length >= 12) {
+              bndVals.sort((a, b) => a - b);
+              const bMed = bndVals[bndVals.length >> 1];
+              const bDevs = bndVals.map((v) => Math.abs(v - bMed)).sort((a, b) => a - b);
+              const bMad = bDevs[bDevs.length >> 1];
+              if (bMad <= 6.5 && temporalLapMean <= 10.0) {
+                harmonicInpaintYuvFloat(tmpYFloat, tmpUFloat, tmpVFloat, remYMask, roiW, roiH, 48);
+                writeSynthesizedYuvToPacked(
+                  packedYuv420,
+                  frameOff,
+                  roiW,
+                  roiH,
+                  tmpYFloat,
+                  tmpUFloat,
+                  tmpVFloat,
+                  remYMask,
+                  remCMask,
+                  yMin,
+                  yMax,
+                  cMin,
+                  cMax
+                );
+                handledSmoothSliver = true;
+              }
+            }
+          }
 
-          const skipRedundantClearSpan = triedFullClearSpan && remYCount === maskCount;
-          const usedClearSpan = patchMatchInpaintYuvFloat(tmpYFloat, tmpUFloat, tmpVFloat, remYMask, roiW, roiH, {
-            patchR: 3,
-            emItersFull: 2,
-            pmPassesFull: 2,
-            useCriminisi: makeNewAnchor,
-            useDominantOffsets: remYCount >= 24 && !skipRedundantClearSpan,
-            applyPoisson: true,
-            yMin,
-            yMax,
-            cMin,
-            cMax,
-            seedOffset: t * 13,
-            outNnfX: prevHoleNnfX,
-            outNnfY: prevHoleNnfY,
-            sourceExcludeMask: uvExclFull,
-          });
+          if (!handledSmoothSliver) {
+            const makeNewAnchor = anchorK < 0 || k - anchorK > 36 || remYCount > maskCount * 0.14;
+            if (!prevHoleNnfX) prevHoleNnfX = new Int16Array(ySize);
+            if (!prevHoleNnfY) prevHoleNnfY = new Int16Array(ySize);
+            prevHoleNnfX.fill(-1);
+            prevHoleNnfY.fill(-1);
 
-          writeSynthesizedYuvToPacked(
-            packedYuv420,
-            frameOff,
-            roiW,
-            roiH,
-            tmpYFloat,
-            tmpUFloat,
-            tmpVFloat,
-            remYMask,
-            remCMask,
-            yMin,
-            yMax,
-            cMin,
-            cMax
-          );
+            const skipRedundantClearSpan = triedFullClearSpan && remYCount === maskCount;
+            const usedClearSpan = patchMatchInpaintYuvFloat(tmpYFloat, tmpUFloat, tmpVFloat, remYMask, roiW, roiH, {
+              patchR: 3,
+              emItersFull: 2,
+              pmPassesFull: 2,
+              useCriminisi: makeNewAnchor,
+              useDominantOffsets: remYCount >= 24 && !skipRedundantClearSpan,
+              applyPoisson: true,
+              yMin,
+              yMax,
+              cMin,
+              cMax,
+              seedOffset: t * 13,
+              outNnfX: prevHoleNnfX,
+              outNnfY: prevHoleNnfY,
+              sourceExcludeMask: uvExclFull,
+            });
 
-          if (makeNewAnchor) {
-            anchorK = k;
-            // Only mark 'clearspan' when ClearSpan cleanly filled >= 85% of the hole (never a mixed blurry sliver!)
-            anchorQuality = usedClearSpan && remYCount >= maskCount * 0.85 ? 'clearspan' : 'patchmatch';
-            if (!anchorY) anchorY = new Float32Array(ySize);
-            if (!anchorU420) anchorU420 = new Float32Array(uvSize);
-            if (!anchorV420) anchorV420 = new Float32Array(uvSize);
-            for (let i = 0; i < ySize; i++) anchorY[i] = packedYuv420[frameOff + i];
-            for (let i = 0; i < uvSize; i++) {
-              anchorU420[i] = packedYuv420[uOff + i];
-              anchorV420[i] = packedYuv420[vOff + i];
+            writeSynthesizedYuvToPacked(
+              packedYuv420,
+              frameOff,
+              roiW,
+              roiH,
+              tmpYFloat,
+              tmpUFloat,
+              tmpVFloat,
+              remYMask,
+              remCMask,
+              yMin,
+              yMax,
+              cMin,
+              cMax
+            );
+
+            if (makeNewAnchor) {
+              anchorK = k;
+              // Only mark 'clearspan' when ClearSpan cleanly filled >= 85% of the hole (never a mixed blurry sliver!)
+              anchorQuality = usedClearSpan && remYCount >= maskCount * 0.85 ? 'clearspan' : 'patchmatch';
+              if (!anchorY) anchorY = new Float32Array(ySize);
+              if (!anchorU420) anchorU420 = new Float32Array(uvSize);
+              if (!anchorV420) anchorV420 = new Float32Array(uvSize);
+              for (let i = 0; i < ySize; i++) anchorY[i] = packedYuv420[frameOff + i];
+              for (let i = 0; i < uvSize; i++) {
+                anchorU420[i] = packedYuv420[uOff + i];
+                anchorV420[i] = packedYuv420[vOff + i];
+              }
             }
           }
         }
@@ -7714,9 +8013,24 @@ export async function inpaintVideoRoiYuv420Chunk(
       }
 
       // Stage C: Halo-immune gentle Poisson seam reconciliation + boundary ringing suppression!
-      const maxDY = remYCount === 0 ? 5.5 : 14;
+      const isClearSpanFrame = anchorQuality === 'clearspan' && (remYCount === 0 || k === anchorK);
+      const maxDY = isClearSpanFrame ? 3.5 : remYCount === 0 ? 5.5 : 14;
       const maxDC = remCCount === 0 ? 2.5 : 7;
-      poissonSeamAlignScalarU8(packedYuv420, frameOff, yMask, roiW, roiH, yMin, yMax, maxDY, 14, 2.5, 22, yMaskBBox);
+      poissonSeamAlignScalarU8(
+        packedYuv420,
+        frameOff,
+        yMask,
+        roiW,
+        roiH,
+        yMin,
+        yMax,
+        maxDY,
+        14,
+        2.5,
+        22,
+        yMaskBBox,
+        isClearSpanFrame ? 3.2 : undefined
+      );
       poissonSeamAlignScalarU8(packedYuv420, uOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.4, 16, cMaskBBox);
       poissonSeamAlignScalarU8(packedYuv420, vOff, cMask, cw, ch, cMin, cMax, maxDC, 10, 1.4, 16, cMaskBBox);
       suppressBoundaryRingingU8(
